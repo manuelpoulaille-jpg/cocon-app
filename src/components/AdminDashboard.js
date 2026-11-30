@@ -247,6 +247,19 @@ export default function AdminDashboard({ user, onLogout }) {
     setSaving(false);
   };
 
+  // Admin : cocher / décocher une prestation sur un bon déjà terminé (ex. clôture faite côté admin)
+  const togglePrestationAdmin=async(idx)=>{
+    if(!selected||selected.statut!=="terminé"||saving) return;
+    const next=(selected.prestations||[]).map((p,i)=>i===idx?{...p,done:!p.done,nonRealise:false,motif:""}:p);
+    setSaving(true);
+    try{
+      await updateDoc(doc(db,"bons",selected.id),{prestations:next});
+      setSelected({...selected,prestations:next});
+      await fetchBons();
+    }catch(e){flashMsg("⚠️ Enregistrement impossible");}
+    setSaving(false);
+  };
+
   const saveEdit=async()=>{
     setSaving(true);
     await updateDoc(doc(db,"bons",selected.id),{
@@ -501,12 +514,20 @@ export default function AdminDashboard({ user, onLogout }) {
               <span>📋 Prestations ({selected.prestations.filter(p=>p.done).length}/{selected.prestations.length} réalisées){selected.prestationsNonBloquantes&&<span style={{fontSize:10,fontWeight:600,color:"#8B6A4E",background:"#f5e8d8",padding:"2px 8px",borderRadius:20,marginLeft:8}}>⏳ Multi-jours</span>}</span>
               {selected.prestations.some(p=>p.nonRealise)&&<span style={{fontSize:11,fontWeight:600,color:"#c0392b"}}>⚠️ {selected.prestations.filter(p=>p.nonRealise).length} non réalisée{selected.prestations.filter(p=>p.nonRealise).length>1?"s":""}</span>}
             </div>
+            {selected.statut==="terminé"&&<p style={{fontSize:11,color:"#888",margin:"0 0 4px"}}>Admin : cliquez sur une case pour la cocher ou la décocher.</p>}
             {selected.prestations.map((p,i)=>(
               <div key={p.id||i} style={{padding:"8px 0",borderBottom:"0.5px solid #f0ede8"}}>
                 <div style={{display:"flex",alignItems:"center",gap:10}}>
+                  {selected.statut==="terminé"?(
+                    <button onClick={()=>togglePrestationAdmin(i)} disabled={saving} title={p.done?"Décocher":"Cocher comme réalisée"} aria-label={(p.done?"Décocher : ":"Cocher : ")+p.label}
+                      style={{width:20,height:20,borderRadius:5,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,fontWeight:700,color:"white",background:p.done?"#35B499":p.nonRealise?"#e74c3c":"#ddd",border:"none",padding:0,cursor:saving?"wait":"pointer"}}>
+                      {p.done?"✓":p.nonRealise?"✗":""}
+                    </button>
+                  ):(
                   <span style={{width:20,height:20,borderRadius:5,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,fontWeight:700,color:"white",background:p.done?"#35B499":p.nonRealise?"#e74c3c":"#ddd"}}>
                     {p.done?"✓":p.nonRealise?"✗":""}
                   </span>
+                  )}
                   <span style={{fontSize:13,flex:1,color:p.nonRealise?"#c0392b":"#1a1a1a",textDecoration:p.done?"line-through":"none"}}>{p.label}</span>
                 </div>
                 {p.nonRealise&&p.motif&&<p style={{fontSize:12,color:"#c0392b",margin:"4px 0 0 30px",background:"#fdecea",padding:"5px 10px",borderRadius:7}}>Motif : {p.motif}</p>}
