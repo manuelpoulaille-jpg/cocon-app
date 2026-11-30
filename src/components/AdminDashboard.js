@@ -145,6 +145,9 @@ export default function AdminDashboard({ user, onLogout }) {
   const [contrats,setContrats]=useState([]);
   const [devis,setDevis]=useState([]);
   const [sidebarOpen,setSidebarOpen]=useState(false);
+  // Édition rapide du n° de devis et du montant, possible sur tout bon (même terminé)
+  const [factEdit,setFactEdit]=useState(null);
+  useEffect(()=>{setFactEdit(null);},[selected?.id]);
   const today=new Date().toLocaleDateString("fr-CA",{timeZone:"America/Martinique"});
 
   useEffect(()=>{
@@ -223,6 +226,23 @@ export default function AdminDashboard({ user, onLogout }) {
     await fetchBons();
     setSaving(false);
     flashMsg("✅ Bon terminé par l'admin.");
+  };
+
+  const saveFact=async()=>{
+    if(!selected||!factEdit) return;
+    const num=(factEdit.numDevis||"").trim();
+    const raw=String(factEdit.montantFacture??"").replace(/\s/g,"").replace(",",".");
+    const montant=raw===""?null:parseFloat(raw);
+    if(raw!==""&&(isNaN(montant)||montant<0)){flashMsg("⚠️ Montant invalide");return;}
+    setSaving(true);
+    try{
+      await updateDoc(doc(db,"bons",selected.id),{numDevis:num,montantFacture:montant});
+      setSelected({...selected,numDevis:num,montantFacture:montant});
+      setFactEdit(null);
+      await fetchBons();
+      flashMsg("✅ N° devis et montant enregistrés");
+    }catch(e){flashMsg("⚠️ Enregistrement impossible");}
+    setSaving(false);
   };
 
   const saveEdit=async()=>{
@@ -446,6 +466,18 @@ export default function AdminDashboard({ user, onLogout }) {
           {selected.numDevis&&<div className="info-row"><span>N° Devis</span><b>{selected.numDevis}</b></div>}
           {selected.numVisite&&<div className="info-row"><span>N° Visite</span><b style={{color:"#2a9d8f"}}>{selected.numVisite}</b></div>}
           {selected.montantFacture&&<div className="info-row"><span>Montant facturé</span><b style={{color:"#35B499"}}>{parseFloat(selected.montantFacture).toFixed(2)} €</b></div>}
+          {factEdit?(
+            <div style={{margin:"8px 0",padding:"10px 12px",background:"#f7faf9",border:"0.5px solid #cfeee5",borderRadius:8}}>
+              <div className="row2">
+                <div className="field"><label>N° Devis</label><input value={factEdit.numDevis} onChange={e=>setFactEdit({...factEdit,numDevis:e.target.value})} placeholder="2026xxxxx"/></div>
+                <div className="field"><label>Montant facturé (€)</label><input type="text" inputMode="decimal" value={factEdit.montantFacture} onChange={e=>setFactEdit({...factEdit,montantFacture:e.target.value})} placeholder="0,00"/></div>
+              </div>
+              <div style={{display:"flex",gap:8,marginTop:8}}>
+                <button className="btn-primary" disabled={saving} onClick={saveFact}>{saving?"Enregistrement…":"Enregistrer"}</button>
+                <button onClick={()=>setFactEdit(null)} style={{background:"none",border:"0.5px solid #ccc",padding:"8px 14px",borderRadius:8,cursor:"pointer",fontSize:13}}>Annuler</button>
+              </div>
+            </div>
+          ):(!editMode&&<div style={{margin:"2px 0 6px"}}><button onClick={()=>setFactEdit({numDevis:selected.numDevis||"",montantFacture:(selected.montantFacture!==null&&selected.montantFacture!==undefined&&selected.montantFacture!=="")?String(selected.montantFacture):""})} style={{background:"none",border:"none",color:"#35B499",cursor:"pointer",fontSize:12,padding:0}}>✏️ Modifier le N° devis / montant</button></div>)}
           <div className="info-row"><span>Référence</span><b>{selected.ref}</b></div>
           <div className="info-row"><span>Date prévue</span><b>{selected.datePrevue} à {selected.heurePrevue}</b></div>
           <div className="info-row"><span>Collaborateur</span><b>{selected.techNom}</b></div>
