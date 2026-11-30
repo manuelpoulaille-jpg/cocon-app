@@ -145,6 +145,9 @@ export default function AdminDashboard({ user, onLogout }) {
   const [contrats,setContrats]=useState([]);
   const [devis,setDevis]=useState([]);
   const [sidebarOpen,setSidebarOpen]=useState(false);
+  // Édition rapide du n° de devis et du montant, possible sur tout bon (même terminé)
+  const [factEdit,setFactEdit]=useState(null);
+  useEffect(()=>{setFactEdit(null);},[selected?.id,editMode]);
   const today=new Date().toLocaleDateString("fr-CA",{timeZone:"America/Martinique"});
 
   useEffect(()=>{
@@ -223,6 +226,38 @@ export default function AdminDashboard({ user, onLogout }) {
     await fetchBons();
     setSaving(false);
     flashMsg("✅ Bon terminé par l'admin.");
+  };
+
+  const saveFact=async()=>{
+    if(!selected||!factEdit) return;
+    const num=(factEdit.numDevis||"").trim();
+    // « 1 219,97 », « 1.219,97 », « 609,99 » ou « 609.99 » → nombre ; tout autre texte est refusé
+    let raw=String(factEdit.montantFacture??"").replace(/[\s\u00a0\u202f]/g,"");
+    if(raw.includes(",")) raw=raw.replace(/\./g,"").replace(",",".");
+    if(raw!==""&&!/^\d+(\.\d{1,2})?$/.test(raw)){flashMsg("⚠️ Montant invalide");return;}
+    const montant=raw===""?null:Number(raw);
+    setSaving(true);
+    try{
+      await updateDoc(doc(db,"bons",selected.id),{numDevis:num,montantFacture:montant});
+      setSelected({...selected,numDevis:num,montantFacture:montant});
+      setFactEdit(null);
+      await fetchBons();
+      flashMsg("✅ N° devis et montant enregistrés");
+    }catch(e){flashMsg("⚠️ Enregistrement impossible");}
+    setSaving(false);
+  };
+
+  // Admin : cocher / décocher une prestation sur un bon déjà terminé (ex. clôture faite côté admin)
+  const togglePrestationAdmin=async(idx)=>{
+    if(!selected||selected.statut!=="terminé"||saving) return;
+    const next=(selected.prestations||[]).map((p,i)=>i===idx?{...p,done:!p.done,nonRealise:false,motif:""}:p);
+    setSaving(true);
+    try{
+      await updateDoc(doc(db,"bons",selected.id),{prestations:next});
+      setSelected({...selected,prestations:next});
+      await fetchBons();
+    }catch(e){flashMsg("⚠️ Enregistrement impossible");}
+    setSaving(false);
   };
 
   const saveEdit=async()=>{
@@ -445,7 +480,19 @@ export default function AdminDashboard({ user, onLogout }) {
           <div className="info-row"><span>Entreprise</span><b style={{color:isTermitiles(selected)?TERMITILES_BLUE:"#35B499"}}>{isTermitiles(selected)?"Termit'iles":"Cocon+"}</b></div>
           {selected.numDevis&&<div className="info-row"><span>N° Devis</span><b>{selected.numDevis}</b></div>}
           {selected.numVisite&&<div className="info-row"><span>N° Visite</span><b style={{color:"#2a9d8f"}}>{selected.numVisite}</b></div>}
-          {selected.montantFacture&&<div className="info-row"><span>Montant facturé</span><b style={{color:"#35B499"}}>{parseFloat(selected.montantFacture).toFixed(2)} €</b></div>}
+          {selected.montantFacture!==null&&selected.montantFacture!==undefined&&selected.montantFacture!==""&&<div className="info-row"><span>Montant facturé</span><b style={{color:"#35B499"}}>{parseFloat(selected.montantFacture).toFixed(2)} €</b></div>}
+          {factEdit?(
+            <div style={{margin:"8px 0",padding:"10px 12px",background:"#f7faf9",border:"0.5px solid #cfeee5",borderRadius:8}}>
+              <div className="row2">
+                <div className="field"><label>N° Devis</label><input value={factEdit.numDevis} onChange={e=>setFactEdit({...factEdit,numDevis:e.target.value})} placeholder="2026xxxxx"/></div>
+                <div className="field"><label>Montant facturé (€)</label><input type="text" inputMode="decimal" value={factEdit.montantFacture} onChange={e=>setFactEdit({...factEdit,montantFacture:e.target.value})} placeholder="0,00"/></div>
+              </div>
+              <div style={{display:"flex",gap:8,marginTop:8}}>
+                <button className="btn-primary" disabled={saving} onClick={saveFact}>{saving?"Enregistrement…":"Enregistrer"}</button>
+                <button onClick={()=>setFactEdit(null)} style={{background:"none",border:"0.5px solid #ccc",padding:"8px 14px",borderRadius:8,cursor:"pointer",fontSize:13}}>Annuler</button>
+              </div>
+            </div>
+          ):(!editMode&&<div style={{margin:"2px 0 6px"}}><button onClick={()=>setFactEdit({numDevis:selected.numDevis||"",montantFacture:(selected.montantFacture!==null&&selected.montantFacture!==undefined&&selected.montantFacture!=="")?String(selected.montantFacture):""})} style={{background:"none",border:"none",color:"#35B499",cursor:"pointer",fontSize:12,padding:0}}>✏️ Modifier le N° devis / montant</button></div>)}
           <div className="info-row"><span>Référence</span><b>{selected.ref}</b></div>
           <div className="info-row"><span>Date prévue</span><b>{selected.datePrevue} à {selected.heurePrevue}</b></div>
           <div className="info-row"><span>Collaborateur</span><b>{selected.techNom}</b></div>
@@ -467,12 +514,20 @@ export default function AdminDashboard({ user, onLogout }) {
               <span>📋 Prestations ({selected.prestations.filter(p=>p.done).length}/{selected.prestations.length} réalisées){selected.prestationsNonBloquantes&&<span style={{fontSize:10,fontWeight:600,color:"#8B6A4E",background:"#f5e8d8",padding:"2px 8px",borderRadius:20,marginLeft:8}}>⏳ Multi-jours</span>}</span>
               {selected.prestations.some(p=>p.nonRealise)&&<span style={{fontSize:11,fontWeight:600,color:"#c0392b"}}>⚠️ {selected.prestations.filter(p=>p.nonRealise).length} non réalisée{selected.prestations.filter(p=>p.nonRealise).length>1?"s":""}</span>}
             </div>
+            {selected.statut==="terminé"&&<p style={{fontSize:11,color:"#888",margin:"0 0 4px"}}>Admin : cliquez sur une case pour la cocher ou la décocher.</p>}
             {selected.prestations.map((p,i)=>(
               <div key={p.id||i} style={{padding:"8px 0",borderBottom:"0.5px solid #f0ede8"}}>
                 <div style={{display:"flex",alignItems:"center",gap:10}}>
+                  {selected.statut==="terminé"?(
+                    <button onClick={()=>togglePrestationAdmin(i)} disabled={saving} title={p.done?"Décocher":"Cocher comme réalisée"} aria-label={(p.done?"Décocher : ":"Cocher : ")+p.label}
+                      style={{width:20,height:20,borderRadius:5,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,fontWeight:700,color:"white",background:p.done?"#35B499":p.nonRealise?"#e74c3c":"#ddd",border:"none",padding:0,cursor:saving?"wait":"pointer"}}>
+                      {p.done?"✓":p.nonRealise?"✗":""}
+                    </button>
+                  ):(
                   <span style={{width:20,height:20,borderRadius:5,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,fontWeight:700,color:"white",background:p.done?"#35B499":p.nonRealise?"#e74c3c":"#ddd"}}>
                     {p.done?"✓":p.nonRealise?"✗":""}
                   </span>
+                  )}
                   <span style={{fontSize:13,flex:1,color:p.nonRealise?"#c0392b":"#1a1a1a",textDecoration:p.done?"line-through":"none"}}>{p.label}</span>
                 </div>
                 {p.nonRealise&&p.motif&&<p style={{fontSize:12,color:"#c0392b",margin:"4px 0 0 30px",background:"#fdecea",padding:"5px 10px",borderRadius:7}}>Motif : {p.motif}</p>}
