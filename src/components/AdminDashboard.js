@@ -292,7 +292,7 @@ export default function AdminDashboard({ user, onLogout }) {
       p.setFontSize(10);p.setTextColor(60,60,60);y+=7;
     }
     sec("INTERVENTION");row("Type",bon.type);row("Prévu le",bon.datePrevue+" à "+bon.heurePrevue);
-    row("Arrivée réelle",fmt(bon.heureArrivee));row("Fin intervention",fmt(bon.heureFin));row("Durée",calcDuree(bon.heureArrivee,bon.heureFin));
+    row("Arrivée réelle",fmt(bon.heureArrivee));
     if(bon.geoArrivee)row("Position arrivée",`Lat:${bon.geoArrivee.lat?.toFixed(5)},Lng:${bon.geoArrivee.lng?.toFixed(5)}`);y+=2;
     if(y>235){p.addPage();y=20;}
     sec("COMPTE RENDU");const oC=p.splitTextToSize("Cocon+ : "+(bon.obsCocon||"—"),175);p.text(oC,ml,y);y+=oC.length*5+3;
