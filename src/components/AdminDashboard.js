@@ -147,7 +147,7 @@ export default function AdminDashboard({ user, onLogout }) {
   const [sidebarOpen,setSidebarOpen]=useState(false);
   // Édition rapide du n° de devis et du montant, possible sur tout bon (même terminé)
   const [factEdit,setFactEdit]=useState(null);
-  useEffect(()=>{setFactEdit(null);},[selected?.id]);
+  useEffect(()=>{setFactEdit(null);},[selected?.id,editMode]);
   const today=new Date().toLocaleDateString("fr-CA",{timeZone:"America/Martinique"});
 
   useEffect(()=>{
@@ -231,9 +231,11 @@ export default function AdminDashboard({ user, onLogout }) {
   const saveFact=async()=>{
     if(!selected||!factEdit) return;
     const num=(factEdit.numDevis||"").trim();
-    const raw=String(factEdit.montantFacture??"").replace(/\s/g,"").replace(",",".");
-    const montant=raw===""?null:parseFloat(raw);
-    if(raw!==""&&(isNaN(montant)||montant<0)){flashMsg("⚠️ Montant invalide");return;}
+    // « 1 219,97 », « 1.219,97 », « 609,99 » ou « 609.99 » → nombre ; tout autre texte est refusé
+    let raw=String(factEdit.montantFacture??"").replace(/[\s\u00a0\u202f]/g,"");
+    if(raw.includes(",")) raw=raw.replace(/\./g,"").replace(",",".");
+    if(raw!==""&&!/^\d+(\.\d{1,2})?$/.test(raw)){flashMsg("⚠️ Montant invalide");return;}
+    const montant=raw===""?null:Number(raw);
     setSaving(true);
     try{
       await updateDoc(doc(db,"bons",selected.id),{numDevis:num,montantFacture:montant});
@@ -465,7 +467,7 @@ export default function AdminDashboard({ user, onLogout }) {
           <div className="info-row"><span>Entreprise</span><b style={{color:isTermitiles(selected)?TERMITILES_BLUE:"#35B499"}}>{isTermitiles(selected)?"Termit'iles":"Cocon+"}</b></div>
           {selected.numDevis&&<div className="info-row"><span>N° Devis</span><b>{selected.numDevis}</b></div>}
           {selected.numVisite&&<div className="info-row"><span>N° Visite</span><b style={{color:"#2a9d8f"}}>{selected.numVisite}</b></div>}
-          {selected.montantFacture&&<div className="info-row"><span>Montant facturé</span><b style={{color:"#35B499"}}>{parseFloat(selected.montantFacture).toFixed(2)} €</b></div>}
+          {selected.montantFacture!==null&&selected.montantFacture!==undefined&&selected.montantFacture!==""&&<div className="info-row"><span>Montant facturé</span><b style={{color:"#35B499"}}>{parseFloat(selected.montantFacture).toFixed(2)} €</b></div>}
           {factEdit?(
             <div style={{margin:"8px 0",padding:"10px 12px",background:"#f7faf9",border:"0.5px solid #cfeee5",borderRadius:8}}>
               <div className="row2">
