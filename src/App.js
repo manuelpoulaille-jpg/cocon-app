@@ -138,7 +138,7 @@ export default function App() {
   // ── ADMIN : plein écran, pas de header ────────────────────────────────────
 
   if (role === "admin") {
-    return <AdminDashboard user={user} onLogout={() => signOut(auth)} />;
+    return <AdminDashboard user={user} onLogout={deconnexion} />;
   }
 
   // ── BUREAU : demandes de devis + planning en consultation, sans montants ──

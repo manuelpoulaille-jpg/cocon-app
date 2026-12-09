@@ -1,0 +1,483 @@
+import { instantMq, ajouterJours, MINUTE, HEURE } from "./tempsMq";
+import { NATURES, analyser } from "./calcul";
+import {
+  listeSalaries, auteur, plageMois, plageLecture, decompteMois, etatDuJour, bonsDuSalarie, bonsParJour, libelleBons,
+  absenceDuJour, lignesDetail, validerAjoutAdmin, documentAjout, documentAnnulation, idAnnulation, annulable,
+  premierDebutDuJour, natureParDefaut, motifAdminOk, csvMois, cellule, hmin, decimal, nomFichierCsv, ENTETE_CSV,
+  jourDuDecompte, horodatage,
+} from "./decompte";
+
+let n = 0;
+const A = (jour, hhmm) => instantMq(jour, hhmm);
+// Pointage direct reçu par le serveur (téléphone à l'heure, 5 s d'écart), par Paul (u1)
+const pt = (nature, jour, hhmm, extra = {}) => {
+  const ms = A(jour, hhmm);
+  return { id: `p${++n}`, type: NATURES[nature].type, nature, source: "app", heureMs: ms, heureTelMs: ms - 5000, jour, par: "u1", ...extra };
+};
+// Journée complète : début (Dépôt Kerlys), pause, fin de pause, fin
+const journee = (jour, debut, pause, reprise, fin, lieu = { lieu: "depot-kerlys" }) => [
+  pt("debut", jour, debut, lieu), pt("pause", jour, pause), pt("reprise", jour, reprise), pt("fin", jour, fin),
+];
+// 8 h : 7:00–12:00 et 13:00–16:00
+const huitHeures = (jour) => journee(jour, "7:00", "12:00", "13:00", "16:00");
+const fb = { depuisMs: (ms) => ({ ms }), serveur: () => "serveur" };
+const paul = { prenom: "Paul", uid: "u1" };
+const decembre = (docs, extra = {}) => decompteMois({
+  docs, mois: "2026-12", maintenantMs: A("2026-12-20", "12:00"), ...paul, ...extra,
+});
+const lignesCsv = (texte) => texte.replace(/^\uFEFF/, "").split("\r\n").filter(Boolean);
+
+describe("salariés et plages", () => {
+  test("fiches avec un champ salarie, triées, contrat de 35 h par défaut", () => {
+    const l = listeSalaries([
+      { id: "u2", prenom: "Alice", salarie: "s02", heuresHebdo: 35, mineur: true },
+      { id: "u0", prenom: "Direction", role: "admin" },
+      { id: "u1", prenom: "Paul", nom: "X", salarie: "s01" },
+      { id: "u3", prenom: "Bruno", salarie: "s 03" },
+    ]);
+    expect(l.map((s) => [s.prenom, s.sid, s.heuresHebdo, s.mineur, s.valide])).toEqual([
+      ["Alice", "s02", 35, true, true], ["Bruno", "s 03", 35, false, false], ["Paul", "s01", 35, false, true],
+    ]);
+    expect(auteur("u1", l)).toBe("Paul");
+    expect(auteur("u-admin", l)).toBe("admin");
+  });
+  test("un mois couvre des semaines entières, du lundi au dimanche", () => {
+    expect(plageMois("2026-12")).toEqual({ premier: "2026-12-01", dernier: "2026-12-31", du: "2026-11-30", au: "2027-01-03" });
+    expect(plageMois("2027-02")).toEqual({ premier: "2027-02-01", dernier: "2027-02-28", du: "2027-02-01", au: "2027-02-28" });
+    expect(plageLecture("2026-12")).toEqual({ du: "2026-11-29", au: "2027-01-04" });
+    expect(plageLecture("2026-12", true)).toEqual({ du: "2026-09-13", au: "2027-01-04" });
+  });
+});
+
+describe("décompte du mois", () => {
+  test("décembre 2026 : 5 semaines de 7 jours, le 30/11 hors du mois", () => {
+    const d = decembre([]);
+    expect(d.semaines.map((s) => s.lundi)).toEqual(["2026-11-30", "2026-12-07", "2026-12-14", "2026-12-21", "2026-12-28"]);
+    expect(d.semaines.every((s) => s.jours.length === 7)).toBe(true);
+    expect(d.semaines[0].jours[0]).toMatchObject({ jour: "2026-11-30", dansMois: false });
+    expect(d.semaines[0].jours[1]).toMatchObject({ jour: "2026-12-01", dansMois: true });
+    expect(d.semaines[4].jours[6]).toMatchObject({ jour: "2027-01-03", dansMois: false });
+    expect(d.minutesMois).toBe(0);
+    expect(d.aVerifier).toEqual([]);
+  });
+  test("semaine de 40 h : 5 h au-delà de 35 h, 1 h au-delà d'un contrat de 39 h", () => {
+    const docs = ["07", "08", "09", "10", "11"].flatMap((j) => huitHeures(`2026-12-${j}`));
+    const d = decembre(docs);
+    const s = d.semaines[1];
+    expect(s.minutes).toBe(40 * 60);
+    expect(s.auDela).toBe(5 * 60);
+    expect(s.alertes).toEqual([]);
+    expect(d.minutesMois).toBe(40 * 60);
+    expect(d.joursTravailles).toBe(5);
+    expect(decembre(docs, { heuresHebdo: 39 }).semaines[1].auDela).toBe(60);
+    const lundi = s.jours[0];
+    expect(lundi).toMatchObject({ minutes: 480, lieu: "Dépôt Kerlys", derogation: false, sansLieu: false, badges: [] });
+    expect(lundi.pauses).toEqual([{ debutMs: A("2026-12-07", "12:00"), finMs: A("2026-12-07", "13:00") }]);
+  });
+  test("semaine à cheval sur deux mois : la semaine entière, le mois seulement ses jours", () => {
+    const docs = [...huitHeures("2026-11-30"), ...huitHeures("2026-12-01")];
+    const d = decembre(docs);
+    expect(d.semaines[0].minutes).toBe(16 * 60);
+    expect(d.minutesMois).toBe(8 * 60);
+    expect(d.joursTravailles).toBe(1);
+    const nov = decompteMois({ docs, mois: "2026-11", maintenantMs: A("2026-12-20", "12:00"), ...paul });
+    expect(nov.minutesMois).toBe(8 * 60);
+    expect(nov.semaines[nov.semaines.length - 1].minutes).toBe(16 * 60);
+  });
+  test("plus de 48 h dans la semaine : alerte, rangée au dernier jour travaillé", () => {
+    const docs = ["07", "08", "09", "10", "11", "12"].flatMap((j) => journee(`2026-12-${j}`, "7:00", "12:00", "12:30", "16:00"));
+    const d = decembre(docs);
+    expect(d.semaines[1].minutes).toBe(51 * 60);
+    expect(d.semaines[1].alertes).toEqual(["Plus de 48 h cette semaine"]);
+    expect(d.aVerifier).toContainEqual({ jour: "2026-12-12", code: "alerte", texte: "Plus de 48 h cette semaine" });
+  });
+  test("salarié mineur : 35 h par semaine au plus", () => {
+    const docs = ["07", "08", "09", "10", "11"].flatMap((j) => journee(`2026-12-${j}`, "7:00", "11:00", "11:30", "15:00"));
+    expect(decembre(docs, { mineur: true }).semaines[1].alertes).toEqual(["Plus de 35 h cette semaine"]);
+    expect(decembre(docs).semaines[1].alertes).toEqual([]);
+  });
+  test("44 h de moyenne sur 12 semaines : seulement si les 12 semaines sont lues et pointées", () => {
+    const docs = [];
+    // 12 semaines de 45 h (5 jours de 9 h), jusqu'à celle du 14/12
+    for (let lundi = "2026-09-28"; lundi <= "2026-12-14"; lundi = ajouterJours(lundi, 7)) {
+      for (let i = 0; i < 5; i++) docs.push(...journee(ajouterJours(lundi, i), "7:00", "12:00", "12:30", "16:30"));
+    }
+    const avec = decembre(docs, { historiqueDu: "2026-09-13", premierJour: "2026-09-28" });
+    expect(avec.semaines[2].moyenne12).toBe(45 * 60);
+    expect(avec.semaines[2].alertes).toEqual(["Plus de 44 h de moyenne sur 12 semaines (45 h)"]);
+    expect(avec.aVerifier.filter((a) => a.code === "alerte").map((a) => [a.jour, a.texte]))
+      .toContainEqual(["2026-12-18", "Plus de 44 h de moyenne sur 12 semaines (45 h)"]);
+    // Premier pointage inconnu, ou trop récent, ou historique pas lu : pas de moyenne
+    expect(decembre(docs, { historiqueDu: "2026-09-13" }).semaines[2].moyenne12).toBeNull();
+    expect(decembre(docs, { historiqueDu: "2026-09-13", premierJour: "2026-10-05" }).semaines[2].moyenne12).toBeNull();
+    expect(decembre(docs, { historiqueDu: "2026-11-29", premierJour: "2026-09-28" }).semaines[2].alertes).toEqual([]);
+  });
+  test("journée en cours : comptée jusqu'à maintenant, sans anomalie", () => {
+    const d = decompteMois({ docs: [pt("debut", "2026-12-14", "7:00", { lieu: "depot-kerlys" })], mois: "2026-12", maintenantMs: A("2026-12-14", "9:30"), ...paul });
+    const j = jourDuDecompte(d, "2026-12-14");
+    expect(j).toMatchObject({ minutes: 150, enCours: true });
+    expect(d.aVerifier).toEqual([]);
+  });
+  test("nuit du 30/11 au 1/12 : comptée en novembre, rien le 1/12", () => {
+    const docs = [pt("debut", "2026-11-30", "20:00", { lieu: "depot-kerlys" }), pt("fin", "2026-12-01", "4:00")];
+    const dec = decembre(docs);
+    expect(dec.minutesMois).toBe(0);
+    expect(dec.joursTravailles).toBe(0);
+    expect(jourDuDecompte(dec, "2026-11-30")).toMatchObject({ minutes: 480, badges: ["nuit"] });
+    expect(jourDuDecompte(dec, "2026-12-01")).toMatchObject({ minutes: 0, badges: [], pointages: [] });
+    expect(lignesCsv(csvMois([{ prenom: "Paul", decompte: dec }]))).toContain("01/12/2026;Paul;;;;0:00;0,00;;;;;;");
+    const nov = decompteMois({ docs, mois: "2026-11", maintenantMs: A("2026-12-20", "12:00"), ...paul });
+    expect(nov.minutesMois).toBe(480);
+    expect(lignesCsv(csvMois([{ prenom: "Paul", decompte: nov }])))
+      .toContain("30/11/2026;Paul;20:00;4:00;;8:00;8,00;Dépôt Kerlys;;nuit;6 h sans pause de 20 min;;");
+  });
+  test("fin de journée pendant la pause : la journée s'arrête au début de la pause", () => {
+    const docs = [pt("debut", "2026-12-07", "7:00", { lieu: "depot-kerlys" }), pt("pause", "2026-12-07", "12:00"), pt("fin", "2026-12-07", "13:00", { id: "f13" })];
+    const d = decembre(docs);
+    expect(jourDuDecompte(d, "2026-12-07")).toMatchObject({ minutes: 300, anomalies: [], pauses: [], interruptions: [] });
+    expect(lignesCsv(csvMois([{ prenom: "Paul", decompte: d }]))).toContain("07/12/2026;Paul;7:00;12:00;;5:00;5,00;Dépôt Kerlys;;;;;");
+    expect(lignesDetail(docs, d.analyse, "2026-12-07", []).map((l) => l.id)).toContain("f13");
+    expect(d.aVerifier).toEqual([]);
+  });
+  test("nuit corrigée après minuit : l'original barré reste avec sa nuit", () => {
+    const debut = pt("debut", "2026-12-14", "20:00", { lieu: "depot-kerlys" });
+    const f1 = pt("fin", "2026-12-15", "2:00", { id: "f1" });
+    const annul = { id: "annul-f1", type: "annulation", annule: "f1", jour: "2026-12-15", source: "admin", motif: "parti à 3:00, AB", par: "adm" };
+    const f2 = { id: "f2", type: "sortie", nature: "fin", source: "admin", heureMs: A("2026-12-15", "3:00"), jour: "2026-12-15",
+      motif: "parti à 3:00, AB", remplace: "f1", par: "adm" };
+    const docs = [debut, f1, annul, f2];
+    const d = decembre(docs);
+    expect(lignesDetail(docs, d.analyse, "2026-12-14", []).map((l) => [l.id, l.annule])).toEqual([[debut.id, false], ["f1", true], ["f2", false]]);
+    expect(lignesDetail(docs, d.analyse, "2026-12-15", [])).toEqual([]);
+    expect(jourDuDecompte(d, "2026-12-14")).toMatchObject({ minutes: 420, badges: ["admin", "annule", "nuit"] });
+    expect(jourDuDecompte(d, "2026-12-15").badges).toEqual([]);
+    // Annulée sans remplacement : elle reste aussi avec sa nuit
+    const sans = [debut, f1, annul];
+    const d2 = decembre(sans);
+    expect(lignesDetail(sans, d2.analyse, "2026-12-14", []).map((l) => l.id)).toEqual([debut.id, "f1"]);
+    expect(jourDuDecompte(d2, "2026-12-15").badges).toEqual([]);
+  });
+  test("semaine à cheval sur deux mois : au-delà du contrat compté une fois, dans le mois de son dimanche", () => {
+    const docs = ["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02"].flatMap((j) => huitHeures(j));
+    const now = A("2027-01-10", "12:00");
+    const dec = decompteMois({ docs, mois: "2026-12", maintenantMs: now, ...paul });
+    const jan = decompteMois({ docs, mois: "2027-01", maintenantMs: now, ...paul });
+    const total = "Total semaine du lun. 28/12 au dim. 3/1 (semaine entière);Paul;;;;48:00;48,00;;;;;;";
+    const lDec = lignesCsv(csvMois([{ prenom: "Paul", decompte: dec }]));
+    const lJan = lignesCsv(csvMois([{ prenom: "Paul", decompte: jan }]));
+    expect(lDec).toContain(`${total}compté en janvier 2027`);
+    expect(lJan).toContain(`${total}13:00`);
+    expect(lDec[lDec.length - 1]).toBe("Total décembre 2026;Paul;;;;32:00;32,00;;;;4 jours travaillés;;0:00");
+    expect(lJan[lJan.length - 1]).toBe("Total janvier 2027;Paul;;;;16:00;16,00;;;;2 jours travaillés;;13:00");
+    expect(dec.semaines[4]).toMatchObject({ auDela: 13 * 60, compteEn: "2027-01", compteDansMois: false });
+    expect(jan.semaines[0]).toMatchObject({ auDela: 13 * 60, compteDansMois: true });
+    expect(dec.semaines[0]).toMatchObject({ lundi: "2026-11-30", compteDansMois: true });
+  });
+});
+
+describe("repos hebdomadaire et travail de nuit (indicatif)", () => {
+  test("7 jours travaillés dans la semaine", () => {
+    const docs = [0, 1, 2, 3, 4, 5, 6].flatMap((i) => journee(ajouterJours("2026-12-07", i), "7:00", "10:00", "10:30", "13:30"));
+    const d = decembre(docs);
+    expect(d.semaines[1].minutes).toBe(42 * 60);
+    expect(d.semaines[1].alertes).toEqual(["7 jours travaillés cette semaine"]);
+    expect(d.aVerifier).toContainEqual({ jour: "2026-12-13", code: "alerte", texte: "7 jours travaillés cette semaine" });
+  });
+  test("pas de repos de 35 h d'affilée dans la semaine", () => {
+    const docs = [
+      pt("debut", "2026-12-06", "8:00", { lieu: "depot-kerlys" }), pt("fin", "2026-12-06", "12:00"),
+      ...[0, 1, 2, 3, 4].flatMap((i) => [pt("debut", ajouterJours("2026-12-07", i), "8:00", { lieu: "depot-kerlys" }), pt("fin", ajouterJours("2026-12-07", i), "12:00")]),
+      pt("debut", "2026-12-12", "14:00", { lieu: "depot-kerlys" }), pt("pause", "2026-12-12", "18:00"), pt("reprise", "2026-12-12", "18:30"), pt("fin", "2026-12-12", "23:00"),
+      pt("debut", "2026-12-14", "7:00", { lieu: "depot-kerlys" }), pt("fin", "2026-12-14", "12:00"),
+    ];
+    const d = decembre(docs);
+    expect(d.semaines[1].alertes).toEqual(["Repos hebdomadaire de 35 h non respecté"]);
+    expect(d.aVerifier).toContainEqual({ jour: "2026-12-12", code: "alerte", texte: "Repos hebdomadaire de 35 h non respecté" });
+    // Le lundi suivant à 11:00 au lieu de 7:00 : 36 h de repos, plus d'alerte
+    const d2 = decembre(docs.map((x) => (x.jour === "2026-12-14" && x.nature === "debut" ? { ...x, heureMs: A("2026-12-14", "11:00"), heureTelMs: A("2026-12-14", "11:00") } : x)));
+    expect(d2.semaines[1].alertes).toEqual([]);
+    // Semaine pas finie : rien encore
+    expect(decompteMois({ docs, mois: "2026-12", maintenantMs: A("2026-12-13", "12:00"), ...paul }).semaines[1].alertes).toEqual([]);
+  });
+  test("mineur : 2 jours de repos d'affilée", () => {
+    const jours = ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-13"];
+    const docs = jours.flatMap((j) => [pt("debut", j, "8:00", { lieu: "depot-kerlys" }), pt("fin", j, "12:00")]);
+    expect(decembre(docs, { mineur: true }).semaines[1].alertes).toEqual(["Pas 2 jours de repos d'affilée (mineur)"]);
+    expect(decembre(docs.filter((x) => x.jour !== "2026-12-13"), { mineur: true }).semaines[1].alertes).toEqual([]);
+  });
+  test("travail de nuit : marqué de 21 h à 6 h, interdit au mineur de 22 h à 6 h", () => {
+    const docs = [pt("debut", "2026-12-08", "22:30", { lieu: "depot-kerlys" }), pt("fin", "2026-12-08", "23:30")];
+    const mineur = decembre(docs, { mineur: true });
+    expect(jourDuDecompte(mineur, "2026-12-08")).toMatchObject({ badges: ["nuit"], alertes: ["Travail de nuit interdit (mineur, 22 h – 6 h)"] });
+    expect(mineur.aVerifier).toContainEqual({ jour: "2026-12-08", code: "alerte", texte: "Travail de nuit interdit (mineur, 22 h – 6 h)" });
+    const majeur = decembre(docs);
+    expect(jourDuDecompte(majeur, "2026-12-08")).toMatchObject({ badges: ["nuit"], alertes: [] });
+    expect(majeur.aVerifier).toEqual([]);
+    // 21:00 pile en fin, 6:00 pile en début : pas de nuit
+    const jour = decembre([pt("debut", "2026-12-09", "6:00", { lieu: "depot-kerlys" }), pt("pause", "2026-12-09", "12:00"),
+      pt("reprise", "2026-12-09", "15:00"), pt("fin", "2026-12-09", "21:00")]);
+    expect(jourDuDecompte(jour, "2026-12-09").badges).toEqual([]);
+  });
+});
+
+describe("à vérifier", () => {
+  test("repos de 11 h, sortie sans début, début en double, retard reçu le lendemain, bon d'équipe démarré", () => {
+    const ts = (jour, hhmm) => ({ toMillis: () => A(jour, hhmm) });
+    const docs = [
+      // 14/12 : fin à 23:30, envoyée en retard et reçue le 15/12 à 0:20 ; le 15/12, reprise à 7:00 (repos de 7 h 30)
+      pt("debut", "2026-12-14", "18:00", { lieu: "depot-kerlys" }),
+      { ...pt("fin", "2026-12-14", "23:30"), heureTelMs: A("2026-12-14", "23:30"), heureMs: A("2026-12-15", "0:20") },
+      pt("debut", "2026-12-15", "7:00", { lieu: "depot-kerlys" }), pt("debut", "2026-12-15", "7:30"), pt("fin", "2026-12-15", "12:00"),
+      pt("fin", "2026-12-16", "16:00"),
+    ];
+    const bons = [{ id: "e1", techNom: "Equipe", demarrePar: "u1", datePrevue: "2026-12-17", heureArrivee: ts("2026-12-17", "8:00") }];
+    const d = decompteMois({ docs, mois: "2026-12", maintenantMs: A("2026-12-17", "10:00"), ...paul, bons });
+    expect(d.aVerifier.map((a) => [a.jour, a.texte])).toEqual([
+      ["2026-12-14", "Fin de journée 23:30 : envoyé en retard (reçu à 0:20 le mar. 15/12)"],
+      ["2026-12-15", "Début de journée 7:30 : déjà en poste, pas compté"],
+      ["2026-12-15", "Repos de 11 h non respecté"],
+      ["2026-12-16", "Fin de journée 16:00 : pas de début pointé"],
+      ["2026-12-17", "1 bon, aucun pointage"],
+    ]);
+  });
+  const docs = [
+    ...journee("2026-12-01", "7:00", "12:00", "13:00", "16:00", { lieu: "derogation", motifDerogation: "cfa" }),
+    ...journee("2026-12-02", "7:00", "12:00", "13:00", "16:00", {}),
+    pt("debut", "2026-12-03", "7:00", { lieu: "depot-kerlys" }),
+    pt("debut", "2026-12-04", "7:00", { lieu: "depot-kerlys" }), pt("pause", "2026-12-04", "12:00"),
+    pt("debut", "2026-12-07", "7:00", { lieu: "depot-kerlys" }),
+    { ...pt("fin", "2026-12-07", "16:00"), heureTelMs: A("2026-12-07", "16:00"), heureMs: A("2026-12-07", "18:30") },
+    pt("debut", "2026-12-08", "7:00", { lieu: "depot-kerlys" }),
+    { id: "o1", type: "sortie", nature: "fin", source: "oubli", heureMs: A("2026-12-08", "16:00"), jour: "2026-12-08", motif: "batterie vide", par: "u1" },
+    pt("debut", "2026-12-09", "7:00", { lieu: "depot-kerlys" }), pt("fin", "2026-12-09", "17:30"),
+    // doublon du 15/12 : ignoré dans le calcul, pas à vérifier
+    pt("debut", "2026-12-15", "7:00", { lieu: "depot-kerlys" }), pt("debut", "2026-12-15", "7:01"), pt("fin", "2026-12-15", "12:00"),
+  ];
+  const bons = [
+    { id: "b1", techNom: "Paul", datePrevue: "2026-12-10", statut: "planifié" },
+    { id: "b2", techNom: "Paul", datePrevue: "2026-12-11", statut: "planifié" },
+    { id: "b3", techNom: "Bruno", datePrevue: "2026-12-14", statut: "planifié" },
+    { id: "b4", techNom: "Paul", datePrevue: "2026-12-21", statut: "planifié" },
+  ];
+  const indispos = [{ techNom: "Paul", dateDebut: "2026-12-11", dateFin: "2026-12-11", motif: "Congé" }];
+  const d = decembre(docs, { bons, indispos });
+
+  test("chaque cas, dans l'ordre des jours", () => {
+    expect(d.aVerifier).toEqual([
+      { jour: "2026-12-01", code: "lieu", texte: "Dérogation : CFA" },
+      { jour: "2026-12-02", code: "lieu", texte: "Début de journée sans lieu" },
+      { jour: "2026-12-03", code: "anomalie", texte: "Début de journée 7:00 : pas de fin de journée pointée" },
+      { jour: "2026-12-04", code: "anomalie", texte: "Pause 12:00 : pas de fin de pause ni de fin de journée pointée" },
+      { jour: "2026-12-07", code: "retard", texte: "Fin de journée 16:00 : envoyé en retard (reçu à 18:30)" },
+      { jour: "2026-12-07", code: "alerte", texte: "6 h sans pause de 20 min" },
+      { jour: "2026-12-08", code: "oubli", texte: "Fin de journée 16:00 : heure déclarée (« batterie vide »)" },
+      { jour: "2026-12-08", code: "alerte", texte: "6 h sans pause de 20 min" },
+      { jour: "2026-12-09", code: "alerte", texte: "10 h dépassées" },
+      { jour: "2026-12-09", code: "alerte", texte: "6 h sans pause de 20 min" },
+      { jour: "2026-12-10", code: "bons", texte: "1 bon, aucun pointage" },
+    ]);
+  });
+  test("badges et lieu visibles dans la grille", () => {
+    expect(jourDuDecompte(d, "2026-12-01")).toMatchObject({ derogation: true, lieu: "Dérogation : CFA", badges: ["derogation"] });
+    expect(jourDuDecompte(d, "2026-12-02")).toMatchObject({ sansLieu: true, lieu: "" });
+    expect(jourDuDecompte(d, "2026-12-07").badges).toEqual(["retard"]);
+    expect(jourDuDecompte(d, "2026-12-08").badges).toEqual(["declare"]);
+    expect(jourDuDecompte(d, "2026-12-11")).toMatchObject({ absence: "Congé", bons: { nb: 1, arriveeMs: null, clotureMs: null } });
+    expect(jourDuDecompte(d, "2026-12-15").minutes).toBe(5 * 60);
+  });
+  test("un pointage annulé n'est plus à vérifier, il reste barré", () => {
+    const annul = { id: "annul-o1", type: "annulation", annule: "o1", jour: "2026-12-08", source: "admin", motif: "faux oubli", par: "adm" };
+    const d2 = decembre([...docs, annul], { bons, indispos });
+    expect(d2.aVerifier.some((a) => a.code === "oubli")).toBe(false);
+    expect(jourDuDecompte(d2, "2026-12-08").badges).toEqual(["annule"]);
+  });
+});
+
+describe("état du jour", () => {
+  const J = "2026-12-14";
+  const etat = (docs, jour, hhmm) => etatDuJour(analyser(docs, { maintenantMs: A(jour, hhmm) }), A(jour, hhmm));
+  const debut = pt("debut", J, "7:00", { lieu: "derogation", motifDerogation: "chantier" });
+  test("pas commencé, en poste, en pause, terminé", () => {
+    expect(etat([], J, "6:00")).toMatchObject({ etat: "pas-commence", texte: "Pas encore commencé", minutes: 0, lieu: "" });
+    expect(etat([debut], J, "9:00")).toMatchObject({
+      etat: "en-poste", texte: "En poste depuis 7:00", minutes: 120, lieu: "Dérogation : Départ direct chantier", derogation: true,
+    });
+    const pause = pt("pause", J, "12:05");
+    expect(etat([debut, pause], J, "12:30")).toMatchObject({ etat: "en-pause", texte: "En pause depuis 12:05" });
+    expect(etat([debut, pause, pt("reprise", J, "12:40"), pt("fin", J, "16:10")], J, "18:00"))
+      .toMatchObject({ etat: "terminee", texte: "Journée terminée à 16:10", minutes: 515 });
+  });
+  test("nuit commencée la veille, début sans lieu", () => {
+    expect(etat([pt("debut", J, "20:00", { lieu: "depot-kerlys" })], "2026-12-15", "1:00"))
+      .toMatchObject({ texte: "En poste depuis lun. 14/12 20:00", jour: J, minutes: 300 });
+    expect(etat([pt("debut", J, "7:00")], J, "8:00").sansLieu).toBe(true);
+  });
+});
+
+describe("bons et absences (indicatif)", () => {
+  const ts = (jour, hhmm) => ({ toMillis: () => A(jour, hhmm) });
+  const bons = [
+    { id: "b1", techNom: "Paul", datePrevue: "2026-12-14", heureArrivee: ts("2026-12-14", "7:42"), heureFin: ts("2026-12-14", "11:10") },
+    { id: "b2", techNom: "Equipe", demarrePar: "u1", datePrevue: "2026-12-14", heureArrivee: ts("2026-12-14", "13:00"), heureFin: ts("2026-12-14", "17:05") },
+    { id: "b3", techNom: "Equipe", demarrePar: "u9", datePrevue: "2026-12-14", heureArrivee: ts("2026-12-14", "6:00") },
+    { id: "b4", techNom: "paul ", datePrevue: "2026-12-15", statut: "planifié" },
+  ];
+  test("bons du salarié : son prénom ou démarrés par son compte", () => {
+    expect(bonsDuSalarie(bons, { prenom: "Paul Antoine", uid: "u1" }).map((b) => b.id)).toEqual(["b1", "b2", "b4"]);
+    // « Equipe » = les techniciens ensemble : comptés pour chaque technicien, pas pour le bureau
+    expect(bonsDuSalarie(bons, { prenom: "Paul Antoine", uid: "u1", equipe: true }).map((b) => b.id)).toEqual(["b1", "b2", "b3", "b4"]);
+    expect(bonsDuSalarie(bons, { prenom: "Marie", uid: "u5" }).map((b) => b.id)).toEqual([]);
+    const m = bonsParJour(bonsDuSalarie(bons, paul));
+    expect(m.get("2026-12-14")).toEqual({ nb: 2, arriveeMs: A("2026-12-14", "7:42"), clotureMs: A("2026-12-14", "17:05") });
+    expect(libelleBons(m.get("2026-12-14"))).toBe("7:42 → 17:05 · 2 bons");
+    expect(libelleBons(m.get("2026-12-15"))).toBe("1 bon prévu");
+    expect(libelleBons({ nb: 1, arriveeMs: A("2026-12-14", "7:42"), clotureMs: null })).toBe("7:42 → pas clôturé");
+  });
+  test("absence notée dans indispos", () => {
+    const i = [{ techNom: "Paul", dateDebut: "2026-12-14", dateFin: "2026-12-16", motif: "Maladie" }, { techNom: "Bruno", dateDebut: "2026-12-17" }];
+    expect(absenceDuJour(i, "Paul", "2026-12-15")).toBe("Maladie");
+    expect(absenceDuJour(i, "Paul", "2026-12-17")).toBe("");
+    expect(absenceDuJour(i, "Bruno", "2026-12-17")).toBe("Absent");
+  });
+});
+
+describe("détail du jour", () => {
+  test("heure retenue, serveur, téléphone, source, auteur, annulation et remplacement", () => {
+    const J = "2026-12-14";
+    const salaries = listeSalaries([{ id: "u1", prenom: "Paul", salarie: "s01" }]);
+    const a = pt("debut", J, "7:00", { id: "a", lieu: "depot-kerlys" });
+    const faux = { id: "f", type: "sortie", nature: "fin", source: "oubli", heureMs: A(J, "18:00"), jour: J, motif: "oubli", par: "u1",
+      creeLe: { toMillis: () => A(J, "18:20") + 13000 } };
+    const annul = { id: "annul-f", type: "annulation", annule: "f", jour: J, source: "admin", motif: "parti à 16:00, AB", par: "adm",
+      creeLe: { toMillis: () => A("2026-12-15", "9:14") + 3000 } };
+    const bon = { id: "b", type: "sortie", nature: "fin", source: "admin", heureMs: A(J, "16:00"), jour: J, motif: "parti à 16:00, AB",
+      remplace: "f", par: "adm", creeLe: { toMillis: () => A("2026-12-15", "9:14") + 3000 } };
+    const docs = [a, faux, annul, bon];
+    const l = lignesDetail(docs, analyser(docs, { maintenantMs: A("2026-12-15", "10:00") }), J, salaries);
+    expect(l.map((x) => x.id)).toEqual(["a", "b", "f"]);
+    expect(l[0]).toMatchObject({
+      nature: "Début de journée", retenue: "7:00", serveur: "7:00:00", serveurLibelle: "Heure serveur", telephone: "6:59:55",
+      source: "Pointage direct", auteur: "Paul", lieu: "Dépôt Kerlys", annule: false, annulable: true,
+    });
+    expect(l[1]).toMatchObject({
+      nature: "Fin de journée", retenue: "16:00", serveurLibelle: "Enregistré (serveur)", serveur: "mar. 15/12 9:14:03",
+      telephone: "—", source: "Ajout de l'admin", auteur: "admin", badge: "admin", remplace: "Fin de journée 18:00", lieu: "",
+    });
+    expect(l[2]).toMatchObject({
+      annule: true, annulable: false, motif: "oubli", serveur: "18:20:13",
+      annulation: { motif: "parti à 16:00, AB", auteur: "admin", le: "mar. 15/12 9:14:03" },
+    });
+    expect(horodatage(null)).toBe("—");
+  });
+});
+
+describe("corrections de l'admin (cas 3 et 4 des règles)", () => {
+  const now = A("2026-12-15", "10:00");
+  const ok = { nature: "fin", date: "2026-12-14", heure: "16:00", motif: "feuille papier, AB" };
+  test("saisie refusée tant qu'elle n'est pas complète", () => {
+    expect(validerAjoutAdmin({ ...ok, nature: "" }, now).erreur).toBe("Choisis la nature du pointage.");
+    expect(validerAjoutAdmin({ ...ok, date: "" }, now).erreur).toBe("Indique la date et l'heure.");
+    expect(validerAjoutAdmin({ ...ok, heure: "25:00" }, now).erreur).toBe("Indique la date et l'heure.");
+    expect(validerAjoutAdmin({ ...ok, date: "2026-12-15", heure: "10:00" }, now).erreur).toBe("Cette heure n'est pas encore passée.");
+    expect(validerAjoutAdmin({ ...ok, date: "2025-11-01" }, now).erreur).toBe("Plus de 400 jours : trop ancien pour être ajouté ici.");
+    expect(validerAjoutAdmin({ ...ok, motif: "  abcd  " }, now).erreur).toBe("Motif obligatoire : 5 à 300 caractères.");
+    expect(validerAjoutAdmin({ ...ok, motif: "a".repeat(301) }, now).ok).toBe(false);
+    expect(motifAdminOk("abcde")).toBe(true);
+  });
+  test("champs écrits : jour en heure de Martinique, motif sans espaces autour", () => {
+    expect(validerAjoutAdmin({ ...ok, heure: "21:30", motif: "  oubli signalé, AB " }, now)).toEqual({
+      ok: true, ms: A("2026-12-14", "21:30"),
+      champs: { type: "sortie", nature: "fin", jour: "2026-12-14", source: "admin", motif: "oubli signalé, AB" },
+    });
+  });
+  test("lieu : obligatoire au 1er début du jour, facultatif ensuite, toujours vérifié", () => {
+    const debut = { ...ok, nature: "debut", heure: "7:00" };
+    expect(validerAjoutAdmin(debut, now, { lieuRequis: true }).erreur).toBe("Choisis le lieu du début de journée.");
+    expect(validerAjoutAdmin({ ...debut, lieu: "derogation" }, now, { lieuRequis: true }).erreur).toBe("Choisis le motif de la dérogation.");
+    expect(validerAjoutAdmin({ ...debut, lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "ab" }, now).ok).toBe(false);
+    expect(validerAjoutAdmin(debut, now).champs).toEqual({ type: "entree", nature: "debut", jour: "2026-12-14", source: "admin", motif: "feuille papier, AB" });
+    expect(validerAjoutAdmin({ ...debut, lieu: "derogation", motifDerogation: "cfa", motifDerogationTexte: "x" }, now, { lieuRequis: true }).champs)
+      .toMatchObject({ lieu: "derogation", motifDerogation: "cfa" });
+    expect(validerAjoutAdmin({ ...ok, lieu: "depot-kerlys" }, now).champs.lieu).toBeUndefined();   // pas de lieu sur une sortie
+  });
+  test("1er début du jour, en ignorant le pointage corrigé", () => {
+    const J = "2026-12-14";
+    const a = analyser([pt("debut", J, "7:00", { id: "d7", lieu: "depot-kerlys" }), pt("fin", J, "12:00")], { maintenantMs: now });
+    expect(premierDebutDuJour(a, A(J, "14:00"))).toBe(false);
+    expect(premierDebutDuJour(a, A(J, "6:00"))).toBe(true);
+    expect(premierDebutDuJour(a, A(J, "7:30"), "d7")).toBe(true);
+  });
+  test("ajout : exactement les champs permis par le cas 3", () => {
+    const v = validerAjoutAdmin({ ...ok, nature: "debut", heure: "7:00", lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "rdv banque" }, now, { lieuRequis: true });
+    const d = documentAjout(v, "adm", fb);
+    expect(Object.keys(d).sort()).toEqual(["creeLe", "heure", "jour", "lieu", "motif", "motifDerogation", "motifDerogationTexte", "nature", "par", "source", "type"]);
+    expect(d).toMatchObject({ type: "entree", nature: "debut", heure: { ms: A("2026-12-14", "7:00") }, jour: "2026-12-14", source: "admin", par: "adm", creeLe: "serveur" });
+    const c = documentAjout(validerAjoutAdmin(ok, now), "adm", fb, "x1");
+    expect(Object.keys(c).sort()).toEqual(["creeLe", "heure", "jour", "motif", "nature", "par", "remplace", "source", "type"]);
+    expect(c.remplace).toBe("x1");
+    const permis = ["type", "nature", "heure", "jour", "lieu", "motifDerogation", "motifDerogationTexte", "source", "motif", "remplace", "par", "creeLe"];
+    [d, c].forEach((x) => expect(Object.keys(x).every((k) => permis.includes(k))).toBe(true));
+  });
+  test("annulation : id annul-<id>, champ jour du pointage visé, exactement les champs du cas 4", () => {
+    const p = { ...pt("fin", "2026-12-14", "16:00", { id: "x1" }), jour: "2026-12-14" };
+    const d = documentAnnulation(p, "  doublon, AB ", "adm", fb);
+    expect(d).toEqual({ type: "annulation", annule: "x1", jour: "2026-12-14", source: "admin", motif: "doublon, AB", par: "adm", creeLe: "serveur" });
+    expect(idAnnulation("x1")).toBe("annul-x1");
+    expect(annulable(p)).toBe(true);
+    expect(annulable({ ...p, annule: true })).toBe(false);
+    expect(annulable({ ...p, jour: undefined })).toBe(false);
+    expect(annulable({ id: "annul-x1", type: "annulation", jour: "2026-12-14" })).toBe(false);
+  });
+  test("nature proposée pour corriger un pointage ancien sans nature", () => {
+    expect(natureParDefaut({ type: "entree", lieu: "depot-kerlys" })).toBe("debut");
+    expect(natureParDefaut({ type: "entree" })).toBe("reprise");
+    expect(natureParDefaut({ type: "sortie" })).toBe("pause");
+    expect(natureParDefaut({ type: "sortie", nature: "fin" })).toBe("fin");
+  });
+});
+
+describe("export CSV", () => {
+  const lignes = (texte) => texte.replace(/^﻿/, "").split("\r\n").filter(Boolean);
+  test("BOM, « ; », une ligne par jour, total par semaine et du mois", () => {
+    const docs = [...huitHeures("2026-12-07"), ...journee("2026-12-08", "7:00", "12:00", "12:30", "16:00", { lieu: "derogation", motifDerogation: "cfa" })];
+    const t = csvMois([{ prenom: "Paul", decompte: decembre(docs) }]);
+    expect(t.startsWith("﻿")).toBe(true);
+    const l = lignes(t);
+    expect(l[0]).toBe(ENTETE_CSV.join(";"));
+    expect(l).toHaveLength(1 + 31 + 5 + 1);
+    expect(l[1]).toBe("01/12/2026;Paul;;;;0:00;0,00;;;;;;");
+    expect(l).toContain("07/12/2026;Paul;7:00;16:00;12:00–13:00;8:00;8,00;Dépôt Kerlys;;;;;");
+    expect(l).toContain("08/12/2026;Paul;7:00;16:00;12:00–12:30;8:30;8,50;Dérogation;CFA;dérogation;;;");
+    expect(l).toContain("25/12/2026;Paul;;;;0:00;0,00;;;;;Noël;");
+    expect(l).toContain("Total semaine du lun. 30/11 au dim. 6/12 (semaine entière);Paul;;;;0:00;0,00;;;;;;0:00");
+    expect(l).toContain("Total semaine du lun. 7/12 au dim. 13/12;Paul;;;;16:30;16,50;;;;;;0:00");
+    expect(l[l.length - 1]).toBe("Total décembre 2026;Paul;;;;16:30;16,50;;;;2 jours travaillés;;0:00");
+    expect(l).toContain("Total semaine du lun. 28/12 au dim. 3/1 (semaine entière);Paul;;;;0:00;0,00;;;;;;compté en janvier 2027");
+  });
+  test("tous les salariés à la suite, nom du fichier", () => {
+    const t = csvMois([{ prenom: "Paul", decompte: decembre([]) }, { prenom: "Alice", decompte: decembre([]) }]);
+    expect(lignes(t)).toHaveLength(1 + 2 * 37);
+    expect(nomFichierCsv("2026-12", "s01")).toBe("pointage-2026-12-s01.csv");
+    expect(nomFichierCsv("2026-12")).toBe("pointage-2026-12-tous.csv");
+  });
+  test("cellules : guillemets, retours à la ligne, formules neutralisées", () => {
+    expect(cellule("a;b")).toBe('"a;b"');
+    expect(cellule('dit "non"')).toBe('"dit ""non"""');
+    expect(cellule("ligne 1\nligne 2")).toBe("ligne 1 ligne 2");
+    expect(cellule("=SOMME(A1)")).toBe("'=SOMME(A1)");
+    expect(cellule("-2")).toBe("'-2");
+    expect(cellule(null)).toBe("");
+  });
+  test("durées en h:min et en décimal, minutes exactes jusqu'à l'export", () => {
+    expect(hmin(473)).toBe("7:53");
+    expect(decimal(473)).toBe("7,88");
+    expect(hmin(0.4)).toBe("0:00");
+    expect(decimal(2 * 60 + 30)).toBe("2,50");
+  });
+});
+
+// Garde-fou : l'heure de Martinique (UTC-4) sert au jour écrit dans le document
+test("21:30 en Martinique reste le jour même", () => {
+  expect(validerAjoutAdmin({ nature: "fin", date: "2026-12-14", heure: "21:30", motif: "papier, AB" }, A("2026-12-15", "0:30")).champs.jour).toBe("2026-12-14");
+  expect(A("2026-12-14", "21:30") - A("2026-12-14", "0:00")).toBe(21 * HEURE + 30 * MINUTE);
+});

@@ -2,12 +2,13 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { collection, getDocs } from "firebase/firestore";
 import { db } from "../firebase";
 import {
-  MINUTE, JOUR, jourMq, heureMq, heureChamp, instantMq, ajouterJours, ajouterMois, lundiDe, jourSemaine,
-  libelleJour, libelleJourLong, libelleMois, fmtDuree, ecartHorlogeMin,
+  MINUTE, HEURE, jourMq, heureMq, heureChamp, instantMq, ajouterJours, libelleJour, libelleJourLong, fmtDuree,
+  ecartHorlogeMin,
 } from "../pointage/tempsMq";
 import {
-  LIEUX, MOTIFS_DEROGATION, TEXTE_MAX, longueur, validerLieu, libelleLieu, depuisFile, fusionner, analyser,
-  prochaineAction, oublisRecents, totalMinutes, alerteSemaine, ventilerSemaine, ferie,
+  LIEUX, DEPOTS, MOTIFS_DEROGATION, TEXTE_MAX, NATURES, ORDRE_NATURES, longueur, validerLieu, libelleLieu,
+  natureDe, libelleNature, estDebut, depuisFile, fusionner, analyser, etatPointage, boutonsActifs, finRequalifiee,
+  oublisRecents, journeeDe, journeeEnCours, pointagesJournee, segmentsJour,
 } from "../pointage/calcul";
 import {
   abonner, ajouterFile, envoyer, garderJournal, lireCache, lireFile, lireJournal, lireRefus, nouvelId, retirerRefus,
@@ -15,8 +16,13 @@ import {
 } from "../pointage/file";
 
 // Carte « Mon pointage » (PR 1 « Ma journée ») : visible seulement si la fiche users porte un
-// champ salarie. Ni géolocalisation ni photo. À la 1re prise de poste du jour, le lieu est
-// obligatoire (dépôt Dillon, dépôt Eucharis ou dérogation avec motif). Rien n'est jamais bloqué.
+// champ salarie. Ni géolocalisation ni photo. Trois boutons toujours visibles : « Début de
+// journée », « Pause » (« Fin de pause » pendant une pause) et « Fin de journée ». Au 1er début
+// de journée du jour, le lieu est demandé (Dépôt Kerlys, Dépôt Dillon 3000, ou « Je ne suis pas
+// au dépôt » avec un motif). Rien n'est jamais bloqué.
+// Décision du 09/12/2026 : le salarié ne voit que sa journée en cours (bloc « Aujourd'hui »), ni
+// historique ni total de la semaine, et ne déclare un oubli que pour cette journée. Les jours
+// passés se corrigent par l'admin : la carte dit seulement de prévenir le bureau.
 
 const C = { vert: "#35B499", vertFonce: "#0e6b50", orange: "#E8845C", texte: "#1a1a1a", gris: "#777", bord: "#e0ddd8" };
 const ORANGE = { background: "#f5e8d8", border: "0.5px solid #e8c9b8", color: "#6b4a31" };
@@ -34,11 +40,86 @@ const champ = { width: "100%", padding: "10px 12px", fontSize: 16, border: `1px 
 const etiquette = { fontSize: 13, fontWeight: 600, color: C.texte, margin: "10px 0 6px" };
 const pastille = { display: "inline-block", fontSize: 11, padding: "2px 8px", borderRadius: 20, margin: "2px 4px 2px 0", ...ORANGE };
 
+// Couleur de chaque bouton quand il est actif
+const COULEUR = { debut: C.vert, pause: C.orange, reprise: C.vert, fin: "#4a5a6a" };
+// Bouton de pointage : actif en couleur, sinon visible mais grisé
+const bouton = (actif, fond, choisi) => ({
+  minHeight: 58, padding: "6px 4px", borderRadius: 10, fontSize: 15, fontWeight: 700, lineHeight: 1.15,
+  ...(actif
+    ? { background: fond, color: "white", border: "none", cursor: "pointer", boxShadow: choisi ? `0 0 0 3px ${fond}55` : "none" }
+    : { background: "#f1efeb", color: "#8a847c", border: `1px solid ${C.bord}`, cursor: "default" }),
+});
+
 const LIEU_VIDE = { lieu: "", motifDerogation: "", motifDerogationTexte: "" };
-const LIBELLE_TYPE = { entree: "début", sortie: "fin" };
-const BOUTON = { debut: "Je commence", reprise: "Je reprends", sortie: "J'arrête (pause ou fin de journée)" };
-const normNom = (s) => (s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").trim().toLowerCase();
+const BADGE = { retard: "envoi en retard", declare: "heure déclarée", admin: "ajout de l'admin" };
+const maj1 = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const normNom = (s) => (s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
 const SALARIE_OK = /^[A-Za-z0-9_-]{1,40}$/;
+
+// Oubli déclaré : les règles refusent une heure de plus de 24 h ; 10 min de marge pour l'envoi
+const DECLARATION_MAX_MS = 24 * HEURE - 10 * MINUTE;
+// Anomalie d'un jour passé : ce qui manque, sans les heures (l'admin corrige)
+const MANQUE = { "non-close": "une fin de journée", "sortie-sans-entree": "un début de journée", "pause-non-close": "une fin de pause" };
+// Anomalie de la journée en cours, à côté du pointage concerné
+const ANOMALIE = {
+  "non-close": "pas de fin de journée pointée",
+  "pause-non-close": "pas de fin de pause ni de fin de journée pointée",
+  "sortie-sans-entree": "pas de début pointé",
+  "entree-en-double": "déjà en poste, pas compté",
+  doublon: "pointage en double, pas compté",
+};
+const nom = (p) => `${maj1(libelleNature(p))} ${heureMq(p.ms)}`;
+
+// Heure HH:MM déclarée → instant. Pas de choix du jour : aujourd'hui. Pendant une nuit commencée
+// la veille (jour), la veille si l'heure n'est pas encore passée aujourd'hui et tombe dans cette
+// nuit (au plus 1 h avant son début, pour un début pointé en retard) ; sinon l'heure d'aujourd'hui,
+// refusée ensuite (« pas encore passée »).
+function instantDeclare(heure, jour, nowMs, debutNuitMs) {
+  const auj = jourMq(nowMs);
+  const ms = instantMq(auj, heure);
+  if (ms == null || jour === auj || ms <= nowMs || debutNuitMs == null) return ms;
+  const v = instantMq(jour, heure);
+  return v >= debutNuitMs - HEURE ? v : ms;
+}
+
+// Précisions d'un pointage dans la liste du jour : lieu, journée arrêtée, badge, attente, annulation
+function precisions(p, arretee) {
+  if (p.annule) return ` (annulé${p.motifAnnulation ? ` : ${p.motifAnnulation}` : ""})`;
+  const l = [estDebut(p) ? libelleLieu(p) : ""];
+  if (arretee.has(p.id)) l.push(`journée arrêtée à ${heureMq(arretee.get(p.id))}`);
+  if (p.badge) l.push(BADGE[p.badge]);
+  if (p.enAttente) l.push("en attente de réseau");
+  const t = l.filter(Boolean);
+  return t.length ? ` (${t.join(", ")})` : "";
+}
+
+// Bloc « Aujourd'hui » : pointages de la journée en cours, son total, ses anomalies et ses alertes
+function Journee({ titre, j, pointages, anomalies }) {
+  const periodes = j ? j.periodes : [];
+  const arretee = new Map(periodes.filter((p) => p.requalifiee).map((p) => [p.requalifiee.id, p.finMs]));
+  return (
+    <div style={{ background: "#faf7f2", borderRadius: 10, padding: "8px 10px", margin: "8px 0 4px", fontSize: 13, lineHeight: 1.45, border: `0.5px solid ${C.bord}` }}>
+      <div><b>{titre}</b> : <b>{fmtDuree(j ? j.minutes : 0)}</b></div>
+      {pointages.length === 0
+        ? <div style={{ color: C.gris }}>Aucun pointage.</div>
+        : (
+          <div>
+            {pointages.map((p, i) => (
+              <React.Fragment key={p.id}>
+                {i > 0 && " · "}
+                <span style={p.annule ? { textDecoration: "line-through", color: C.gris } : null}>{nom(p)}</span>
+                {precisions(p, arretee)}
+              </React.Fragment>
+            ))}
+          </div>
+        )}
+      {anomalies.map((a) => (
+        <div key={`${a.type}-${a.ms}`} style={{ fontSize: 12, color: "#c0392b" }}>{nom(a.pointage)} : {ANOMALIE[a.type]}</div>
+      ))}
+      {j && j.alertes.length > 0 && <div style={{ marginTop: 4 }}>{j.alertes.map((a) => <span key={a} style={pastille}>{a}</span>)}</div>}
+    </div>
+  );
+}
 
 // Si la carte plante, elle s'efface sans emporter l'écran des bons
 class Garde extends React.Component {
@@ -60,7 +141,7 @@ export default function PointageCarte(props) {
   return <Garde><Carte {...props} sid={sid} /></Garde>;
 }
 
-function Option({ actif, onClick, titre, detail }) {
+function Option({ actif, onClick, titre }) {
   return (
     <button type="button" onClick={onClick} style={{
       display: "block", width: "100%", textAlign: "left", minHeight: 44, padding: "8px 12px", margin: "0 0 6px",
@@ -68,22 +149,37 @@ function Option({ actif, onClick, titre, detail }) {
       background: actif ? "#e1f5ee" : "white", color: C.texte, fontSize: 14, fontWeight: actif ? 700 : 500,
     }}>
       {actif ? "● " : "○ "}{titre}
-      {detail && <span style={{ display: "block", fontSize: 11, fontWeight: 400, color: C.gris, marginTop: 2 }}>{detail}</span>}
     </button>
   );
 }
 
-// Choix du lieu de la 1re prise de poste du jour, motif obligatoire en cas de dérogation
-function ChoixLieu({ valeur, onChange }) {
+// Lieu du 1er début de journée : deux grands choix (les dépôts) et, en dessous, un lien discret
+// « Je ne suis pas au dépôt » qui ouvre la dérogation avec son motif
+function ChoixLieu({ valeur, onChange, question = "Où es-tu ?" }) {
   const maj = (k, v) => onChange({ ...valeur, [k]: v });
   const texte = valeur.motifDerogationTexte || "";
+  const derogation = valeur.lieu === "derogation";
   return (
     <div>
-      <p style={etiquette}>Où commences-tu ?</p>
-      {LIEUX.map((l) => <Option key={l.code} actif={valeur.lieu === l.code} onClick={() => maj("lieu", l.code)} titre={l.label} detail={l.detail} />)}
-      {valeur.lieu === "derogation" && (
+      <p style={etiquette}>{question}</p>
+      {DEPOTS.map((l) => {
+        const actif = valeur.lieu === l.code;
+        return (
+          <button key={l.code} type="button" onClick={() => onChange({ ...LIEU_VIDE, lieu: l.code })} style={{
+            display: "block", width: "100%", minHeight: 52, margin: "0 0 8px", borderRadius: 10, cursor: "pointer",
+            border: `${actif ? 2 : 1}px solid ${actif ? C.vert : C.bord}`, background: actif ? "#e1f5ee" : "white",
+            color: C.texte, fontSize: 16, fontWeight: 700,
+          }}>{actif ? "✓ " : ""}{l.label}</button>
+        );
+      })}
+      {!derogation && (
+        <button type="button" style={{ ...petitLien, color: C.gris, padding: "12px 0", marginTop: 2 }} onClick={() => onChange({ ...LIEU_VIDE, lieu: "derogation" })}>
+          Je ne suis pas au dépôt
+        </button>
+      )}
+      {derogation && (
         <>
-          <p style={etiquette}>Motif de la dérogation</p>
+          <p style={etiquette}>Je ne suis pas au dépôt : pourquoi ?</p>
           {MOTIFS_DEROGATION.map((m) => <Option key={m.code} actif={valeur.motifDerogation === m.code} onClick={() => maj("motifDerogation", m.code)} titre={m.label} />)}
           {valeur.motifDerogation === "autre" && (
             <>
@@ -98,32 +194,29 @@ function ChoixLieu({ valeur, onChange }) {
   );
 }
 
-// « Déclarer l'heure » : oubli de pointage, 7 jours au plus, marqué « déclaré »
-function Declaration({ valeur, onChange, premiere, erreur, maintenant, onValider, onAnnuler }) {
+// « J'ai oublié de pointer » : journée en cours seulement, marqué « heure déclarée »
+function Declaration({ valeur, onChange, portee, noteJour, premiere, finPause, erreur, onValider, onAnnuler }) {
   const maj = (k, v) => onChange({ ...valeur, [k]: v });
-  const auj = jourMq(maintenant);
-  const jours = Array.from({ length: 8 }, (_, i) => ajouterJours(auj, -i));
   return (
     <div style={{ borderTop: `0.5px solid ${C.bord}`, marginTop: 8, paddingTop: 8 }}>
       <p style={{ ...etiquette, marginTop: 0 }}>Déclarer une heure oubliée</p>
-      <p style={{ fontSize: 12, color: C.gris, margin: "0 0 6px" }}>7 jours au plus. Le pointage sera marqué « déclaré » et vérifié par la direction.</p>
-      <div style={{ display: "flex", gap: 6 }}>
-        {["entree", "sortie"].map((t) => (
-          <div key={t} style={{ flex: 1 }}>
-            <Option actif={valeur.type === t} onClick={() => maj("type", t)}
-              titre={t === "entree" ? "Un début" : "Une fin"} detail={t === "entree" ? "Je commence / Je reprends" : "J'arrête"} />
-          </div>
-        ))}
+      <p style={{ fontSize: 12, color: C.gris, margin: "0 0 6px" }}>
+        {portee} Le pointage sera marqué «&nbsp;heure déclarée&nbsp;» et vérifié par la direction. Pour un autre jour, préviens le bureau.
+      </p>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", columnGap: 6 }}>
+        {ORDRE_NATURES.map((n) => <Option key={n} actif={valeur.nature === n} onClick={() => maj("nature", n)} titre={NATURES[n].label} />)}
       </div>
-      <div style={{ display: "flex", gap: 6 }}>
-        <select value={valeur.jour} onChange={(e) => maj("jour", e.target.value)} style={{ ...champ, flex: 2 }}>
-          {jours.map((j, i) => <option key={j} value={j}>{i === 0 ? "Aujourd'hui" : i === 1 ? `Hier (${libelleJour(j)})` : libelleJour(j)}</option>)}
-        </select>
-        <input type="time" value={valeur.heure} onChange={(e) => maj("heure", e.target.value)} style={{ ...champ, flex: 1 }} />
-      </div>
+      <input type="time" value={valeur.heure} onChange={(e) => maj("heure", e.target.value)} style={champ} />
+      {noteJour && <p style={{ fontSize: 12, color: C.gris, margin: "2px 0 0" }}>{noteJour}</p>}
+      {finPause != null && (
+        <p style={encart(ORANGE)}>
+          Ta pause de {heureMq(finPause)} n'a pas de fin de pause : ta journée s'arrêtera à {heureMq(finPause)}.
+          Si tu as repris, choisis d'abord «&nbsp;Fin de pause&nbsp;».
+        </p>
+      )}
       <input type="text" value={valeur.motif} onChange={(e) => maj("motif", e.target.value)} maxLength={600}
         placeholder="Pourquoi n'as-tu pas pointé ? (obligatoire)" style={{ ...champ, marginTop: 6 }} />
-      {premiere && <ChoixLieu valeur={valeur.choix} onChange={(c) => maj("choix", c)} />}
+      {premiere && <ChoixLieu question="Où as-tu commencé ?" valeur={valeur.choix} onChange={(c) => maj("choix", c)} />}
       {erreur && <p style={encart(ROUGE)}>{erreur}</p>}
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
         <button type="button" style={second} onClick={onAnnuler}>Annuler</button>
@@ -136,7 +229,6 @@ function Declaration({ valeur, onChange, premiere, erreur, maintenant, onValider
 function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const uid = user.uid;
   const mineur = profil.mineur === true;
-  const heuresHebdo = Number(profil.heuresHebdo) || 0;
   const prenom = String(profil.prenom || user.displayName || "").split(" ")[0];
 
   const [maintenant, setMaintenant] = useState(() => Date.now());
@@ -147,16 +239,15 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const [file, setFile] = useState(() => lireFile(sid));
   const [confirmes, setConfirmes] = useState(() => lireCache(sid, uid).confirmes);   // confirmés, pas encore relus
   const [refus, setRefus] = useState(() => lireRefus(sid));
-  const [action, setAction] = useState(null);       // { type, premiere } : confirmation en cours
+  const [action, setAction] = useState(null);       // { nature } : confirmation en cours
   const [choix, setChoix] = useState(LIEU_VIDE);
   const [erreur, setErreur] = useState("");
-  const [info, setInfo] = useState("");
+  const [info, setInfo] = useState(null);         // { texte, id } : « C'est noté… » du dernier pointage
   const [declaration, setDeclaration] = useState(null);
-  const [historique, setHistorique] = useState(false);
   const [ecartHorloge, setEcartHorloge] = useState(null);   // minutes, positif : le téléphone avance
   const [absent, setAbsent] = useState({ jour: null, valeur: null });   // absence dans indispos, pour ce jour-là
-  const [version, setVersion] = useState(0);   // ↻ : l'historique relit aussi le serveur
 
+  // 10 jours relus : anomalies des 7 derniers jours (sans les heures) et repos depuis la veille
   const charger = useCallback(async () => {
     const auj = jourMq(Date.now());
     try {
@@ -180,7 +271,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       setFile(lireFile(sid));
       setRefus(lireRefus(sid));
       if (evt === "confirme" && item) { setConfirmes(lireCache(sid, uid).confirmes); charger(); }
-      if (evt === "refus" && item) setInfo("");
+      if (evt === "refus" && item) setInfo(null);
     });
     const enLigne = () => { verifierFile(db, sid, uid); charger(); };
     window.addEventListener("online", enLigne);
@@ -221,17 +312,27 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const analyse = useMemo(() => analyser(docs, { maintenantMs: maintenant, mineur }), [docs, maintenant, mineur]);
 
   const auj = jourMq(maintenant);
-  const prochaine = prochaineAction(analyse, maintenant);
-  const jourAuj = analyse.jours.get(auj);
-  const lundi = lundiDe(auj);
-  const minutesSemaine = totalMinutes(analyse.jours, lundi, ajouterJours(lundi, 6));
-  const oublis = oublisRecents(analyse, maintenant).slice(-3);
+  const ep = etatPointage(analyse, maintenant);
+  const actifs = boutonsActifs(ep.etat);
+  // Journée en cours : la seule que le salarié voit (aujourd'hui, ou une nuit commencée la veille)
+  const jc = journeeEnCours(analyse, ep, maintenant);
+  // « C'est noté… » : affiché tant que son pointage appartient à la journée en cours (effacé après
+  // minuit si l'app reste ouverte, ou à 6 h après une nuit)
+  const pointageInfo = info ? analyse.pointages.find((p) => p.id === info.id) : null;
+  const texteInfo = pointageInfo && journeeDe(analyse, pointageInfo) === jc ? info.texte : "";
+  const jourJc = analyse.jours.get(jc) || null;
+  const pointagesJc = pointagesJournee(analyse, jc);
+  const anomaliesJc = analyse.anomalies.filter((a) => a.jour === jc);
+  // Jours passés : ce qui manque, une fois par jour et par type, sans les heures
+  const vus = new Set();
+  const oublis = oublisRecents(analyse, maintenant)
+    .filter((o) => o.jour !== jc && !vus.has(`${o.type}-${o.jour}`) && vus.add(`${o.type}-${o.jour}`))
+    .slice(-3);
   const enAttente = file.filter((i) => maintenant - (i.ajouteLe || 0) > 10000).length;
-  const alertes = [...(jourAuj ? jourAuj.alertes : []), alerteSemaine(minutesSemaine, mineur)].filter(Boolean);
   const pret = etat !== "chargement" || patience || serveur != null;
 
-  // Carte orange : des bons aujourd'hui, pas encore pris son poste, pas absent dans indispos ce jour-là
-  const doitCommencer = etat === "ok" && bonsAujourdhui > 0 && prochaine === "debut";
+  // Carte orange : des bons aujourd'hui, pas encore commencé, pas absent dans indispos ce jour-là
+  const doitCommencer = etat === "ok" && bonsAujourdhui > 0 && ep.etat === "hors-poste" && !ep.dejaCommence;
   useEffect(() => {
     if (!doitCommencer || absent.jour === auj) return;
     let fini = false;
@@ -248,67 +349,105 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   }, [doitCommencer, absent.jour, auj, prenom]);
   const orange = doitCommencer && absent.jour === auj && absent.valeur === false;
 
+  // État en une ligne ; le total est dans le bloc « Aujourd'hui »
+  const quand = (ms) => (jourMq(ms) === auj ? heureMq(ms) : `${libelleJour(jourMq(ms))} ${heureMq(ms)}`);
+  const finJc = jourJc ? jourJc.periodes.reduce((m, p) => Math.max(m, p.finMs), 0) : 0;
   let statut = "Pas encore commencé aujourd'hui";
-  if (analyse.enCours) {
-    const e = analyse.enCours;
-    statut = e.jour === auj
-      ? `En poste depuis ${heureMq(e.debutMs)} · aujourd'hui ${fmtDuree(jourAuj.minutes)}`
-      : `En poste depuis ${libelleJour(e.jour)} ${heureMq(e.debutMs)} · ${fmtDuree(e.ms / MINUTE)}`;
-  } else if (prochaine === "reprise") {
-    const sortie = jourAuj.pointages.filter((p) => !p.annule && p.type === "sortie").pop();
-    statut = sortie
-      ? `Hors poste depuis ${heureMq(sortie.ms)} · aujourd'hui ${fmtDuree(jourAuj.minutes)}`
-      : `Aujourd'hui ${fmtDuree(jourAuj.minutes)}`;
-  }
+  if (ep.etat === "en-poste") statut = `En poste depuis ${quand(analyse.enCours.debutMs)}`;
+  else if (ep.etat === "en-pause") statut = `En pause depuis ${quand(ep.depuisMs)}`;
+  else if (finJc) statut = jc === auj ? `Journée terminée à ${heureMq(finJc)}` : `Journée du ${libelleJour(jc)} terminée à ${heureMq(finJc)}`;
 
-  const actualiser = () => { setMaintenant(Date.now()); setVersion((v) => v + 1); verifierFile(db, sid, uid); charger(); };
+  const actualiser = () => { setMaintenant(Date.now()); verifierFile(db, sid, uid); charger(); };
 
-  const ouvrir = () => {
+  // Confirmation en cours, seulement si le bouton est encore actif dans l'état actuel
+  const aConfirmer = action && actifs[action.nature] ? action : null;
+  const premiere = !!aConfirmer && aConfirmer.nature === "debut" && !ep.dejaCommence;   // lieu demandé
+  // « Fin de journée » pendant une pause : la journée s'arrête au début de la pause
+  const finPause = aConfirmer && aConfirmer.nature === "fin" && ep.etat === "en-pause" ? ep.depuisMs : null;
+
+  const ouvrir = (nature) => {
+    if (!pret || !actifs[nature] || (aConfirmer && aConfirmer.nature === nature)) return;
     setMaintenant(Date.now());
-    setAction({ type: prochaine === "sortie" ? "sortie" : "entree", premiere: prochaine === "debut" });
+    setAction({ nature });
     setChoix(LIEU_VIDE);
     setErreur("");
-    setInfo("");
+    setInfo(null);
     setDeclaration(null);
   };
 
   const confirmer = () => {
+    if (!aConfirmer) { setAction(null); return; }
     const t = Date.now();
+    const nature = aConfirmer.nature;
     let champs = {};
-    if (action.premiere) {
+    if (premiere) {
       const v = validerLieu(choix);
       if (!v.ok) { setErreur(v.erreur); return; }
       champs = v.champs;
     }
-    const item = { id: nouvelId(db, sid), sid, source: "app", type: action.type, heureTelMs: t, jour: jourMq(t), par: uid, ajouteLe: t, ...champs };
+    const item = { id: nouvelId(db, sid), sid, source: "app", type: NATURES[nature].type, nature, heureTelMs: t, jour: jourMq(t),
+      par: uid, ajouteLe: t, ...champs };
     ajouterFile(sid, item);
     envoyer(db, sid, uid, item);
     setAction(null);
     setMaintenant(t);
-    setInfo(`C'est noté : ${action.type === "sortie" ? "arrêt" : action.premiere ? "début" : "reprise"} à ${heureMq(t)}.`);
+    setInfo({ id: item.id, texte: finPause != null
+      ? `C'est noté : journée terminée à ${heureMq(finPause)}, au début de ta pause.`
+      : `C'est noté : ${NATURES[nature].label.toLowerCase()} à ${heureMq(t)}${champs.lieu ? ` (${libelleLieu(champs)})` : ""}.` });
   };
 
   const ouvrirDeclaration = (init = {}) => {
+    setMaintenant(Date.now());
     setAction(null);
-    setInfo("");
+    setInfo(null);
     setErreur("");
-    setDeclaration({ type: prochaine === "sortie" ? "sortie" : "entree", jour: auj, heure: "", motif: "", choix: LIEU_VIDE, depuisRefus: null, ...init });
+    setDeclaration({ nature: null, heure: "", motif: "", choix: LIEU_VIDE, depuisRefus: null, ...init });
   };
 
-  // Déclaration d'un début : lieu demandé s'il n'y a pas d'entrée plus tôt ce jour-là
-  const msDecl = declaration ? instantMq(declaration.jour, declaration.heure) : null;
-  const jourDecl = declaration ? analyse.jours.get(declaration.jour) : null;
-  const premiereDecl = !!declaration && declaration.type === "entree" &&
-    !(jourDecl && jourDecl.pointages.some((p) => !p.annule && p.type === "entree" && (msDecl == null || p.ms < msDecl)));
+  // Heure du serveur (estimée) : les règles refusent une déclaration de plus de 24 h
+  const nowServeur = maintenant - corrHorloge;
+  const aujServeur = jourMq(nowServeur);
+  // Nuit commencée la veille : début du dernier segment de la journée en cours (une heure de la
+  // veille d'avant n'est pas prise pour cette nuit)
+  const segmentsJc = jourJc ? segmentsJour(jourJc.periodes) : [];
+  const debutNuit = segmentsJc.length ? segmentsJc[segmentsJc.length - 1].debutMs : null;
+  // Pointage (refusé) qu'on peut encore déclarer, dans les 24 h : aujourd'hui, ou la nuit en cours
+  // commencée la veille (les mêmes heures que la déclaration accepte)
+  const declarable = (ms) => Number.isFinite(ms) && ms >= nowServeur - DECLARATION_MAX_MS && (jourMq(ms) === aujServeur
+    || (jourMq(ms) === jc && debutNuit != null && ms >= debutNuit - HEURE));
+  // Déclaration d'un début de journée : lieu demandé s'il n'y a pas de début plus tôt ce jour-là
+  const msDecl = declaration ? instantDeclare(declaration.heure, jc, nowServeur, debutNuit) : null;
+  const jourDecl = declaration ? analyse.jours.get(jourMq(msDecl ?? nowServeur)) : null;
+  const premiereDecl = !!declaration && declaration.nature === "debut" &&
+    !(jourDecl && jourDecl.pointages.some((p) => estDebut(p) && (msDecl == null || p.ms < msDecl)));
+  // Journée que compléterait le pointage déclaré (même calcul que l'affichage) : seulement la journée
+  // en cours ou aujourd'hui. Une heure d'après minuit qui ferait la fin d'une pause ou d'une journée
+  // de la veille est refusée : les jours passés, c'est le bureau qui corrige.
+  let jourEssai = null;
+  if (declaration && NATURES[declaration.nature] && msDecl != null) {
+    const essai = { id: "essai-declaration", type: NATURES[declaration.nature].type, nature: declaration.nature, source: "oubli", heureMs: msDecl };
+    const a = analyser([...docs, essai], { maintenantMs: maintenant, mineur });
+    const p = a.pointages.find((x) => x.id === essai.id);
+    jourEssai = p ? journeeDe(a, p) : null;
+  }
+  const autreJournee = jourEssai != null && jourEssai !== jc && jourEssai !== aujServeur;
+  // Fin de journée déclarée après une pause sans fin de pause : la journée s'arrêtera au début de la pause
+  const finPauseDecl = declaration && declaration.nature === "fin" && msDecl != null && !autreJournee
+    ? finRequalifiee(docs, msDecl, maintenant) : null;
 
   const declarer = () => {
     const v = declaration;
     const t = Date.now();
     const tServeur = t - corrHorloge;   // les règles comparent à l'heure du serveur
     const motif = (v.motif || "").trim();
+    if (!NATURES[v.nature]) { setErreur("Choisis ce que tu as oublié de pointer."); return; }
     if (msDecl == null) { setErreur("Indique l'heure."); return; }
-    if (msDecl > tServeur - MINUTE) { setErreur("Cette heure n'est pas encore passée."); return; }
-    if (msDecl < tServeur - 7 * JOUR + 10 * MINUTE) { setErreur("Plus de 7 jours : demande à la direction de l'ajouter."); return; }
+    if (msDecl > tServeur - MINUTE) {
+      setErreur(jc === aujServeur ? "Cette heure n'est pas encore passée aujourd'hui. Pour hier, préviens le bureau." : "Cette heure n'est pas encore passée.");
+      return;
+    }
+    if (msDecl < tServeur - DECLARATION_MAX_MS) { setErreur("Trop ancien pour être déclaré ici : préviens le bureau."); return; }
+    if (autreJournee) { setErreur(`Ce pointage compléterait ta journée du ${libelleJourLong(jourEssai)} : préviens le bureau.`); return; }
     if (longueur(motif) < 3 || longueur(motif) > 300) { setErreur("Explique en quelques mots pourquoi tu n'as pas pointé (3 à 300 caractères)."); return; }
     let champs = {};
     if (premiereDecl) {
@@ -316,20 +455,28 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       if (!r.ok) { setErreur(r.erreur); return; }
       champs = r.champs;
     }
-    const item = { id: nouvelId(db, sid), sid, source: "oubli", type: v.type, heureMs: msDecl, jour: jourMq(msDecl), motif, par: uid, ajouteLe: t, ...champs };
+    const item = { id: nouvelId(db, sid), sid, source: "oubli", type: NATURES[v.nature].type, nature: v.nature, heureMs: msDecl,
+      jour: jourMq(msDecl), motif, par: uid, ajouteLe: t, ...champs };
     ajouterFile(sid, item);
     envoyer(db, sid, uid, item);
     if (v.depuisRefus) retirerRefus(sid, v.depuisRefus);
     setDeclaration(null);
     setErreur("");
     setMaintenant(t);
-    setInfo(`Heure déclarée : ${LIBELLE_TYPE[v.type]} ${libelleJourLong(item.jour)} à ${heureMq(msDecl)}.`);
+    setInfo({ id: item.id, texte: finPauseDecl != null
+      ? `Heure déclarée : journée arrêtée à ${heureMq(finPauseDecl)}, au début de ta pause.`
+      : `Heure déclarée : ${NATURES[v.nature].label.toLowerCase()} à ${heureMq(msDecl)}${item.jour !== jourMq(tServeur) ? ` (${libelleJourLong(item.jour)})` : ""}.` });
   };
 
   const hAction = heureMq(maintenant);
-  const titreAction = !action ? "" : action.type === "sortie" ? `Arrêter à ${hAction} ?`
-    : action.premiere ? `Commencer à ${hAction} ?` : `Reprendre à ${hAction} ?`;
-  const ouiAction = !action ? "" : action.type === "sortie" ? "Oui, j'arrête" : action.premiere ? "Oui, je commence" : "Oui, je reprends";
+  const TITRE = {
+    debut: `Début de journée à ${hAction} ?`,
+    pause: `Pause à ${hAction} ?`,
+    reprise: `Fin de pause à ${hAction} ?`,
+    fin: finPause != null ? `Terminer ta journée ? Elle s'arrête au début de ta pause, ${heureMq(finPause)}.` : `Fin de journée à ${hAction} ?`,
+  };
+  const milieu = ep.etat === "en-pause" ? "reprise" : "pause";
+  const boutons = [["debut", "Début de journée"], [milieu, NATURES[milieu].label], ["fin", "Fin de journée"]];
 
   return (
     <div style={{
@@ -345,173 +492,87 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       </div>
 
       <p style={{ fontSize: 14, margin: "8px 0 0" }}>{statut}</p>
-      {orange && <p style={{ fontSize: 13, fontWeight: 600, color: "#b5562f", margin: "4px 0 0" }}>Tu as des bons aujourd'hui : pense à pointer ton début.</p>}
+      {orange && <p style={{ fontSize: 13, fontWeight: 600, color: "#b5562f", margin: "4px 0 0" }}>Tu as des bons aujourd'hui : pense à pointer ton début de journée.</p>}
 
-      {!action && (
-        <button type="button" disabled={!pret} onClick={ouvrir}
-          style={{ ...gros(prochaine === "sortie" ? C.orange : C.vert), opacity: pret ? 1 : 0.5 }}>
-          {pret ? BOUTON[prochaine] : "Chargement…"}
-        </button>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6, margin: "10px 0 4px" }}>
+        {boutons.map(([nature, label]) => {
+          const ok = pret && actifs[nature];
+          return (
+            <button key={nature} type="button" disabled={!ok} onClick={() => ouvrir(nature)}
+              style={bouton(ok, COULEUR[nature], !!aConfirmer && aConfirmer.nature === nature)}>{label}</button>
+          );
+        })}
+      </div>
+      {!pret && <p style={{ fontSize: 12, color: C.gris, margin: "2px 0 0" }}>Chargement…</p>}
+      {pret && !aConfirmer && ep.etat === "en-pause" && (
+        <p style={{ fontSize: 12, color: C.gris, margin: "2px 0 0" }}>«&nbsp;Fin de journée&nbsp;» arrête ta journée au début de ta pause ({heureMq(ep.depuisMs)}).</p>
       )}
 
-      {action && (
+      {aConfirmer && (
         <div style={{ background: "#faf7f2", borderRadius: 10, padding: "10px 12px", margin: "8px 0 4px", border: `0.5px solid ${C.bord}` }}>
-          <p style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>{titreAction}</p>
-          {action.premiere && <ChoixLieu valeur={choix} onChange={(c) => { setChoix(c); setErreur(""); }} />}
+          <p style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>{TITRE[aConfirmer.nature]}</p>
+          {finPause != null && (
+            <p style={{ fontSize: 12, color: C.gris, margin: "4px 0 0" }}>Tu as repris le travail entre-temps ? Annule, puis «&nbsp;J'ai oublié de pointer&nbsp;»&nbsp;› «&nbsp;Fin de pause&nbsp;».</p>
+          )}
+          {premiere && <ChoixLieu valeur={choix} onChange={(c) => { setChoix(c); setErreur(""); }} />}
           {erreur && <p style={encart(ROUGE)}>{erreur}</p>}
           <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
             <button type="button" style={second} onClick={() => { setAction(null); setErreur(""); }}>Annuler</button>
             <button type="button" onClick={confirmer}
-              style={{ ...gros(action.type === "sortie" ? C.orange : C.vert), flex: 1, margin: 0, minHeight: 46, fontSize: 15 }}>{ouiAction}</button>
+              style={{ ...gros(COULEUR[aConfirmer.nature]), flex: 1, margin: 0, minHeight: 46, fontSize: 15 }}>Oui</button>
           </div>
         </div>
       )}
 
-      {info && <p style={{ fontSize: 12, color: C.vertFonce, margin: "4px 0" }}>{info}</p>}
+      {texteInfo && <p style={{ fontSize: 12, color: C.vertFonce, margin: "4px 0" }}>{texteInfo}</p>}
 
-      <p style={{ fontSize: 13, color: C.gris, margin: "6px 0 0" }}>
-        Semaine : <b style={{ color: C.texte }}>{fmtDuree(minutesSemaine)}</b>{heuresHebdo ? ` / ${heuresHebdo} h` : ""}
-      </p>
-      {alertes.length > 0 && <div style={{ marginTop: 4 }}>{alertes.map((a) => <span key={a} style={pastille}>{a}</span>)}</div>}
+      {pret && <Journee titre={jc === auj ? "Aujourd'hui" : `Journée du ${libelleJour(jc)}`} j={jourJc} pointages={pointagesJc} anomalies={anomaliesJc} />}
 
       {ecartHorloge != null && Math.abs(ecartHorloge) > 2 && (
         <p style={encart(ORANGE)}>L'heure de ton téléphone {ecartHorloge > 0 ? "avance" : "retarde"} de {Math.abs(ecartHorloge)} min : mets-la en automatique.</p>
       )}
       {oublis.map((o) => (
-        <div key={`${o.type}-${o.ms}`} style={encart(ORANGE)}>
-          {o.type === "non-close"
-            ? `Pas de fin pointée ${libelleJourLong(o.jour)} (début ${heureMq(o.ms)}).`
-            : `Fin pointée ${libelleJourLong(o.jour)} à ${heureMq(o.ms)} sans début.`}{" "}
-          <button type="button" style={petitLien} onClick={() => ouvrirDeclaration({ type: o.type === "non-close" ? "sortie" : "entree", jour: o.jour })}>Déclarer l'heure</button>
-        </div>
+        <div key={`${o.type}-${o.jour}`} style={encart(ORANGE)}>Il manque {MANQUE[o.type]} le {libelleJourLong(o.jour)} : préviens le bureau.</div>
       ))}
       {refus.map((r) => {
         // Pointage direct : heure du téléphone ramenée à l'heure du serveur si l'horloge est fausse
         const t = r.heureMs ?? (r.heureTelMs - corrHorloge);
+        if (!declarable(t)) {
+          return (
+            <div key={r.id} style={encart(ROUGE)}>
+              {Number.isFinite(t) ? `Un pointage du ${libelleJourLong(jourMq(t))} n'est pas passé` : "Un pointage n'est pas passé"} : préviens le bureau.{" "}
+              <button type="button" style={petitLien} onClick={() => retirerRefus(sid, r.id)}>J'ai prévenu</button>
+            </div>
+          );
+        }
+        const lieu = LIEUX.some((l) => l.code === r.lieu) ? r.lieu : "";
         return (
           <div key={r.id} style={encart(ROUGE)}>
-            Pointage refusé : {LIBELLE_TYPE[r.type]} du {libelleJour(jourMq(t))} à {heureMq(t)}.{" "}
+            Pointage refusé : {libelleNature(r)} {jourMq(t) === aujServeur ? "" : `du ${libelleJour(jourMq(t))} `}à {heureMq(t)}.{" "}
             {ecartHorloge >= 55 && `L'heure de ton téléphone avance de ${ecartHorloge} min : mets-la en automatique, puis déclare l'heure. `}
             <button type="button" style={petitLien} onClick={() => ouvrirDeclaration({
-              type: r.type, jour: jourMq(t), heure: heureChamp(t), motif: r.motif || "Pointage refusé à l'envoi", depuisRefus: r.id,
-              choix: { ...LIEU_VIDE, lieu: r.lieu || "", motifDerogation: r.motifDerogation || "", motifDerogationTexte: r.motifDerogationTexte || "" },
+              nature: natureDe(r), heure: heureChamp(t), motif: r.motif || "Pointage refusé à l'envoi", depuisRefus: r.id,
+              choix: lieu ? { ...LIEU_VIDE, lieu, motifDerogation: r.motifDerogation || "", motifDerogationTexte: r.motifDerogationTexte || "" } : LIEU_VIDE,
             })}>Déclarer l'heure</button>{" · "}
             <button type="button" style={petitLien} onClick={() => retirerRefus(sid, r.id)}>Ignorer</button>
           </div>
         );
       })}
       {enAttente > 0 && <p style={{ fontSize: 12, color: "#b5562f", margin: "4px 0 0" }}>{enAttente} pointage{enAttente > 1 ? "s" : ""} en attente de réseau</p>}
-      {etat === "erreur" && <p style={{ fontSize: 12, color: C.gris, margin: "4px 0 0" }}>Pas de réseau : l'historique n'est peut-être pas à jour. Tu peux pointer quand même.</p>}
+      {etat === "erreur" && <p style={{ fontSize: 12, color: C.gris, margin: "4px 0 0" }}>Pas de réseau : ta journée n'est peut-être pas à jour. Tu peux pointer quand même.</p>}
 
       {declaration && (
-        <Declaration valeur={declaration} onChange={(v) => { setDeclaration(v); setErreur(""); }} premiere={premiereDecl}
-          erreur={erreur} maintenant={maintenant - corrHorloge} onValider={declarer} onAnnuler={() => { setDeclaration(null); setErreur(""); }} />
+        <Declaration valeur={declaration} onChange={(v) => { setDeclaration(v); setErreur(""); }} premiere={premiereDecl} finPause={finPauseDecl}
+          portee={jc === aujServeur ? "Pour aujourd'hui seulement." : `Pour ta journée en cours seulement (commencée ${libelleJourLong(jc)}).`}
+          noteJour={msDecl != null && jourMq(msDecl) !== aujServeur ? `Heure du ${libelleJourLong(jourMq(msDecl))}.` : ""}
+          erreur={erreur} onValider={declarer} onAnnuler={() => { setDeclaration(null); setErreur(""); }} />
       )}
 
-      <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
-        <button type="button" style={lien} onClick={() => setHistorique((h) => !h)}>{historique ? "Masquer l'historique" : "Mon historique ›"}</button>
-        {!declaration && <button type="button" style={{ ...lien, color: C.gris }} onClick={() => ouvrirDeclaration()}>J'ai oublié de pointer</button>}
-      </div>
-      {historique && <Historique sid={sid} recents={docs} version={`${version}-${refreshTrigger}`} maintenant={maintenant}
-        mineur={mineur} heuresHebdo={heuresHebdo} />}
-    </div>
-  );
-}
-
-const BADGE = { retard: "envoyé en retard", declare: "déclaré", admin: "ajouté par l'admin" };
-
-// Mon historique : semaine par semaine, avec un sélecteur de mois. Le mois est lu sur le serveur à
-// l'ouverture, au changement de mois et sur ↻ ; les pointages récents de la carte (serveur,
-// confirmés, en attente) s'y ajoutent, pour qu'un pointage confirmé ne disparaisse pas.
-function Historique({ sid, recents, version, maintenant, mineur, heuresHebdo }) {
-  const moisCourant = jourMq(maintenant).slice(0, 7);
-  const [mois, setMois] = useState(moisCourant);
-  const [lu, setLu] = useState(null);   // { cle: 1er jour du mois lu, docs, erreur }
-  const premier = `${mois}-01`;
-  const dernier = ajouterJours(`${ajouterMois(mois, 1)}-01`, -1);
-
-  useEffect(() => {
-    let fini = false;
-    // Semaines complètes, avec un jour de marge de chaque côté (§ 4.4)
-    lireJournal(db, sid, ajouterJours(lundiDe(premier), -1), ajouterJours(lundiDe(dernier), 7))
-      .then((d) => { if (!fini) setLu({ cle: premier, docs: d, erreur: false }); })
-      .catch(() => { if (!fini) setLu((x) => ({ cle: premier, docs: x && x.cle === premier ? x.docs : [], erreur: true })); });
-    return () => { fini = true; };
-  }, [sid, premier, dernier, version]);
-
-  const docs = lu && lu.cle === premier ? lu.docs : null;
-  const erreur = !!(lu && lu.cle === premier && lu.erreur);
-  const analyse = useMemo(() => (docs ? analyser(fusionner(docs, recents), { maintenantMs: maintenant, mineur }) : null),
-    [docs, recents, maintenant, mineur]);
-  const semaines = [];
-  for (let l = lundiDe(premier); l <= dernier; l = ajouterJours(l, 7)) semaines.push(l);
-
-  return (
-    <div style={{ borderTop: `0.5px solid ${C.bord}`, marginTop: 6, paddingTop: 8 }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <button type="button" style={{ ...second, flex: "0 0 44px" }} onClick={() => setMois((m) => ajouterMois(m, -1))}>◀</button>
-        <b style={{ fontSize: 14, textTransform: "capitalize" }}>{libelleMois(mois)}</b>
-        <button type="button" disabled={mois >= moisCourant} style={{ ...second, flex: "0 0 44px", opacity: mois >= moisCourant ? 0.3 : 1 }}
-          onClick={() => setMois((m) => ajouterMois(m, 1))}>▶</button>
-      </div>
-      {!analyse && <p style={{ fontSize: 12, color: C.gris }}>Chargement…</p>}
-      {erreur && <p style={encart(ORANGE)}>Pas de réseau : l'historique n'est peut-être pas complet.</p>}
-      {analyse && semaines.map((l) => {
-        const total = totalMinutes(analyse.jours, l, ajouterJours(l, 6));
-        const v = ventilerSemaine(total, heuresHebdo);
-        const alerte = alerteSemaine(total, mineur);
-        const jours = Array.from({ length: 7 }, (_, i) => ajouterJours(l, i)).map((j) => analyse.jours.get(j)).filter(Boolean);
-        return (
-          <div key={l} style={{ marginTop: 10 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, fontWeight: 700, color: C.gris, textTransform: "uppercase", letterSpacing: "0.5px" }}>
-              <span>Semaine du {libelleJour(l)}</span>
-              <span style={{ color: C.texte }}>{fmtDuree(total)}</span>
-            </div>
-            {(v.sup > 0 || v.compl > 0) && (
-              <p style={{ fontSize: 11, color: C.gris, margin: "2px 0" }}>
-                {v.sup > 0 && `dont ${fmtDuree(v.sup)} au-delà de 35 h${v.supPrevuesContrat > 0 ? ` (${fmtDuree(v.supPrevuesContrat)} prévues au contrat)` : ""}`}
-                {v.compl > 0 && `${v.sup > 0 ? " · " : ""}dont ${fmtDuree(v.compl)} au-delà du contrat`} · indicatif
-              </p>
-            )}
-            {alerte && <span style={pastille}>{alerte}</span>}
-            {jours.length === 0 && <p style={{ fontSize: 12, color: C.gris, margin: "4px 0" }}>Aucun pointage.</p>}
-            {jours.map((j) => <LigneJour key={j.jour} j={j} />)}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function LigneJour({ j }) {
-  const periodes = j.periodes.map((p) => `${heureMq(p.debutMs)}–${p.enCours ? "en cours" : heureMq(p.finMs)}`).join(", ");
-  const marques = [jourSemaine(j.jour) === 6 ? "dimanche" : "", ferie(j.jour)].filter(Boolean);
-  const lieu = libelleLieu(j.premiereEntree);
-  const notes = j.pointages.filter((p) => p.annule || p.badge || p.enAttente);
-  return (
-    <div style={{ padding: "6px 0", borderBottom: `0.5px solid ${C.bord}`, fontSize: 13 }}>
-      <div>
-        <b>{libelleJour(j.jour)}</b>{periodes ? ` : ${periodes}` : ""}{j.periodes.length > 0 && <b> = {fmtDuree(j.minutes)}</b>}
-        {marques.map((m) => <span key={m} style={{ ...pastille, background: "#e8f0fe", color: "#185FA5", border: "none", marginLeft: 6 }}>{m}</span>)}
-      </div>
-      {lieu && <div style={{ fontSize: 11, color: C.gris }}>Début : {lieu}</div>}
-      {j.anomalies.map((a) => (
-        <div key={`${a.type}-${a.ms}`} style={{ fontSize: 11, color: "#c0392b" }}>
-          {a.type === "non-close" && `Début ${heureMq(a.ms)} : pas de fin pointée`}
-          {a.type === "sortie-sans-entree" && `Fin ${heureMq(a.ms)} sans début`}
-          {a.type === "entree-en-double" && `Début ${heureMq(a.ms)} en double, ignoré`}
-          {a.type === "doublon" && `${LIBELLE_TYPE[a.pointage.type]} ${heureMq(a.ms)} en double, ignoré`}
+      {!declaration && (
+        <div style={{ marginTop: 4 }}>
+          <button type="button" style={{ ...lien, color: C.gris }} onClick={() => ouvrirDeclaration()}>J'ai oublié de pointer</button>
         </div>
-      ))}
-      {notes.map((p) => (
-        <div key={p.id} style={{ fontSize: 11, color: p.annule ? C.gris : "#8B6A4E" }}>
-          <span style={p.annule ? { textDecoration: "line-through" } : null}>{LIBELLE_TYPE[p.type]} {heureMq(p.ms)}</span>
-          {p.annule && ` annulé${p.motifAnnulation ? ` : ${p.motifAnnulation}` : ""}`}
-          {!p.annule && p.badge && ` ${BADGE[p.badge]}${p.badge !== "retard" && p.motif ? ` : ${p.motif}` : ""}`}
-          {!p.annule && p.enAttente && " en attente de réseau"}
-        </div>
-      ))}
-      {j.alertes.map((a) => <span key={a} style={pastille}>{a}</span>)}
+      )}
     </div>
   );
 }
