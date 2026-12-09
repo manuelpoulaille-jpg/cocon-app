@@ -1707,8 +1707,9 @@ export default function PlanningDashboard({ user, isAdmin: isAdminProp, onOpenBo
           )}
           <div className="field"><label>Motif</label>
             <select style={selectStyle} value={indispoData.motif} onChange={e=>setIndispoData(d=>({...d,motif:e.target.value}))}>
-              {["Congé","Maladie","Formation","Jour férié","Autre"].map(m=><option key={m} value={m}>{m}</option>)}
+              {["Congé","Absent","Formation","Jour férié","Autre"].map(m=><option key={m} value={m}>{m}</option>)}
             </select>
+            <p style={{fontSize:11,color:"#888",marginTop:4}}>Arrêt maladie ou absence d'un salarié : à noter dans RH › Pointage (l'équipe ne voit que « Absent »).</p>
           </div>
         </div>
 
@@ -1726,7 +1727,9 @@ export default function PlanningDashboard({ user, isAdmin: isAdminProp, onOpenBo
                       {jourUnique && <span style={{marginLeft:6,fontSize:9,background:"#e8f0fe",color:"#185FA5",padding:"1px 6px",borderRadius:20,fontWeight:600}}>Jour unique</span>}
                     </p>
                   </div>
-                  <button onClick={()=>deleteIndispo(i.id)} style={{background:"none",border:"none",cursor:"pointer",color:"#e74c3c",fontSize:16,padding:"4px 8px"}}>🗑</button>
+                  {String(i.id).startsWith("rh-")
+                    ? <span style={{fontSize:11,color:"#888",padding:"4px 8px"}}>Géré dans RH › Pointage</span>
+                    : <button onClick={()=>deleteIndispo(i.id)} style={{background:"none",border:"none",cursor:"pointer",color:"#e74c3c",fontSize:16,padding:"4px 8px"}}>🗑</button>}
                 </div>
               );
             })}
