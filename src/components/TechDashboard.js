@@ -4,6 +4,7 @@ import { collection, getDocs, getDoc, doc, updateDoc, query, where, Timestamp } 
 import emailjs from "@emailjs/browser";
 import logoBase64 from "../logoBase64";
 import TechPlanning from "./TechPlanning";
+import PointageCarte from "./PointageCarte";
 
 const EMAILJS_SERVICE  = "service_6ham4ay";
 const EMAILJS_TEMPLATE = "template_vy44z8h";
@@ -82,7 +83,7 @@ const KPI = ({ label, value, color }) => (
 
 // ── Composant ─────────────────────────────────────────────────────────────────
 
-export default function TechDashboard({ user, tab = "interventions", refreshTrigger = 0 }) {
+export default function TechDashboard({ user, tab = "interventions", refreshTrigger = 0, profil = null }) {
   const [bons,          setBons]         = useState([]);
   const [planBons,      setPlanBons]     = useState([]);
   const [view,          setView]         = useState("list");
@@ -804,6 +805,8 @@ export default function TechDashboard({ user, tab = "interventions", refreshTrig
           {new Date().toLocaleDateString("fr-FR",{weekday:"long",day:"numeric",month:"long"})}
         </p>
       </div>
+
+      <PointageCarte user={user} profil={profil} refreshTrigger={refreshTrigger} bonsAujourdhui={bonsJour.length} />
 
       {/* KPIs */}
       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8,marginBottom:14}}>

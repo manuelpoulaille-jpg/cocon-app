@@ -6,11 +6,13 @@ import AdminDashboard from "./components/AdminDashboard";
 import BureauDashboard from "./components/BureauDashboard";
 import TechDashboard from "./components/TechDashboard";
 import PropositionRdv from "./components/PropositionRdv";
+import { confirmerDeconnexion } from "./pointage/file";
 import "./App.css";
 
 export default function App() {
   const [user, setUser]           = useState(null);
   const [role, setRole]           = useState(null);
+  const [profil, setProfil]       = useState(null);   // fiche users/{uid} (prenom, salarie…)
   const [loading, setLoading]     = useState(true);
   const [email, setEmail]         = useState("");
   const [password, setPassword]   = useState("");
@@ -26,10 +28,12 @@ export default function App() {
       if (u) {
         const snap = await getDoc(doc(db, "users", u.uid));
         if (snap.exists()) setRole(snap.data().role);
+        setProfil(snap.exists() ? snap.data() : null);
         setUser(u);
       } else {
         setUser(null);
         setRole(null);
+        setProfil(null);
         // Poste partagé : ne pas laisser les identifiants du compte précédent à l'écran.
         setPassword("");
         setError("");
@@ -80,6 +84,9 @@ export default function App() {
     }
     setInfo("Si un compte existe pour cette adresse, un e-mail pour choisir votre mot de passe vient d'être envoyé. Pensez à regarder dans les spams.");
   };
+
+  // Déconnexion : prévenir si des pointages attendent encore le réseau (téléphone partagé)
+  const deconnexion = () => { if (confirmerDeconnexion(profil?.salarie)) signOut(auth); };
 
   // ── PAGE PUBLIQUE : le client choisit un créneau proposé (lien ?rdv=…) ─────
 
@@ -137,12 +144,13 @@ export default function App() {
   // ── BUREAU : demandes de devis + planning en consultation, sans montants ──
 
   if (role === "bureau") {
-    return <BureauDashboard user={user} onLogout={() => signOut(auth)} />;
+    return <BureauDashboard user={user} profil={profil} onLogout={deconnexion} />;
   }
 
   // ── TECHNICIEN : layout mobile avec header + bottom nav ───────────────────
 
-  const prenom    = user?.displayName?.split(" ")[0] || "Équipe";
+  // displayName n'est pas rempli par la console : repli sur users/{uid}.prenom
+  const prenom    = user?.displayName?.split(" ")[0] || profil?.prenom?.split(" ")[0] || "Équipe";
   const initiales = (user?.displayName || user?.email || "?").slice(0, 2).toUpperCase();
 
   return (
@@ -171,7 +179,7 @@ export default function App() {
           </div>
           {/* Déconnexion */}
           <button
-            onClick={() => signOut(auth)}
+            onClick={deconnexion}
             style={{width:30,height:30,borderRadius:8,border:"0.5px solid rgba(231,76,60,0.35)",background:"rgba(255,255,255,0.06)",display:"flex",alignItems:"center",justifyContent:"center",cursor:"pointer",fontSize:14,color:"rgba(231,76,60,0.75)"}}
             title="Déconnexion"
           >⏻</button>
@@ -184,6 +192,7 @@ export default function App() {
           user={user}
           tab={tab}
           refreshTrigger={refreshTrigger}
+          profil={profil}
         />
       </main>
 

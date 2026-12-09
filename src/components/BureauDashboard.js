@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import DevisModule from "./DevisModule";
 import PlanningDashboard from "./PlanningDashboard";
+import PointageCarte from "./PointageCarte";
 
 // Espace « bureau » (rôle users/{uid}.role === "bureau") : accueil téléphonique.
 // Saisie des demandes de devis et consultation du planning, sans montants ni facturation.
@@ -8,9 +9,12 @@ const ONGLETS = [
   { key: "devis",    label: "Demandes de devis", icon: "📋" },
   { key: "planning", label: "Planning",          icon: "📅" },
 ];
+// Onglet visible seulement si la fiche porte un champ salarie (l'alternante pointe, pas le reste du bureau)
+const ONGLET_POINTAGE = { key: "pointage", label: "Pointage", icon: "⏱️" };
 
-export default function BureauDashboard({ user, onLogout }) {
+export default function BureauDashboard({ user, onLogout, profil = null }) {
   const [view, setView] = useState("devis");
+  const onglets = profil?.salarie ? [...ONGLETS, ONGLET_POINTAGE] : ONGLETS;
   const prenom = (user?.displayName || "").split(" ")[0] || user?.email || "";
 
   return (
@@ -22,7 +26,7 @@ export default function BureauDashboard({ user, onLogout }) {
         <span style={{ fontSize: 17, fontWeight: 700, color: "#35B499", letterSpacing: "-0.5px" }}>Cocon+</span>
         <span style={{ fontSize: 9, color: "rgba(255,255,255,0.4)", letterSpacing: "1.8px", textTransform: "uppercase" }}>Bureau</span>
         <nav style={{ display: "flex", gap: 6, marginLeft: 6, flexWrap: "wrap" }}>
-          {ONGLETS.map(({ key, label, icon }) => {
+          {onglets.map(({ key, label, icon }) => {
             const actif = view === key;
             return (
               <button key={key} onClick={() => setView(key)} style={{
@@ -42,7 +46,9 @@ export default function BureauDashboard({ user, onLogout }) {
       </header>
 
       <main style={{ flex: 1, overflow: "auto" }}>
-        {view === "devis"
+        {view === "pointage"
+          ? <div style={{ maxWidth: 520, margin: "0 auto", padding: 16 }}><PointageCarte user={user} profil={profil} /></div>
+          : view === "devis"
           ? <DevisModule mode="bureau" />
           : <PlanningDashboard user={user} isAdmin={false} masquerMontants />}
       </main>
