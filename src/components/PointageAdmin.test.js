@@ -247,6 +247,54 @@ test("ajouter un pointage : document admin, badge, état mis à jour", async () 
   expect(ligneDe("Paul").textContent).toContain("Journée terminée à 9:00");
 });
 
+// Décision du 09/12/2026 : le motif n'est obligatoire qu'en dérogation (son motif à elle), pour tout le monde
+test("ajouter sans motif : au dépôt, accepté sans clé motif ; en dérogation, son motif reste obligatoire", async () => {
+  await cliquerEl(ligneDe("Paul"));
+  await cliquer("+ Ajouter un pointage");
+  expect(texte()).toContain("Motif (facultatif)");
+  expect(texte()).not.toContain("Motif (obligatoire");
+  expect(document.body.querySelector("#pa-motif").placeholder).toContain("Facultatif");
+  await saisir("#pa-nature", "debut");
+  await saisir("#pa-heure", "06:00");
+  await cliquer("Ajouter");
+  expect(texte()).toContain("Choisis le lieu du début de journée.");
+  await saisir("#pa-lieu", "derogation");
+  expect(texte()).toContain("Motif de la dérogation (obligatoire)");
+  await cliquer("Ajouter");
+  expect(texte()).toContain("Choisis le motif de la dérogation.");
+  expect(mockEcrits).toHaveLength(0);
+  await saisir("#pa-lieu", "depot-kerlys");
+  await cliquer("Ajouter");
+  expect(mockEcrits).toHaveLength(1);
+  expect(mockEcrits[0].data).toEqual({
+    type: "entree", nature: "debut", jour: J, source: "admin", lieu: "depot-kerlys", heure: expect.objectContaining({ ms: A("6:00") }),
+    par: admin, creeLe: "serveur",
+  });
+  expect(texte()).toContain("Ajout enregistré : Début de journée 6:00.");
+  expect(texte()).toContain("Début de journée · 6:00 ajouté par l'admin");
+  expect(texte()).not.toContain("Motif :");
+  expect(texte()).not.toContain("«  »");
+});
+
+test("corriger sans motif : l'annulation de l'original porte « Corrigé par l'administrateur »", async () => {
+  await cliquerEl(ligneDe("Paul"));
+  await cliquer("Corriger l'heure");
+  expect(texte()).toContain("Motif (facultatif)");
+  await saisir("#pa-heure", "06:30");
+  await cliquer("Enregistrer la correction");
+  expect(mockEcrits).toHaveLength(1);
+  const [annul, ajout] = mockEcrits[0].batch;
+  expect(annul).toEqual({
+    chemin: "pointages/s01/journal/annul-p1",
+    data: { type: "annulation", annule: "p1", jour: J, source: "admin", motif: "Corrigé par l'administrateur", par: admin, creeLe: "serveur" },
+  });
+  expect(Object.keys(ajout.data).sort()).toEqual(["creeLe", "heure", "jour", "lieu", "motifDerogation", "nature", "par", "remplace", "source", "type"]);
+  expect(ajout.data).toMatchObject({ remplace: "p1", lieu: "derogation", motifDerogation: "chantier", heure: { ms: A("6:30") } });
+  expect(texte()).toContain("Correction enregistrée : Début de journée 7:00 → Début de journée 6:30.");
+  expect(texte()).toContain("« Corrigé par l'administrateur »");
+  expect(texte()).not.toContain("Motif :");
+});
+
 test("bons relus : la lecture la plus récente l'emporte, même après un autre mois", async () => {
   mockBase.bons = [{ id: "b1", data: { techNom: "Paul", datePrevue: J } }];
   await cliquer("↻");

@@ -5,7 +5,7 @@ import {
 import {
   validerLieu, libelleLieu, heureRetenue, fusionner, depuisFile, analyser, etatPointage, boutonsActifs,
   oublisRecents, totalMinutes, alerteSemaine, ventilerSemaine, paques, ferie, plusLongBloc,
-  NATURES, natureDe, libelleNature, segmentsJour, libelleSegments, finRequalifiee,
+  NATURES, natureDe, libelleNature, segmentsJour, libelleSegments, finRequalifiee, motifFacultatif, MOTIF_MAX,
 } from "./calcul";
 
 let n = 0;
@@ -89,6 +89,15 @@ describe("lieu du 1er début de journée", () => {
     expect(validerLieu({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "a".repeat(201) }).ok).toBe(false);
     expect(validerLieu({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: " rdv banque " }).champs)
       .toEqual({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "rdv banque" });
+  });
+  test("motif libre (oubli, ajout de l'admin) : facultatif, sans espaces autour, 300 caractères au plus", () => {
+    expect(motifFacultatif(undefined)).toBe("");
+    expect(motifFacultatif("   ")).toBe("");
+    expect(motifFacultatif(" batterie vide ")).toBe("batterie vide");
+    expect(MOTIF_MAX).toBe(300);
+    expect(motifFacultatif("a".repeat(400))).toBe("a".repeat(300));
+    // en caractères, comme size() des règles : un emoji compte pour un
+    expect(motifFacultatif("😀".repeat(301))).toBe("😀".repeat(300));
   });
   test("libellés", () => {
     expect(libelleLieu({ lieu: "depot-kerlys" })).toBe("Dépôt Kerlys");

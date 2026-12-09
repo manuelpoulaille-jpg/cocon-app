@@ -214,6 +214,55 @@ test("J'ai oublié de pointer : les quatre natures, aujourd'hui seulement", asyn
   expect(texte()).toContain("Début de journée 6:40 (Dépôt Kerlys, heure déclarée)");
 });
 
+// Décision du 09/12/2026 : le motif n'est obligatoire qu'en dérogation (son motif à elle), pour tout le monde
+test("J'ai oublié de pointer sans motif : au dépôt comme pour une pause, rien n'est demandé, pas de clé motif", async () => {
+  await cliquer("J'ai oublié de pointer");
+  expect(conteneur.querySelector('input[type="text"]').placeholder).toBe("Pourquoi n'as-tu pas pointé ? (facultatif)");
+  expect(texte()).not.toContain("obligatoire");
+  await cliquer("○ Début de journée");
+  await saisir('input[type="time"]', "06:40");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Enregistrer");
+  expect(texte()).not.toContain("Explique en quelques mots");
+  expect(mockEnvois).toHaveLength(1);
+  expect(mockEnvois[0]).toMatchObject({ type: "entree", nature: "debut", source: "oubli", jour: J, lieu: "depot-kerlys",
+    heure: { ms: instantMq(J, "6:40") } });
+  expect("motif" in mockEnvois[0]).toBe(false);
+  expect(texte()).toContain("Début de journée 6:40 (Dépôt Kerlys, heure déclarée)");
+  expect(texte()).not.toContain("«  »");
+
+  aHeure("12:30");
+  await cliquer("↻");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Pause");
+  await saisir('input[type="time"]', "12:00");
+  await saisir('input[type="text"]', "   ");
+  await cliquer("Enregistrer");
+  expect(mockEnvois[1]).toMatchObject({ type: "sortie", nature: "pause", source: "oubli", heure: { ms: instantMq(J, "12:00") } });
+  expect("motif" in mockEnvois[1]).toBe(false);
+  expect(texte()).toContain("Heure déclarée : pause à 12:00.");
+});
+
+test("J'ai oublié de pointer en dérogation : le motif de la dérogation reste obligatoire, pas le motif libre", async () => {
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Début de journée");
+  await saisir('input[type="time"]', "06:40");
+  await cliquer("Je ne suis pas au dépôt");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Dis pourquoi tu n'es pas au dépôt.");
+  expect(mockEnvois).toHaveLength(0);
+  await cliquer("○ Autre");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Précise le motif (3 caractères au moins).");
+  expect(mockEnvois).toHaveLength(0);
+  await saisir("textarea", "rdv banque");
+  await cliquer("Enregistrer");
+  expect(mockEnvois[0]).toMatchObject({ type: "entree", nature: "debut", source: "oubli", lieu: "derogation",
+    motifDerogation: "autre", motifDerogationTexte: "rdv banque" });
+  expect("motif" in mockEnvois[0]).toBe(false);
+  expect(texte()).toContain("Début de journée 6:40 (Dérogation : rdv banque, heure déclarée)");
+});
+
 test("juste avant minuit, une heure de plus de 24 h moins la marge est refusée", async () => {
   aHeure("23:58");
   await cliquer("↻");

@@ -11,7 +11,7 @@ import { NATURES, ORDRE_NATURES, LIEUX, MOTIFS_DEROGATION, TEXTE_MAX } from "../
 import {
   listeSalaries, plageMois, plageLecture, decompteMois, jourDuDecompte, etatDuJour, lignesDetail, libellePlages,
   libelleBons, nomPointage, joursTravailles, BADGES, ANOMALIES, MOTIF_ADMIN_MIN, MOTIF_MAX, motifAdminOk,
-  validerAjoutAdmin, premierDebutDuJour, natureParDefaut, documentAjout, documentAnnulation, idAnnulation, csvMois,
+  validerAjoutAdmin, premierDebutDuJour, natureParDefaut, documentAjout, documentAnnulation, documentsCorrection, idAnnulation, csvMois,
   nomFichierCsv, premierJourPointe,
 } from "../pointage/decompte";
 import {
@@ -25,7 +25,8 @@ import { CSS_ABSENCES, BadgeAbsence, BlocAbsences, AbsencesDuJour } from "./Poin
 // « À vérifier », détail d'un jour, corrections tracées (ajout, annulation, correction = les deux
 // dans un seul batch) et export CSV. Ni géolocalisation, ni modification des bons.
 // Le journal est en ajout seul (règles) : rien n'est jamais modifié ni supprimé. Un pointage
-// annulé reste visible, barré, avec le motif.
+// annulé reste visible, barré, avec le motif de l'annulation. Le motif d'un ajout ou d'une
+// correction est facultatif (décision du 09/12/2026) ; celui d'une dérogation reste obligatoire.
 // Absences (congés, arrêt maladie, absence justifiée ou injustifiée) : notées et lues par l'admin
 // seul (PointageAbsences.js), en ajout seul elles aussi ; le planning ne reçoit, pour un technicien,
 // qu'une copie au motif « Absent ».
@@ -431,11 +432,13 @@ export default function PointageAdmin({ user }) {
   const annuler = (s, p, motif) => ecrire(s,
     () => setDoc(doc(db, "pointages", s.sid, "journal", idAnnulation(p.id)), documentAnnulation(p, motif, uid, FB)),
     [p.jour, p.jourRetenu]);
-  // Corriger = annuler + ajouter avec remplace, dans un seul batch (la règle de l'ajout l'exige)
+  // Corriger = annuler + ajouter avec remplace, dans un seul batch (la règle de l'ajout l'exige).
+  // Sans motif saisi, l'annulation porte « Corrigé par l'administrateur ».
   const corriger = (s, p, v) => ecrire(s, () => {
     const b = writeBatch(db);
-    b.set(doc(db, "pointages", s.sid, "journal", idAnnulation(p.id)), documentAnnulation(p, v.champs.motif, uid, FB));
-    b.set(doc(journal(s.sid)), documentAjout(v, uid, FB, p.id));
+    const { annulation, ajout } = documentsCorrection(p, v, uid, FB);
+    b.set(doc(db, "pointages", s.sid, "journal", idAnnulation(p.id)), annulation);
+    b.set(doc(journal(s.sid)), ajout);
     return b.commit();
   }, [p.jour, p.jourRetenu, v.champs.jour]);
 
@@ -717,7 +720,7 @@ function FormPointage({ valeur, onChange, lieuRequis }) {
           </select>
           {valeur.lieu === "derogation" && (
             <>
-              <label className="pa-etiq" htmlFor="pa-motif-derog">Motif de la dérogation</label>
+              <label className="pa-etiq" htmlFor="pa-motif-derog">Motif de la dérogation (obligatoire)</label>
               <select id="pa-motif-derog" className="pa-champ" value={valeur.motifDerogation}
                 onChange={(e) => onChange({ ...valeur, motifDerogation: e.target.value, motifDerogationTexte: "" })}>
                 <option value="">— Choisir —</option>
@@ -731,9 +734,9 @@ function FormPointage({ valeur, onChange, lieuRequis }) {
           )}
         </>
       )}
-      <label className="pa-etiq" htmlFor="pa-motif">Motif (obligatoire, {MOTIF_ADMIN_MIN} caractères au moins)</label>
-      <input id="pa-motif" type="text" className="pa-champ" maxLength={MOTIF_MAX * 2} value={valeur.motif}
-        placeholder="Ex. : feuille papier signée, oubli signalé par téléphone… et tes initiales" onChange={(e) => maj("motif", e.target.value)} />
+      <label className="pa-etiq" htmlFor="pa-motif">Motif (facultatif)</label>
+      <input id="pa-motif" type="text" className="pa-champ" maxLength={MOTIF_MAX} value={valeur.motif}
+        placeholder="Facultatif. Ex. : feuille papier signée, oubli signalé par téléphone…" onChange={(e) => maj("motif", e.target.value)} />
     </>
   );
 }
@@ -879,7 +882,11 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
             {l.lieu && <div>Lieu : <span className={l.derogation ? "pa-orange" : l.lieu === "sans lieu" ? "pa-rouge" : ""}>{l.lieu}</span></div>}
             {l.motif && <div>Motif : « {l.motif} »</div>}
             {l.remplace && <div className="pa-gris">Remplace : {l.remplace}</div>}
-            {l.annulation && <div className="pa-rouge" style={{ fontSize: 12 }}>Annulé par {l.annulation.auteur} ({l.annulation.le}) : « {l.annulation.motif} »</div>}
+            {l.annulation && (
+              <div className="pa-rouge" style={{ fontSize: 12 }}>
+                Annulé par {l.annulation.auteur} ({l.annulation.le}){l.annulation.motif ? ` : « ${l.annulation.motif} »` : ""}
+              </div>
+            )}
             {l.annulable && !mode && !formAbsence && (
               <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
                 <button type="button" className="pa-btn" onClick={() => ouvrir("corriger", l.p)}>Corriger l'heure</button>
@@ -897,7 +904,7 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
               </div>
             )}
             {mode && mode.p && mode.p.id === l.id && mode.type === "corriger" &&
-              formulaire(`Corriger le pointage « ${nomPointage(l.p)} »`, "L'original est annulé et le nouveau pointage ajouté en une seule écriture. L'original reste visible, barré.", "Enregistrer la correction")}
+              formulaire(`Corriger le pointage « ${nomPointage(l.p)} »`, "L'original est annulé et le nouveau pointage ajouté en une seule écriture. L'original reste visible, barré, avec le motif saisi ou, sans motif, « Corrigé par l'administrateur ».", "Enregistrer la correction")}
           </div>
         ))}
 
@@ -911,7 +918,7 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
         )}
         {mode && mode.type === "ajout" && formulaire("Ajouter un pointage", "Marqué « ajouté par l'admin », visible par le salarié.", "Ajouter")}
         <p className="pa-gris pa-petit" style={{ marginTop: 10 }}>
-          Rien n'est jamais modifié ni supprimé : une correction annule l'original (barré, avec le motif) et ajoute le bon pointage.
+          Rien n'est jamais modifié ni supprimé : une correction annule l'original (barré) et ajoute le bon pointage.
         </p>
       </div>
     </div>

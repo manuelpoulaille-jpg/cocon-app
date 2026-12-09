@@ -52,6 +52,14 @@ export const TEXTE_MAX = 200;
 // Longueur en caractères (comme size() dans les règles Firestore), pas en unités UTF-16
 export const longueur = (s) => Array.from(s || "").length;
 
+// Motif libre d'un oubli déclaré (cas 2 des règles) ou d'un ajout / d'une correction de l'admin
+// (cas 3) : FACULTATIF pour tous les rôles et toutes les natures (décision du 09/12/2026). Vide, la
+// clé motif n'est pas écrite ; sinon 300 caractères au plus (motifOk(motif, 1)), au-delà coupé (les
+// champs sont déjà limités à 300). Le motif de la dérogation (« Je ne suis pas au dépôt ») reste
+// obligatoire : validerLieu.
+export const MOTIF_MAX = 300;
+export const motifFacultatif = (m) => Array.from(String(m || "").trim()).slice(0, MOTIF_MAX).join("").trim();
+
 // Vérifie le choix du lieu. Renvoie les seuls champs à écrire dans le pointage.
 export function validerLieu({ lieu, motifDerogation, motifDerogationTexte } = {}) {
   if (!LIEUX.some((l) => l.code === lieu)) return { ok: false, erreur: "Choisis ton dépôt." };

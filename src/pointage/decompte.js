@@ -9,6 +9,7 @@ import {
 import {
   NATURES, LIEUX, MOTIFS_DEROGATION, analyser, etatPointage, estDebut, libelleLieu, libelleNature, natureDe,
   segmentsJour, totalMinutes, alerteSemaine, validerLieu, longueur, ferie, pointagesJournee, journeeEnCours,
+  MOTIF_MAX, motifFacultatif,
 } from "./calcul";
 import {
   estCopiePlanning, jourOuvre, jourValide, occupationDuJour, libelleDuJour, fractionDuJour, totauxAbsences, joursOuvresAbsence,
@@ -533,14 +534,19 @@ export function lignesDetail(docs, analyse, jour, salaries) {
 }
 
 // ── Corrections de l'admin (cas 3 et 4 du bloc de règles « pointages ») ─────
-// Les règles exigent motifOk(motif, 5) : 5 à 300 caractères (size(), en caractères).
+// Annulation seule (cas 4) : motifOk(motif, 5) des règles, 5 à 300 caractères (size(), en caractères).
+// Ajout ou correction (cas 3) : motif facultatif (motifFacultatif, décision du 09/12/2026, pour tous
+// les rôles), clé absente si vide. Le motif de la dérogation (« Je ne suis pas au dépôt ») reste,
+// lui, obligatoire.
 export const MOTIF_ADMIN_MIN = 5;
-export const MOTIF_MAX = 300;
+export { MOTIF_MAX };
 export const ADMIN_MAX_MS = 400 * JOUR;   // règle : heure + 400 jours > maintenant
 export const motifAdminOk = (m) => {
   const n = longueur((m || "").trim());
   return n >= MOTIF_ADMIN_MIN && n <= MOTIF_MAX;
 };
+// « Corriger » sans motif saisi : motif de l'annulation de l'original (cas 4, 5 caractères au moins)
+export const MOTIF_CORRECTION = "Corrigé par l'administrateur";
 export const idAnnulation = (id) => `annul-${id}`;
 
 
@@ -569,25 +575,33 @@ export function validerAjoutAdmin(v, maintenantMs, { lieuRequis = false } = {}) 
   if (ms == null) return { ok: false, erreur: "Indique la date et l'heure." };
   if (ms > maintenantMs - MINUTE) return { ok: false, erreur: "Cette heure n'est pas encore passée." };
   if (ms < maintenantMs - ADMIN_MAX_MS + HEURE) return { ok: false, erreur: "Plus de 400 jours : trop ancien pour être ajouté ici." };
-  const motif = (v.motif || "").trim();
-  if (!motifAdminOk(motif)) return { ok: false, erreur: `Motif obligatoire : ${MOTIF_ADMIN_MIN} à ${MOTIF_MAX} caractères.` };
+  const motif = motifFacultatif(v.motif);   // facultatif : jamais d'erreur sur le motif
   let lieu = {};
   if (nature === "debut" && (lieuRequis || v.lieu)) {
     const r = validerLieu({ lieu: v.lieu, motifDerogation: v.motifDerogation, motifDerogationTexte: v.motifDerogationTexte });
     if (!r.ok) return { ok: false, erreur: ERREURS_LIEU[r.erreur] || r.erreur };
     lieu = r.champs;
   }
-  return { ok: true, ms, champs: { type: NATURES[nature].type, nature, jour: jourMq(ms), source: "admin", motif, ...lieu } };
+  return { ok: true, ms, champs: { type: NATURES[nature].type, nature, jour: jourMq(ms), source: "admin", ...(motif ? { motif } : {}), ...lieu } };
 }
 
 // Documents écrits (champs exacts des règles). fb : { depuisMs: Timestamp.fromMillis, serveur: serverTimestamp }
-//   Ajout (cas 3) : type, nature, heure, jour, source 'admin', motif, par, creeLe, lieu éventuel, remplace éventuel
+//   Ajout (cas 3) : type, nature, heure, jour, source 'admin', par, creeLe, motif éventuel (jamais vide),
+//   lieu éventuel, remplace éventuel
 export function documentAjout(v, uid, fb, remplace = null) {
   return { ...v.champs, heure: fb.depuisMs(v.ms), par: uid, creeLe: fb.serveur(), ...(remplace ? { remplace } : {}) };
 }
-//   Annulation (cas 4) : id « annul-<id visé> » ; jour = champ jour du pointage visé
+//   Annulation (cas 4) : id « annul-<id visé> » ; jour = champ jour du pointage visé ; motif obligatoire
 export function documentAnnulation(p, motif, uid, fb) {
   return { type: "annulation", annule: p.id, jour: p.jour, source: "admin", motif: String(motif || "").trim(), par: uid, creeLe: fb.serveur() };
+}
+//   Correction (cas 4 + cas 3, même batch) : l'annulation de l'original reprend le motif saisi,
+//   sinon « Corrigé par l'administrateur » ; le nouveau pointage porte remplace
+export function documentsCorrection(p, v, uid, fb) {
+  return {
+    annulation: documentAnnulation(p, v.champs.motif || MOTIF_CORRECTION, uid, fb),
+    ajout: documentAjout(v, uid, fb, p.id),
+  };
 }
 
 // ── Export CSV (séparateur « ; », UTF-8 avec BOM, une ligne par jour du mois) ─

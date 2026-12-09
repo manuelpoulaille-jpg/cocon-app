@@ -2,8 +2,8 @@ import { instantMq, ajouterJours, MINUTE, HEURE } from "./tempsMq";
 import { NATURES, analyser } from "./calcul";
 import {
   listeSalaries, auteur, plageMois, plageLecture, decompteMois, etatDuJour, bonsDuSalarie, bonsParJour, libelleBons,
-  absenceDuJour, lignesDetail, validerAjoutAdmin, documentAjout, documentAnnulation, idAnnulation, annulable,
-  premierDebutDuJour, natureParDefaut, motifAdminOk, csvMois, cellule, hmin, decimal, nomFichierCsv, ENTETE_CSV,
+  absenceDuJour, lignesDetail, validerAjoutAdmin, documentAjout, documentAnnulation, documentsCorrection, idAnnulation, annulable,
+  premierDebutDuJour, natureParDefaut, motifAdminOk, MOTIF_CORRECTION, csvMois, cellule, hmin, decimal, nomFichierCsv, ENTETE_CSV,
   jourDuDecompte, horodatage, indispoDuJour, bonsPendantAbsence, premierJourPointe,
 } from "./decompte";
 import { preparerAbsences, occupationDuJour } from "./absences";
@@ -373,6 +373,26 @@ describe("détail du jour", () => {
     });
     expect(horodatage(null)).toBe("—");
   });
+  test("sans motif : « À vérifier », détail et export sans « » ni motif vide", () => {
+    const J = "2026-12-08";
+    const salaries = listeSalaries([{ id: "u1", prenom: "Paul", salarie: "s01" }]);
+    const docs = [
+      pt("debut", J, "7:00", { id: "d", lieu: "depot-kerlys" }),
+      { id: "o", type: "sortie", nature: "pause", source: "oubli", heureMs: A(J, "12:00"), jour: J, par: "u1", creeLe: { toMillis: () => A(J, "13:00") } },
+      { id: "r", type: "entree", nature: "reprise", source: "admin", heureMs: A(J, "12:30"), jour: J, par: "adm", creeLe: { toMillis: () => A(J, "18:00") } },
+      { id: "f", type: "sortie", nature: "fin", source: "admin", heureMs: A(J, "17:00"), jour: J, par: "adm", creeLe: { toMillis: () => A(J, "18:00") } },
+      { id: "annul-f", type: "annulation", annule: "f", jour: J, source: "admin", motif: MOTIF_CORRECTION, par: "adm", creeLe: { toMillis: () => A(J, "18:01") } },
+      { id: "f2", type: "sortie", nature: "fin", source: "admin", heureMs: A(J, "16:00"), jour: J, par: "adm", remplace: "f", creeLe: { toMillis: () => A(J, "18:01") } },
+    ];
+    const d = decembre(docs);
+    expect(d.aVerifier.filter((a) => a.code === "oubli")).toEqual([{ jour: J, code: "oubli", texte: "Pause 12:00 : heure déclarée" }]);
+    const l = lignesDetail(docs, analyser(docs, { maintenantMs: A(J, "19:00") }), J, salaries);
+    expect(l.map((x) => [x.id, x.motif])).toEqual([["d", ""], ["o", ""], ["r", ""], ["f2", ""], ["f", ""]]);
+    expect(l.find((x) => x.id === "f").annulation.motif).toBe("Corrigé par l'administrateur");
+    const csv = csvMois([{ prenom: "Paul", decompte: d }]);
+    expect(csv).toContain("08/12/2026;Paul;7:00;16:00;12:00–12:30;8:30;8,50;Dépôt Kerlys;;");
+    expect(csv).not.toMatch(/«|undefined|null/);
+  });
 });
 
 describe("corrections de l'admin (cas 3 et 4 des règles)", () => {
@@ -384,9 +404,39 @@ describe("corrections de l'admin (cas 3 et 4 des règles)", () => {
     expect(validerAjoutAdmin({ ...ok, heure: "25:00" }, now).erreur).toBe("Indique la date et l'heure.");
     expect(validerAjoutAdmin({ ...ok, date: "2026-12-15", heure: "10:00" }, now).erreur).toBe("Cette heure n'est pas encore passée.");
     expect(validerAjoutAdmin({ ...ok, date: "2025-11-01" }, now).erreur).toBe("Plus de 400 jours : trop ancien pour être ajouté ici.");
-    expect(validerAjoutAdmin({ ...ok, motif: "  abcd  " }, now).erreur).toBe("Motif obligatoire : 5 à 300 caractères.");
-    expect(validerAjoutAdmin({ ...ok, motif: "a".repeat(301) }, now).ok).toBe(false);
-    expect(motifAdminOk("abcde")).toBe(true);
+    expect(motifAdminOk("abcde")).toBe(true);   // annulation seule (cas 4) : motif toujours obligatoire
+    expect(motifAdminOk("abcd")).toBe(false);
+  });
+  // Décision du 09/12/2026 : le motif n'est obligatoire qu'en dérogation (son motif à elle), pour tout le monde
+  test("motif facultatif : ni erreur ni clé motif quand il est vide, coupé à 300 caractères", () => {
+    ["", "   ", undefined, "abcd"].forEach((motif) => {
+      const v = validerAjoutAdmin({ ...ok, motif }, now);
+      expect(v.ok).toBe(true);
+      expect(v.erreur).toBeUndefined();
+      if (motif === "abcd") expect(v.champs.motif).toBe("abcd");
+      else expect("motif" in v.champs).toBe(false);
+    });
+    expect(validerAjoutAdmin({ ...ok, motif: "a".repeat(301) }, now).champs.motif).toBe("a".repeat(300));
+    ["debut", "pause", "reprise", "fin"].forEach((nature) => {
+      const v = validerAjoutAdmin({ nature, date: "2026-12-14", heure: "7:00", lieu: nature === "debut" ? "depot-dillon3000" : "" }, now,
+        { lieuRequis: nature === "debut" });
+      expect(v.ok).toBe(true);
+      expect(Object.keys(v.champs)).not.toContain("motif");
+    });
+  });
+  test("ajout au dépôt sans motif : accepté ; en dérogation, le motif de la dérogation reste obligatoire", () => {
+    const debut = { nature: "debut", date: "2026-12-14", heure: "7:00" };
+    expect(validerAjoutAdmin({ ...debut, lieu: "depot-kerlys" }, now, { lieuRequis: true }).champs)
+      .toEqual({ type: "entree", nature: "debut", jour: "2026-12-14", source: "admin", lieu: "depot-kerlys" });
+    // Dérogation sans son motif : refusée, au 1er début comme ensuite, même avec un motif libre
+    expect(validerAjoutAdmin({ ...debut, lieu: "derogation" }, now, { lieuRequis: true }).erreur).toBe("Choisis le motif de la dérogation.");
+    expect(validerAjoutAdmin({ ...debut, lieu: "derogation" }, now).erreur).toBe("Choisis le motif de la dérogation.");
+    expect(validerAjoutAdmin({ ...debut, lieu: "derogation", motif: "feuille papier" }, now, { lieuRequis: true }).ok).toBe(false);
+    expect(validerAjoutAdmin({ ...debut, lieu: "derogation", motifDerogation: "autre" }, now, { lieuRequis: true }).erreur)
+      .toBe("Précise le motif (3 caractères au moins).");
+    // Dérogation complète : le motif libre reste facultatif
+    expect(validerAjoutAdmin({ ...debut, lieu: "derogation", motifDerogation: "chantier" }, now, { lieuRequis: true }).champs)
+      .toEqual({ type: "entree", nature: "debut", jour: "2026-12-14", source: "admin", lieu: "derogation", motifDerogation: "chantier" });
   });
   test("champs écrits : jour en heure de Martinique, motif sans espaces autour", () => {
     expect(validerAjoutAdmin({ ...ok, heure: "21:30", motif: "  oubli signalé, AB " }, now)).toEqual({
@@ -421,6 +471,22 @@ describe("corrections de l'admin (cas 3 et 4 des règles)", () => {
     expect(c.remplace).toBe("x1");
     const permis = ["type", "nature", "heure", "jour", "lieu", "motifDerogation", "motifDerogationTexte", "source", "motif", "remplace", "par", "creeLe"];
     [d, c].forEach((x) => expect(Object.keys(x).every((k) => permis.includes(k))).toBe(true));
+    // Sans motif : la clé motif n'est pas écrite (jamais de chaîne vide)
+    const sans = documentAjout(validerAjoutAdmin({ ...ok, motif: " " }, now), "adm", fb);
+    expect(Object.keys(sans).sort()).toEqual(["creeLe", "heure", "jour", "nature", "par", "source", "type"]);
+  });
+  test("correction : sans motif, l'annulation porte « Corrigé par l'administrateur » ; avec un motif, le même pour les deux", () => {
+    const p = { ...pt("fin", "2026-12-14", "16:00", { id: "x1" }), jour: "2026-12-14" };
+    const sans = documentsCorrection(p, validerAjoutAdmin({ ...ok, motif: "" }, now), "adm", fb);
+    expect(sans.annulation).toEqual({ type: "annulation", annule: "x1", jour: "2026-12-14", source: "admin",
+      motif: "Corrigé par l'administrateur", par: "adm", creeLe: "serveur" });
+    expect(MOTIF_CORRECTION).toBe("Corrigé par l'administrateur");
+    expect(motifAdminOk(MOTIF_CORRECTION)).toBe(true);   // motifOk(motif, 5) du cas 4
+    expect(Object.keys(sans.ajout).sort()).toEqual(["creeLe", "heure", "jour", "nature", "par", "remplace", "source", "type"]);
+    expect(sans.ajout.remplace).toBe("x1");
+    const avec = documentsCorrection(p, validerAjoutAdmin({ ...ok, motif: " parti à 16:00, AB " }, now), "adm", fb);
+    expect(avec.annulation.motif).toBe("parti à 16:00, AB");
+    expect(avec.ajout).toMatchObject({ motif: "parti à 16:00, AB", remplace: "x1" });
   });
   test("annulation : id annul-<id>, champ jour du pointage visé, exactement les champs du cas 4", () => {
     const p = { ...pt("fin", "2026-12-14", "16:00", { id: "x1" }), jour: "2026-12-14" };

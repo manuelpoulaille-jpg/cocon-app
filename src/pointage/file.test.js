@@ -44,6 +44,16 @@ describe("document envoyé", () => {
     expect(versDocument(item, "u1")).toEqual({ type: "sortie", nature: "fin", heure: { ms: 5000 }, jour: "2026-12-14",
       source: "oubli", motif: "oubli", par: "u1", creeLe: "serveur" });
   });
+  test("oubli déclaré sans motif (facultatif) : pas de clé motif, jamais de chaîne vide", () => {
+    const item = { id: "d", source: "oubli", type: "entree", nature: "debut", heureMs: 5000, jour: "2026-12-14", ajouteLe: 9000, lieu: "depot-kerlys" };
+    expect(versDocument(item, "u1")).toEqual({ type: "entree", nature: "debut", heure: { ms: 5000 }, jour: "2026-12-14",
+      source: "oubli", par: "u1", creeLe: "serveur", lieu: "depot-kerlys" });
+    ["", "   ", null].forEach((motif) => expect("motif" in versDocument({ ...item, motif }, "u1")).toBe(false));
+    expect(versDocument({ ...item, motif: "  batterie vide " }, "u1").motif).toBe("batterie vide");
+    // Dérogation : son motif est envoyé, même sans motif libre
+    expect(versDocument({ ...item, lieu: "derogation", motifDerogation: "cfa" }, "u1"))
+      .toMatchObject({ lieu: "derogation", motifDerogation: "cfa" });
+  });
   test("pointage resté dans la file depuis l'ancienne version : nature déduite", () => {
     const vieux = (extra) => versDocument({ id: "e", source: "app", heureTelMs: 1, jour: "2026-12-14", ...extra }, "u1").nature;
     expect(vieux({ type: "entree", lieu: "derogation", motifDerogation: "cfa" })).toBe("debut");

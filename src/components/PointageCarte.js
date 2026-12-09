@@ -6,7 +6,7 @@ import {
   ecartHorlogeMin,
 } from "../pointage/tempsMq";
 import {
-  LIEUX, DEPOTS, MOTIFS_DEROGATION, TEXTE_MAX, NATURES, ORDRE_NATURES, longueur, validerLieu, libelleLieu,
+  LIEUX, DEPOTS, MOTIFS_DEROGATION, TEXTE_MAX, MOTIF_MAX, NATURES, ORDRE_NATURES, longueur, motifFacultatif, validerLieu, libelleLieu,
   natureDe, libelleNature, estDebut, depuisFile, fusionner, analyser, etatPointage, boutonsActifs, finRequalifiee,
   oublisRecents, journeeDe, journeeEnCours, pointagesJournee, segmentsJour,
 } from "../pointage/calcul";
@@ -214,8 +214,8 @@ function Declaration({ valeur, onChange, portee, noteJour, premiere, finPause, e
           Si tu as repris, choisis d'abord «&nbsp;Fin de pause&nbsp;».
         </p>
       )}
-      <input type="text" value={valeur.motif} onChange={(e) => maj("motif", e.target.value)} maxLength={600}
-        placeholder="Pourquoi n'as-tu pas pointé ? (obligatoire)" style={{ ...champ, marginTop: 6 }} />
+      <input type="text" value={valeur.motif} onChange={(e) => maj("motif", e.target.value)} maxLength={MOTIF_MAX}
+        placeholder="Pourquoi n'as-tu pas pointé ? (facultatif)" style={{ ...champ, marginTop: 6 }} />
       {premiere && <ChoixLieu question="Où as-tu commencé ?" valeur={valeur.choix} onChange={(c) => maj("choix", c)} />}
       {erreur && <p style={encart(ROUGE)}>{erreur}</p>}
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
@@ -439,7 +439,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     const v = declaration;
     const t = Date.now();
     const tServeur = t - corrHorloge;   // les règles comparent à l'heure du serveur
-    const motif = (v.motif || "").trim();
+    const motif = motifFacultatif(v.motif);   // facultatif (décision du 09/12/2026) : jamais d'erreur
     if (!NATURES[v.nature]) { setErreur("Choisis ce que tu as oublié de pointer."); return; }
     if (msDecl == null) { setErreur("Indique l'heure."); return; }
     if (msDecl > tServeur - MINUTE) {
@@ -448,15 +448,15 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     }
     if (msDecl < tServeur - DECLARATION_MAX_MS) { setErreur("Trop ancien pour être déclaré ici : préviens le bureau."); return; }
     if (autreJournee) { setErreur(`Ce pointage compléterait ta journée du ${libelleJourLong(jourEssai)} : préviens le bureau.`); return; }
-    if (longueur(motif) < 3 || longueur(motif) > 300) { setErreur("Explique en quelques mots pourquoi tu n'as pas pointé (3 à 300 caractères)."); return; }
     let champs = {};
     if (premiereDecl) {
       const r = validerLieu(v.choix);
       if (!r.ok) { setErreur(r.erreur); return; }
       champs = r.champs;
     }
+    // Motif vide : pas de clé motif
     const item = { id: nouvelId(db, sid), sid, source: "oubli", type: NATURES[v.nature].type, nature: v.nature, heureMs: msDecl,
-      jour: jourMq(msDecl), motif, par: uid, ajouteLe: t, ...champs };
+      jour: jourMq(msDecl), ...(motif ? { motif } : {}), par: uid, ajouteLe: t, ...champs };
     ajouterFile(sid, item);
     envoyer(db, sid, uid, item);
     if (v.depuisRefus) retirerRefus(sid, v.depuisRefus);
