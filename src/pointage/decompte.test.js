@@ -324,6 +324,9 @@ describe("bons et absences (indicatif)", () => {
   ];
   test("bons du salarié : son prénom ou démarrés par son compte", () => {
     expect(bonsDuSalarie(bons, { prenom: "Paul Antoine", uid: "u1" }).map((b) => b.id)).toEqual(["b1", "b2", "b4"]);
+    // « Equipe » = les techniciens ensemble : comptés pour chaque technicien, pas pour le bureau
+    expect(bonsDuSalarie(bons, { prenom: "Paul Antoine", uid: "u1", equipe: true }).map((b) => b.id)).toEqual(["b1", "b2", "b3", "b4"]);
+    expect(bonsDuSalarie(bons, { prenom: "Marie", uid: "u5" }).map((b) => b.id)).toEqual([]);
     const m = bonsParJour(bonsDuSalarie(bons, paul));
     expect(m.get("2026-12-14")).toEqual({ nb: 2, arriveeMs: A("2026-12-14", "7:42"), clotureMs: A("2026-12-14", "17:05") });
     expect(libelleBons(m.get("2026-12-14"))).toBe("7:42 → 17:05 · 2 bons");

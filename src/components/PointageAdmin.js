@@ -86,7 +86,7 @@ function calculer(s, mois, src, maintenantMs, indispos) {
   if (!c) return null;
   return decompteMois({
     docs: c.docs, mois, maintenantMs, mineur: s.mineur, heuresHebdo: s.heuresHebdo, bons: src.bons, indispos,
-    prenom: s.prenom, uid: s.uid, historiqueDu: c.du, premierJour: src.premiers.has(s.sid) ? src.premiers.get(s.sid) : null,
+    prenom: s.prenom, uid: s.uid, equipe: s.role === "technicien", historiqueDu: c.du, premierJour: src.premiers.has(s.sid) ? src.premiers.get(s.sid) : null,
   });
 }
 

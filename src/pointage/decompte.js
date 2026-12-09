@@ -36,6 +36,7 @@ export function listeSalaries(users) {
       nom: String(u.nom || ""),
       heuresHebdo: Number(u.heuresHebdo) > 0 ? Number(u.heuresHebdo) : CONTRAT_DEFAUT_H,
       mineur: u.mineur === true,
+      role: String(u.role || ""),
       valide: typeof u.salarie === "string" && SALARIE_OK.test(u.salarie),
     }))
     .sort((a, b) => a.prenom.localeCompare(b.prenom, "fr") || a.sid.localeCompare(b.sid));
@@ -98,10 +99,13 @@ export function etatDuJour(analyse, maintenantMs) {
 
 // ── Bons et absences (rapprochement indicatif) ───────────────────────────────
 
-// Bons du salarié : techNom = son prénom, ou démarrés par son compte (demarrePar = uid)
-export function bonsDuSalarie(bons, { prenom, uid }) {
+// Bons du salarié : techNom = son prénom, ou démarrés par son compte (demarrePar = uid).
+// « Equipe » = les techniciens ensemble : ses bons comptent pour chaque technicien (equipe = true).
+const EQUIPE = normNom("Equipe");
+export function bonsDuSalarie(bons, { prenom, uid, equipe = false }) {
   const n = prenomPlanning(prenom);
-  return (bons || []).filter((b) => (!!n && normNom(b.techNom) === n) || (!!uid && b.demarrePar === uid));
+  return (bons || []).filter((b) =>
+    (!!n && normNom(b.techNom) === n) || (!!uid && b.demarrePar === uid) || (equipe && normNom(b.techNom) === EQUIPE));
 }
 
 // Par jour (jour de l'arrivée, sinon date prévue) : nombre de bons, 1re arrivée, dernière clôture.
@@ -287,12 +291,12 @@ function aVerifierJour(d, auj) {
 //   premierJour  : jour du tout premier pointage du salarié (null : inconnu, pas de moyenne)
 export function decompteMois({
   docs, mois, maintenantMs = null, mineur = false, heuresHebdo = CONTRAT_DEFAUT_H, bons = [], indispos = [],
-  prenom = "", uid = "", historiqueDu = null, premierJour = null,
+  prenom = "", uid = "", equipe = false, historiqueDu = null, premierJour = null,
 }) {
   const analyse = analyser(docs, { maintenantMs, mineur });
   const { premier, dernier, du, au } = plageMois(mois);
   const auj = maintenantMs != null ? jourMq(maintenantMs) : null;
-  const ctx = { analyse, premier, dernier, auj, parJourBons: bonsParJour(bonsDuSalarie(bons, { prenom, uid })), indispos, prenom, mineur };
+  const ctx = { analyse, premier, dernier, auj, parJourBons: bonsParJour(bonsDuSalarie(bons, { prenom, uid, equipe })), indispos, prenom, mineur };
   const contrat = (Number(heuresHebdo) > 0 ? Number(heuresHebdo) : CONTRAT_DEFAUT_H) * 60;
 
   // Moyenne des 12 semaines qui finissent avec celle-ci, si elles sont lues et pointées
