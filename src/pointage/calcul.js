@@ -127,22 +127,38 @@ export function preparer(docs) {
   return liste.sort((x, y) => x.ms - y.ms);
 }
 
+// Pointage encore « en cours » la nuit qui suit le jour de sa période (par défaut, son propre
+// jour) : 10 h au plus, et au plus tard 6 h le lendemain
+function nuitEnCours(p, now, jour = p.jourRetenu) {
+  return now - p.ms < EN_COURS_MAX_MS && now < debutJourMs(ajouterJours(jour, 1)) + FIN_NUIT_MS;
+}
+// En cours maintenant : le jour même de sa période, ou la nuit qui suit
+const enCoursA = (p, jour, now) => now != null && (jour === jourMq(now) || nuitEnCours(p, now, jour));
+// Pointage qui suit une sortie dans la même journée ou la même nuit (10 h après au plus)
+const memeNuit = (s, p) => s.jourRetenu === p.jourRetenu || p.ms - s.ms <= EN_COURS_MAX_MS;
+
 // Périodes : chaque entrée est appariée à la sortie suivante. Une période qui passe minuit
 // reste rattachée au jour de son début, si elle dure 10 h au plus : au-delà, l'entrée oubliée
 // d'un jour précédent ne ferme pas sur la sortie d'un autre jour (deux anomalies à corriger).
+// Une « Fin de pause » après minuit, pendant une pause encore en cours la nuit, continue la nuit :
+// sa période est rattachée au jour de la période d'avant (un seul total, repos compté depuis la fin).
 // « Fin de journée » pendant une pause : la journée s'est arrêtée au début de la pause. La
 // période finie par la pause est requalifiée (champ requalifiee), sans temps ajouté ni anomalie.
-// Anomalies : doublon, entrée en double, sortie sans entrée, journée non close.
+// Anomalies : doublon, entrée en double, sortie sans entrée, journée non close, pause non close
+// (pause suivie ni d'une fin de pause ni d'une fin de journée : aucune minute ajoutée, signalée
+// pour que le salarié déclare l'heure ; les sorties anciennes sans nature n'en sont pas).
 // dernier : dernier pointage retenu (ni annulé, ni doublon, ni en anomalie).
 export function construirePeriodes(liste, maintenantMs = null) {
   const periodes = [];
   const anomalies = [];
-  let ouverte = null;
+  let ouverte = null;       // entrée qui attend sa sortie
+  let jourOuverte = null;   // jour de sa période
+  let pause = null;         // { p, jour } : pause qui attend sa fin de pause ou sa fin de journée
   let precedent = null;
-  const signaler = (type, p) => anomalies.push({ type, jour: p.jourRetenu, ms: p.ms, pointage: p });
+  const signaler = (type, p, jour = p.jourRetenu) => anomalies.push({ type, jour, ms: p.ms, pointage: p });
   // Sortie « fin » juste après une pause (ou une sortie ancienne sans nature) : requalification
   const requalifie = (p) => p.nature === "fin" && precedent && precedent.type === "sortie" && precedent.nature !== "fin"
-    && (precedent.jourRetenu === p.jourRetenu || p.ms - precedent.ms <= EN_COURS_MAX_MS);
+    && memeNuit(precedent, p);
 
   for (const p of liste) {
     if (p.annule) continue;
@@ -150,44 +166,62 @@ export function construirePeriodes(liste, maintenantMs = null) {
       signaler("doublon", p);
       continue;
     }
+    const derniere = periodes[periodes.length - 1];
     if (p.type === "entree") {
-      if (ouverte && ouverte.jourRetenu === p.jourRetenu) { signaler("entree-en-double", p); continue; }
-      if (ouverte) signaler("non-close", ouverte);
+      if (ouverte && jourOuverte === p.jourRetenu) { signaler("entree-en-double", p); continue; }
+      if (ouverte) signaler("non-close", ouverte, jourOuverte);
+      if (pause) {
+        // Fermée par une fin de pause de la même nuit, ou par un début déclaré le même jour
+        const close = p.nature === "debut" ? p.jourRetenu === pause.p.jourRetenu : memeNuit(pause.p, p);
+        if (!close) signaler("pause-non-close", pause.p, pause.jour);
+      }
+      const nuit = !ouverte && pause && p.nature === "reprise" && derniere && derniere.fin === pause.p
+        && derniere.jour !== p.jourRetenu && nuitEnCours(pause.p, p.ms, derniere.jour);
+      pause = null;
       ouverte = p;
+      jourOuverte = nuit ? derniere.jour : p.jourRetenu;
     } else if (!ouverte && requalifie(p)) {
-      const derniere = periodes[periodes.length - 1];
       if (derniere && derniere.fin === precedent) derniere.requalifiee = p;
+      pause = null;
     } else if (!ouverte) {
       signaler("sortie-sans-entree", p);
       continue;
-    } else if (ouverte.jourRetenu !== p.jourRetenu && p.ms - ouverte.ms > EN_COURS_MAX_MS) {
-      signaler("non-close", ouverte);
+    } else if (jourOuverte !== p.jourRetenu && p.ms - ouverte.ms > EN_COURS_MAX_MS) {
+      signaler("non-close", ouverte, jourOuverte);
       signaler("sortie-sans-entree", p);
       ouverte = null;
       continue;
     } else {
-      periodes.push({ jour: ouverte.jourRetenu, debut: ouverte, fin: p, debutMs: ouverte.ms, finMs: p.ms, ms: p.ms - ouverte.ms, enCours: false });
+      periodes.push({ jour: jourOuverte, debut: ouverte, fin: p, debutMs: ouverte.ms, finMs: p.ms, ms: p.ms - ouverte.ms, enCours: false });
+      if (p.nature === "pause") pause = { p, jour: jourOuverte };
       ouverte = null;
     }
     precedent = p;
   }
 
   let enCours = null;
+  const now = maintenantMs;
   if (ouverte) {
-    const now = maintenantMs;
-    if (now != null && (ouverte.jourRetenu === jourMq(now) || nuitEnCours(ouverte, now))) {
-      enCours = { jour: ouverte.jourRetenu, debut: ouverte, fin: null, debutMs: ouverte.ms, finMs: Math.max(now, ouverte.ms), ms: Math.max(0, now - ouverte.ms), enCours: true };
+    if (enCoursA(ouverte, jourOuverte, now)) {
+      enCours = { jour: jourOuverte, debut: ouverte, fin: null, debutMs: ouverte.ms, finMs: Math.max(now, ouverte.ms), ms: Math.max(0, now - ouverte.ms), enCours: true };
       periodes.push(enCours);
     } else {
-      signaler("non-close", ouverte);
+      signaler("non-close", ouverte, jourOuverte);
     }
   }
+  // Pause en cours (le jour même, ou la nuit) : rien à signaler encore
+  if (pause && !enCoursA(pause.p, pause.jour, now)) signaler("pause-non-close", pause.p, pause.jour);
+  anomalies.sort((a, b) => a.ms - b.ms);
   return { periodes, anomalies, enCours, dernier: precedent };
 }
 
-// Pointage d'un jour précédent encore « en cours » : 10 h au plus, et au plus tard 6 h le lendemain
-function nuitEnCours(p, now) {
-  return now - p.ms < EN_COURS_MAX_MS && now < debutJourMs(ajouterJours(p.jourRetenu, 1)) + FIN_NUIT_MS;
+// « Fin de journée » déclarée à l'instant ms : début de la pause qu'elle requalifierait (la
+// journée s'arrête alors au début de cette pause, l'heure déclarée ne compte pas), sinon null
+export function finRequalifiee(docs, ms, maintenantMs = null) {
+  const essai = { id: "essai-fin", type: "sortie", nature: "fin", source: "oubli", heureMs: ms };
+  const { periodes } = construirePeriodes(preparer([...docs.filter((d) => d.id !== essai.id), essai]), maintenantMs);
+  const p = periodes.find((x) => x.requalifiee && x.requalifiee.id === essai.id);
+  return p ? p.finMs : null;
 }
 
 // Une journée affichée en segments : un segment va d'un début de journée à une fin de journée,
@@ -298,15 +332,18 @@ export const alerteSemaine = (minutes, mineur = false) => {
 //   en-pause   : « Fin de pause » et « Fin de journée » (la journée s'arrête alors au début de la pause)
 //   hors-poste : « Début de journée » (pas commencé aujourd'hui, ou journée terminée)
 // dejaCommence : un début existe déjà aujourd'hui, le lieu n'est donc plus demandé.
-// Une pause reste « en cours » le jour même, ou la nuit (10 h au plus, jusqu'à 6 h le lendemain).
+// Une pause reste « en cours » le jour de sa période, ou la nuit qui suit (10 h au plus, jusqu'à
+// 6 h le lendemain) ; ensuite, elle est signalée (pause-non-close) et on recommence.
 export function etatPointage(analyse, maintenantMs) {
   const j = analyse.jours.get(jourMq(maintenantMs));
   const dejaCommence = !!(j && j.premiereEntree);
   if (analyse.enCours) return { etat: "en-poste", dejaCommence, periode: analyse.enCours, depuisMs: analyse.enCours.debutMs };
   const d = analyse.dernier;
-  if (d && d.type === "sortie" && d.nature !== "fin" && (d.jourRetenu === jourMq(maintenantMs) || nuitEnCours(d, maintenantMs))) {
+  if (d && d.type === "sortie" && d.nature !== "fin") {
     const periode = analyse.periodes.find((p) => p.fin === d) || null;
-    return { etat: "en-pause", dejaCommence, periode, pause: d, depuisMs: d.ms };
+    if (enCoursA(d, periode ? periode.jour : d.jourRetenu, maintenantMs)) {
+      return { etat: "en-pause", dejaCommence, periode, pause: d, depuisMs: d.ms };
+    }
   }
   return { etat: "hors-poste", dejaCommence };
 }
@@ -326,7 +363,7 @@ export function oublisRecents(analyse, maintenantMs) {
   const auj = jourMq(maintenantMs);
   const debut = ajouterJours(auj, -7);
   return analyse.anomalies
-    .filter((a) => (a.type === "non-close" || a.type === "sortie-sans-entree") && a.jour >= debut && a.jour < auj)
+    .filter((a) => ["non-close", "sortie-sans-entree", "pause-non-close"].includes(a.type) && a.jour >= debut && a.jour < auj)
     .sort((a, b) => a.ms - b.ms);
 }
 

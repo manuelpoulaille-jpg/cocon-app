@@ -29,7 +29,7 @@ let conteneur;
 let numero = 0;   // un salarié neuf par test : la file et le cache de file.js restent en mémoire
 
 const vider = async () => { for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); }); };
-const aHeure = (hhmm) => jest.setSystemTime(instantMq(J, hhmm));
+const aHeure = (hhmm, jour = J) => jest.setSystemTime(instantMq(jour, hhmm));
 const boutons = () => Array.from(conteneur.querySelectorAll("button"));
 const bouton = (texte) => boutons().find((b) => b.textContent === texte);
 const etatBoutons = () => boutons().slice(1, 4).map((b) => `${b.textContent}${b.disabled ? " (grisé)" : ""}`);
@@ -39,7 +39,14 @@ const cliquer = async (texte) => {
   await act(async () => { b.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
   await vider();
 };
-const texte = () => conteneur.textContent;
+const texte = () => conteneur.textContent.replace(/\u00a0/g, " ");
+// Saisie dans un champ contrôlé par React
+const saisir = async (selecteur, valeur) => {
+  const el = conteneur.querySelector(selecteur);
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set;
+  await act(async () => { setter.call(el, valeur); el.dispatchEvent(new Event("input", { bubbles: true })); });
+  await vider();
+};
 
 beforeAll(() => { global.IS_REACT_ACT_ENVIRONMENT = true; });
 beforeEach(async () => {
@@ -159,5 +166,49 @@ test("J'ai oublié de pointer : les quatre natures", async () => {
   await cliquer("Enregistrer");
   expect(texte()).toContain("Choisis ce que tu as oublié de pointer.");
   await cliquer("○ Début de journée");
-  expect(texte()).toContain("Où es-tu ?");
+  expect(texte()).toContain("Où as-tu commencé ?");
+  expect(texte()).not.toContain("Où es-tu ?");
+});
+
+test("fin de journée déclarée après une pause sans fin de pause : prévenu, journée arrêtée au début de la pause", async () => {
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("12:05");
+  await cliquer("Pause");
+  await cliquer("Oui");
+  aHeure("17:00");
+  await cliquer("↻");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Fin de journée");
+  await saisir('input[type="time"]', "16:10");
+  expect(texte()).toContain("Ta pause de 12:05 n'a pas de fin de pause : ta journée s'arrêtera à 12:05.");
+  expect(texte()).toContain("Si tu as repris, choisis d'abord « Fin de pause ».");
+  // Fin de pause choisie à la place : plus d'avertissement
+  await cliquer("○ Fin de pause");
+  expect(texte()).not.toContain("Ta pause de 12:05");
+  await cliquer("○ Fin de journée");
+  await saisir('input[type="text"]', "oublié");
+  await cliquer("Enregistrer");
+  expect(mockEnvois[2]).toMatchObject({ type: "sortie", nature: "fin", source: "oubli" });
+  expect(texte()).toContain("Heure déclarée : journée du lundi 14/12 arrêtée à 12:05, au début de ta pause.");
+  expect(texte()).toContain("Journée terminée à 12:05 · aujourd'hui 5 h 05");
+});
+
+test("pause d'hier sans fin de pause : signalée le lendemain, déclaration préremplie en « Fin de pause »", async () => {
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("12:00");
+  await cliquer("Pause");
+  await cliquer("Oui");
+  aHeure("7:30", "2026-12-15");
+  await cliquer("↻");
+  expect(etatBoutons()).toEqual(["Début de journée", "Pause (grisé)", "Fin de journée (grisé)"]);
+  expect(texte()).toContain("Pause de 12:00 lundi 14/12 sans fin de pause ni fin de journée.");
+  await cliquer("Déclarer l'heure");
+  expect(bouton("● Fin de pause")).toBeTruthy();
+  expect(conteneur.querySelector("select").value).toBe(J);
+  await cliquer("Mon historique ›");
+  expect(texte()).toContain("Pause 12:00 : pas de fin de pause ni de fin de journée pointée");
 });

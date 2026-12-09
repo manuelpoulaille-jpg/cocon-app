@@ -5,7 +5,7 @@ import {
 import {
   validerLieu, libelleLieu, heureRetenue, fusionner, depuisFile, analyser, etatPointage, boutonsActifs,
   oublisRecents, totalMinutes, alerteSemaine, ventilerSemaine, paques, ferie, plusLongBloc,
-  NATURES, natureDe, libelleNature, segmentsJour, libelleSegments,
+  NATURES, natureDe, libelleNature, segmentsJour, libelleSegments, finRequalifiee,
 } from "./calcul";
 
 let n = 0;
@@ -199,16 +199,42 @@ describe("périodes et totaux", () => {
     expect(Math.round(a.jours.get(J).minutes)).toBe(300);
     expect(a.anomalies).toEqual([]);
   });
-  test("une pause d'hier laissée ouverte : ce matin, on recommence", () => {
+  test("une pause d'hier laissée ouverte : ce matin, on recommence, et la pause est signalée", () => {
     const mardi = "2026-12-15";
     const d = [pt("debut", J, "7:00"), pt("pause", J, "12:00")];
-    expect(etat(d, J, "15:00")).toMatchObject({ etat: "en-pause", depuisMs: A(J, "12:00") });
+    const midi = analyser(d, { maintenantMs: A(J, "15:00") });
+    expect(etatPointage(midi, A(J, "15:00"))).toMatchObject({ etat: "en-pause", depuisMs: A(J, "12:00") });
+    expect(midi.anomalies).toEqual([]);   // pause en cours : rien à signaler
     expect(etat(d, mardi, "7:00")).toEqual({ etat: "hors-poste", dejaCommence: false });
-    expect(Math.round(analyser(d, { maintenantMs: A(mardi, "7:00") }).jours.get(J).minutes)).toBe(300);
+    const matin = analyser(d, { maintenantMs: A(mardi, "7:30") });
+    expect(Math.round(matin.jours.get(J).minutes)).toBe(300);   // aucune minute ajoutée
+    expect(matin.anomalies.map((x) => [x.type, x.jour, heureMq(x.ms)])).toEqual([["pause-non-close", J, "12:00"]]);
+    expect(oublisRecents(matin, A(mardi, "7:30")).map((x) => [x.type, x.jour])).toEqual([["pause-non-close", J]]);
+    // le lendemain, un nouveau début de journée ne ferme pas la pause de la veille
+    const suite = analyser([...d, pt("debut", mardi, "7:00"), pt("fin", mardi, "12:00")], { maintenantMs: A(mardi, "13:00") });
+    expect(suite.anomalies.map((x) => [x.type, x.jour])).toEqual([["pause-non-close", J]]);
     // une « fin » déclarée le lendemain, loin de la pause, reste une anomalie
     const loin = analyser([...d, { id: "o2", type: "sortie", nature: "fin", source: "oubli", heureMs: A(mardi, "12:00"), jour: mardi, motif: "x" }],
       { maintenantMs: A(mardi, "13:00") });
-    expect(loin.anomalies.map((x) => [x.type, x.jour])).toEqual([["sortie-sans-entree", mardi]]);
+    expect(loin.anomalies.map((x) => [x.type, x.jour])).toEqual([["pause-non-close", J], ["sortie-sans-entree", mardi]]);
+  });
+  test("pause close : fin de pause, fin de journée, ou nouveau début déclaré le même jour", () => {
+    const mardi = "2026-12-15";
+    const lendemain = { maintenantMs: A(mardi, "8:00") };
+    expect(analyser([pt("debut", J, "7:00"), pt("pause", J, "12:00"), pt("reprise", J, "13:00"), pt("fin", J, "16:00")], lendemain).anomalies).toEqual([]);
+    expect(analyser([pt("debut", J, "7:00"), pt("pause", J, "12:00"), pt("fin", J, "16:00")], lendemain).anomalies).toEqual([]);
+    const redemarre = analyser([pt("debut", J, "7:00"), pt("pause", J, "12:00"), pt("debut", J, "13:00"), pt("fin", J, "16:00")], lendemain);
+    expect(redemarre.anomalies).toEqual([]);
+    expect(Math.round(redemarre.jours.get(J).minutes)).toBe(480);
+    // pointages anciens sans nature : la dernière sortie du jour n'est pas une pause oubliée
+    expect(analyser([app("entree", J, "7:00"), app("sortie", J, "12:00")], lendemain).anomalies).toEqual([]);
+  });
+  test("« Fin de journée » déclarée après une pause sans fin de pause : journée arrêtée au début de la pause", () => {
+    const d = [pt("debut", J, "7:00"), pt("pause", J, "12:05")];
+    expect(finRequalifiee(d, A(J, "16:10"), A(J, "17:00"))).toBe(A(J, "12:05"));
+    expect(finRequalifiee([...d, pt("reprise", J, "12:40")], A(J, "16:10"), A(J, "17:00"))).toBeNull();
+    expect(finRequalifiee([pt("debut", J, "7:00")], A(J, "16:10"), A(J, "17:00"))).toBeNull();
+    expect(finRequalifiee(d, A("2026-12-15", "12:00"), A("2026-12-15", "13:00"))).toBeNull();   // trop loin : anomalie, pas requalifiée
   });
   test("nouveau « Début de journée » après une fin de journée, le même jour, sans lieu", () => {
     const d = [pt("debut", J, "7:00", { lieu: "depot-kerlys" }), pt("fin", J, "12:00")];
@@ -286,6 +312,35 @@ describe("périodes et totaux", () => {
     const reprise = [...nuit, pt("reprise", mardi, "0:30"), pt("fin", mardi, "4:00")];
     expect(etat(reprise, mardi, "8:00")).toEqual({ etat: "hors-poste", dejaCommence: false });
     expect(etat([...reprise, pt("debut", mardi, "8:00", { lieu: "depot-kerlys" })], mardi, "9:00").dejaCommence).toBe(true);
+  });
+  test("travail de nuit : la fin de pause après minuit continue la nuit de la veille", () => {
+    const mardi = "2026-12-15";
+    const nuit = [pt("debut", J, "22:00"), pt("pause", J, "23:30"), pt("reprise", mardi, "0:30")];
+    const deuxHeures = analyser(nuit, { maintenantMs: A(mardi, "2:00") });
+    expect(deuxHeures.enCours.jour).toBe(J);
+    expect(etatPointage(deuxHeures, A(mardi, "2:00")).etat).toBe("en-poste");
+    expect(Math.round(deuxHeures.jours.get(J).minutes)).toBe(90 + 90);
+    const d = [...nuit, pt("fin", mardi, "4:00"), pt("debut", mardi, "16:00", { lieu: "depot-kerlys" }), pt("fin", mardi, "23:00")];
+    const a = analyser(d, { maintenantMs: A("2026-12-16", "8:00") });
+    expect(a.anomalies).toEqual([]);
+    expect(ligne(a.jours.get(J))).toBe("22:00–4:00, pause 23:30–0:30");
+    expect(Math.round(a.jours.get(J).minutes)).toBe(300);
+    expect(Math.round(a.jours.get(mardi).minutes)).toBe(420);
+    expect(a.jours.get(J).alertes).toEqual([]);
+    expect(a.jours.get(mardi).alertes).toEqual(["6 h sans pause de 20 min"]);   // 12 h de repos (4:00 → 16:00), 7 h de travail
+    expect(libelleLieu(a.jours.get(mardi).premiereEntree)).toBe("Dépôt Kerlys");
+    // fin de journée oubliée après la reprise de nuit : à 7:00, on recommence
+    expect(etat(nuit, mardi, "7:00")).toEqual({ etat: "hors-poste", dejaCommence: false });
+    const matin = analyser([...nuit, pt("debut", mardi, "7:00"), pt("fin", mardi, "12:00")], { maintenantMs: A(mardi, "13:00") });
+    expect(matin.anomalies.map((x) => [x.type, x.jour, heureMq(x.ms)])).toEqual([["non-close", J, "0:30"]]);
+    expect(oublisRecents(matin, A(mardi, "13:00")).map((x) => [x.type, x.jour])).toEqual([["non-close", J]]);
+    expect(Math.round(matin.jours.get(mardi).minutes)).toBe(300);
+    // pause après minuit d'une nuit commencée la veille : en cours jusqu'à 6:00, puis signalée
+    const tard = [pt("debut", J, "22:00"), pt("pause", mardi, "2:00")];
+    expect(etat(tard, mardi, "3:00").etat).toBe("en-pause");
+    const sept = analyser(tard, { maintenantMs: A(mardi, "7:00") });
+    expect(etatPointage(sept, A(mardi, "7:00")).etat).toBe("hors-poste");
+    expect(sept.anomalies.map((x) => [x.type, x.jour])).toEqual([["pause-non-close", J]]);
   });
   test("fin oubliée lundi, fin déclarée mardi midi : pas de période de 29 h", () => {
     const mardi = "2026-12-15";

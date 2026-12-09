@@ -7,7 +7,7 @@ import {
 } from "../pointage/tempsMq";
 import {
   LIEUX, DEPOTS, MOTIFS_DEROGATION, TEXTE_MAX, NATURES, ORDRE_NATURES, longueur, validerLieu, libelleLieu,
-  natureDe, libelleNature, estDebut, depuisFile, fusionner, analyser, etatPointage, boutonsActifs, segmentsJour,
+  natureDe, libelleNature, estDebut, depuisFile, fusionner, analyser, etatPointage, boutonsActifs, segmentsJour, finRequalifiee,
   libelleSegments, oublisRecents, totalMinutes, alerteSemaine, ventilerSemaine, ferie,
 } from "../pointage/calcul";
 import {
@@ -44,7 +44,7 @@ const bouton = (actif, fond, choisi) => ({
   minHeight: 58, padding: "6px 4px", borderRadius: 10, fontSize: 15, fontWeight: 700, lineHeight: 1.15,
   ...(actif
     ? { background: fond, color: "white", border: "none", cursor: "pointer", boxShadow: choisi ? `0 0 0 3px ${fond}55` : "none" }
-    : { background: "#f1efeb", color: "#b3ada5", border: `1px solid ${C.bord}`, cursor: "default" }),
+    : { background: "#f1efeb", color: "#8a847c", border: `1px solid ${C.bord}`, cursor: "default" }),
 });
 
 const LIEU_VIDE = { lieu: "", motifDerogation: "", motifDerogationTexte: "" };
@@ -87,13 +87,13 @@ function Option({ actif, onClick, titre }) {
 
 // Lieu du 1er début de journée : deux grands choix (les dépôts) et, en dessous, un lien discret
 // « Je ne suis pas au dépôt » qui ouvre la dérogation avec son motif
-function ChoixLieu({ valeur, onChange }) {
+function ChoixLieu({ valeur, onChange, question = "Où es-tu ?" }) {
   const maj = (k, v) => onChange({ ...valeur, [k]: v });
   const texte = valeur.motifDerogationTexte || "";
   const derogation = valeur.lieu === "derogation";
   return (
     <div>
-      <p style={etiquette}>Où es-tu ?</p>
+      <p style={etiquette}>{question}</p>
       {DEPOTS.map((l) => {
         const actif = valeur.lieu === l.code;
         return (
@@ -105,7 +105,7 @@ function ChoixLieu({ valeur, onChange }) {
         );
       })}
       {!derogation && (
-        <button type="button" style={{ ...petitLien, color: C.gris }} onClick={() => onChange({ ...LIEU_VIDE, lieu: "derogation" })}>
+        <button type="button" style={{ ...petitLien, color: C.gris, padding: "12px 0", marginTop: 2 }} onClick={() => onChange({ ...LIEU_VIDE, lieu: "derogation" })}>
           Je ne suis pas au dépôt
         </button>
       )}
@@ -127,14 +127,14 @@ function ChoixLieu({ valeur, onChange }) {
 }
 
 // « J'ai oublié de pointer » : 7 jours au plus, marqué « heure déclarée »
-function Declaration({ valeur, onChange, premiere, erreur, maintenant, onValider, onAnnuler }) {
+function Declaration({ valeur, onChange, premiere, finPause, erreur, maintenant, onValider, onAnnuler }) {
   const maj = (k, v) => onChange({ ...valeur, [k]: v });
   const auj = jourMq(maintenant);
   const jours = Array.from({ length: 8 }, (_, i) => ajouterJours(auj, -i));
   return (
     <div style={{ borderTop: `0.5px solid ${C.bord}`, marginTop: 8, paddingTop: 8 }}>
       <p style={{ ...etiquette, marginTop: 0 }}>Déclarer une heure oubliée</p>
-      <p style={{ fontSize: 12, color: C.gris, margin: "0 0 6px" }}>7 jours au plus. Le pointage sera marqué « déclaré » et vérifié par la direction.</p>
+      <p style={{ fontSize: 12, color: C.gris, margin: "0 0 6px" }}>7 jours au plus. Le pointage sera marqué «&nbsp;heure déclarée&nbsp;» et vérifié par la direction.</p>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", columnGap: 6 }}>
         {ORDRE_NATURES.map((n) => <Option key={n} actif={valeur.nature === n} onClick={() => maj("nature", n)} titre={NATURES[n].label} />)}
       </div>
@@ -144,9 +144,15 @@ function Declaration({ valeur, onChange, premiere, erreur, maintenant, onValider
         </select>
         <input type="time" value={valeur.heure} onChange={(e) => maj("heure", e.target.value)} style={{ ...champ, flex: 1 }} />
       </div>
+      {finPause != null && (
+        <p style={encart(ORANGE)}>
+          Ta pause de {heureMq(finPause)} n'a pas de fin de pause : ta journée s'arrêtera à {heureMq(finPause)}.
+          Si tu as repris, choisis d'abord «&nbsp;Fin de pause&nbsp;».
+        </p>
+      )}
       <input type="text" value={valeur.motif} onChange={(e) => maj("motif", e.target.value)} maxLength={600}
         placeholder="Pourquoi n'as-tu pas pointé ? (obligatoire)" style={{ ...champ, marginTop: 6 }} />
-      {premiere && <ChoixLieu valeur={valeur.choix} onChange={(c) => maj("choix", c)} />}
+      {premiere && <ChoixLieu question="Où as-tu commencé ?" valeur={valeur.choix} onChange={(c) => maj("choix", c)} />}
       {erreur && <p style={encart(ROUGE)}>{erreur}</p>}
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
         <button type="button" style={second} onClick={onAnnuler}>Annuler</button>
@@ -275,9 +281,10 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   let statut = "Pas encore commencé aujourd'hui";
   if (ep.etat === "en-poste") {
     const e = analyse.enCours;
-    statut = e.jour === auj
-      ? `En poste depuis ${heureMq(e.debutMs)} · aujourd'hui ${fmtDuree(jourAuj.minutes)}`
-      : `En poste depuis ${libelleJour(e.jour)} ${heureMq(e.debutMs)} · ${fmtDuree(e.ms / MINUTE)}`;
+    const je = analyse.jours.get(e.jour);
+    if (e.jour === auj) statut = `En poste depuis ${heureMq(e.debutMs)} · aujourd'hui ${fmtDuree(jourAuj.minutes)}`;
+    else if (jourMq(e.debutMs) === e.jour) statut = `En poste depuis ${libelleJour(e.jour)} ${heureMq(e.debutMs)} · ${fmtDuree(je.minutes)}`;
+    else statut = `En poste depuis ${heureMq(e.debutMs)} · ${libelleJour(e.jour)} ${fmtDuree(je.minutes)}`;   // fin de pause après minuit
   } else if (ep.etat === "en-pause") {
     const jp = ep.periode ? analyse.jours.get(ep.periode.jour) : null;
     statut = `En pause depuis ${heureMq(ep.depuisMs)}`
@@ -338,6 +345,8 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const jourDecl = declaration ? analyse.jours.get(declaration.jour) : null;
   const premiereDecl = !!declaration && declaration.nature === "debut" &&
     !(jourDecl && jourDecl.pointages.some((p) => estDebut(p) && (msDecl == null || p.ms < msDecl)));
+  // Fin de journée déclarée après une pause sans fin de pause : la journée s'arrêtera au début de la pause
+  const finPauseDecl = declaration && declaration.nature === "fin" && msDecl != null ? finRequalifiee(docs, msDecl, maintenant) : null;
 
   const declarer = () => {
     const v = declaration;
@@ -363,7 +372,9 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     setDeclaration(null);
     setErreur("");
     setMaintenant(t);
-    setInfo(`Heure déclarée : ${NATURES[v.nature].label.toLowerCase()} ${libelleJourLong(item.jour)} à ${heureMq(msDecl)}.`);
+    setInfo(finPauseDecl != null
+      ? `Heure déclarée : journée du ${libelleJourLong(jourMq(finPauseDecl))} arrêtée à ${heureMq(finPauseDecl)}, au début de ta pause.`
+      : `Heure déclarée : ${NATURES[v.nature].label.toLowerCase()} ${libelleJourLong(item.jour)} à ${heureMq(msDecl)}.`);
   };
 
   const hAction = heureMq(maintenant);
@@ -403,14 +414,14 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       </div>
       {!pret && <p style={{ fontSize: 12, color: C.gris, margin: "2px 0 0" }}>Chargement…</p>}
       {pret && !aConfirmer && ep.etat === "en-pause" && (
-        <p style={{ fontSize: 12, color: C.gris, margin: "2px 0 0" }}>« Fin de journée » arrête ta journée au début de ta pause ({heureMq(ep.depuisMs)}).</p>
+        <p style={{ fontSize: 12, color: C.gris, margin: "2px 0 0" }}>«&nbsp;Fin de journée&nbsp;» arrête ta journée au début de ta pause ({heureMq(ep.depuisMs)}).</p>
       )}
 
       {aConfirmer && (
         <div style={{ background: "#faf7f2", borderRadius: 10, padding: "10px 12px", margin: "8px 0 4px", border: `0.5px solid ${C.bord}` }}>
           <p style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>{TITRE[aConfirmer.nature]}</p>
           {finPause != null && (
-            <p style={{ fontSize: 12, color: C.gris, margin: "4px 0 0" }}>Tu as repris le travail entre-temps ? Annule, puis « J'ai oublié de pointer » › « Fin de pause ».</p>
+            <p style={{ fontSize: 12, color: C.gris, margin: "4px 0 0" }}>Tu as repris le travail entre-temps ? Annule, puis «&nbsp;J'ai oublié de pointer&nbsp;»&nbsp;› «&nbsp;Fin de pause&nbsp;».</p>
           )}
           {premiere && <ChoixLieu valeur={choix} onChange={(c) => { setChoix(c); setErreur(""); }} />}
           {erreur && <p style={encart(ROUGE)}>{erreur}</p>}
@@ -434,10 +445,12 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       )}
       {oublis.map((o) => (
         <div key={`${o.type}-${o.ms}`} style={encart(ORANGE)}>
-          {o.type === "non-close"
-            ? `Pas de fin de journée pointée ${libelleJourLong(o.jour)} (${libelleNature(o.pointage)} ${heureMq(o.ms)}).`
-            : `${maj1(libelleNature(o.pointage))} ${libelleJourLong(o.jour)} à ${heureMq(o.ms)} : pas de début pointé.`}{" "}
-          <button type="button" style={petitLien} onClick={() => ouvrirDeclaration({ nature: o.type === "non-close" ? "fin" : "debut", jour: o.jour })}>Déclarer l'heure</button>
+          {o.type === "non-close" && `Pas de fin de journée pointée ${libelleJourLong(o.jour)} (${libelleNature(o.pointage)} ${heureMq(o.ms)}).`}
+          {o.type === "sortie-sans-entree" && `${maj1(libelleNature(o.pointage))} ${libelleJourLong(o.jour)} à ${heureMq(o.ms)} : pas de début pointé.`}
+          {o.type === "pause-non-close" && `Pause de ${heureMq(o.ms)} ${libelleJourLong(jourMq(o.ms))} sans fin de pause ni fin de journée.`}{" "}
+          <button type="button" style={petitLien} onClick={() => ouvrirDeclaration(o.type === "pause-non-close"
+            ? { nature: "reprise", jour: jourMq(o.ms) }
+            : { nature: o.type === "non-close" ? "fin" : "debut", jour: o.jour })}>Déclarer l'heure</button>
         </div>
       ))}
       {refus.map((r) => {
@@ -460,7 +473,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       {etat === "erreur" && <p style={{ fontSize: 12, color: C.gris, margin: "4px 0 0" }}>Pas de réseau : l'historique n'est peut-être pas à jour. Tu peux pointer quand même.</p>}
 
       {declaration && (
-        <Declaration valeur={declaration} onChange={(v) => { setDeclaration(v); setErreur(""); }} premiere={premiereDecl}
+        <Declaration valeur={declaration} onChange={(v) => { setDeclaration(v); setErreur(""); }} premiere={premiereDecl} finPause={finPauseDecl}
           erreur={erreur} maintenant={maintenant - corrHorloge} onValider={declarer} onAnnuler={() => { setDeclaration(null); setErreur(""); }} />
       )}
 
@@ -562,6 +575,7 @@ function LigneJour({ j, enPause }) {
       {j.anomalies.map((a) => (
         <div key={`${a.type}-${a.ms}`} style={{ fontSize: 11, color: "#c0392b" }}>
           {a.type === "non-close" && `${nom(a.pointage)} : pas de fin de journée pointée`}
+          {a.type === "pause-non-close" && `${nom(a.pointage)} : pas de fin de pause ni de fin de journée pointée`}
           {a.type === "sortie-sans-entree" && `${nom(a.pointage)} : pas de début pointé`}
           {a.type === "entree-en-double" && `${nom(a.pointage)} : déjà en poste, pas compté`}
           {a.type === "doublon" && `${nom(a.pointage)} : pointage en double, pas compté`}
