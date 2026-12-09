@@ -4,8 +4,9 @@ import {
   listeSalaries, auteur, plageMois, plageLecture, decompteMois, etatDuJour, bonsDuSalarie, bonsParJour, libelleBons,
   absenceDuJour, lignesDetail, validerAjoutAdmin, documentAjout, documentAnnulation, idAnnulation, annulable,
   premierDebutDuJour, natureParDefaut, motifAdminOk, csvMois, cellule, hmin, decimal, nomFichierCsv, ENTETE_CSV,
-  jourDuDecompte, horodatage,
+  jourDuDecompte, horodatage, indispoDuJour, bonsPendantAbsence,
 } from "./decompte";
+import { preparerAbsences, occupationDuJour } from "./absences";
 
 let n = 0;
 const A = (jour, hhmm) => instantMq(jour, hhmm);
@@ -125,17 +126,17 @@ describe("décompte du mois", () => {
     expect(dec.joursTravailles).toBe(0);
     expect(jourDuDecompte(dec, "2026-11-30")).toMatchObject({ minutes: 480, badges: ["nuit"] });
     expect(jourDuDecompte(dec, "2026-12-01")).toMatchObject({ minutes: 0, badges: [], pointages: [] });
-    expect(lignesCsv(csvMois([{ prenom: "Paul", decompte: dec }]))).toContain("01/12/2026;Paul;;;;0:00;0,00;;;;;;");
+    expect(lignesCsv(csvMois([{ prenom: "Paul", decompte: dec }]))).toContain("01/12/2026;Paul;;;;0:00;0,00;;;;;;;");
     const nov = decompteMois({ docs, mois: "2026-11", maintenantMs: A("2026-12-20", "12:00"), ...paul });
     expect(nov.minutesMois).toBe(480);
     expect(lignesCsv(csvMois([{ prenom: "Paul", decompte: nov }])))
-      .toContain("30/11/2026;Paul;20:00;4:00;;8:00;8,00;Dépôt Kerlys;;nuit;6 h sans pause de 20 min;;");
+      .toContain("30/11/2026;Paul;20:00;4:00;;8:00;8,00;Dépôt Kerlys;;nuit;6 h sans pause de 20 min;;;");
   });
   test("fin de journée pendant la pause : la journée s'arrête au début de la pause", () => {
     const docs = [pt("debut", "2026-12-07", "7:00", { lieu: "depot-kerlys" }), pt("pause", "2026-12-07", "12:00"), pt("fin", "2026-12-07", "13:00", { id: "f13" })];
     const d = decembre(docs);
     expect(jourDuDecompte(d, "2026-12-07")).toMatchObject({ minutes: 300, anomalies: [], pauses: [], interruptions: [] });
-    expect(lignesCsv(csvMois([{ prenom: "Paul", decompte: d }]))).toContain("07/12/2026;Paul;7:00;12:00;;5:00;5,00;Dépôt Kerlys;;;;;");
+    expect(lignesCsv(csvMois([{ prenom: "Paul", decompte: d }]))).toContain("07/12/2026;Paul;7:00;12:00;;5:00;5,00;Dépôt Kerlys;;;;;;");
     expect(lignesDetail(docs, d.analyse, "2026-12-07", []).map((l) => l.id)).toContain("f13");
     expect(d.aVerifier).toEqual([]);
   });
@@ -165,10 +166,10 @@ describe("décompte du mois", () => {
     const total = "Total semaine du lun. 28/12 au dim. 3/1 (semaine entière);Paul;;;;48:00;48,00;;;;;;";
     const lDec = lignesCsv(csvMois([{ prenom: "Paul", decompte: dec }]));
     const lJan = lignesCsv(csvMois([{ prenom: "Paul", decompte: jan }]));
-    expect(lDec).toContain(`${total}compté en janvier 2027`);
-    expect(lJan).toContain(`${total}13:00`);
-    expect(lDec[lDec.length - 1]).toBe("Total décembre 2026;Paul;;;;32:00;32,00;;;;4 jours travaillés;;0:00");
-    expect(lJan[lJan.length - 1]).toBe("Total janvier 2027;Paul;;;;16:00;16,00;;;;2 jours travaillés;;13:00");
+    expect(lDec).toContain(`${total}compté en janvier 2027;`);
+    expect(lJan).toContain(`${total}13:00;`);
+    expect(lDec[lDec.length - 1]).toBe("Total décembre 2026;Paul;;;;32:00;32,00;;;;4 jours travaillés;;0:00;");
+    expect(lJan[lJan.length - 1]).toBe("Total janvier 2027;Paul;;;;16:00;16,00;;;;2 jours travaillés;;13:00;");
     expect(dec.semaines[4]).toMatchObject({ auDela: 13 * 60, compteEn: "2027-01", compteDansMois: false });
     expect(jan.semaines[0]).toMatchObject({ auDela: 13 * 60, compteDansMois: true });
     expect(dec.semaines[0]).toMatchObject({ lundi: "2026-11-30", compteDansMois: true });
@@ -282,7 +283,7 @@ describe("à vérifier", () => {
     expect(jourDuDecompte(d, "2026-12-02")).toMatchObject({ sansLieu: true, lieu: "" });
     expect(jourDuDecompte(d, "2026-12-07").badges).toEqual(["retard"]);
     expect(jourDuDecompte(d, "2026-12-08").badges).toEqual(["declare"]);
-    expect(jourDuDecompte(d, "2026-12-11")).toMatchObject({ absence: "Congé", bons: { nb: 1, arriveeMs: null, clotureMs: null } });
+    expect(jourDuDecompte(d, "2026-12-11")).toMatchObject({ absence: "Congé (planning)", absencePlanning: "Congé", absenceRh: "", bons: { nb: 1, arriveeMs: null, clotureMs: null } });
     expect(jourDuDecompte(d, "2026-12-15").minutes).toBe(5 * 60);
   });
   test("un pointage annulé n'est plus à vérifier, il reste barré", () => {
@@ -445,14 +446,14 @@ describe("export CSV", () => {
     const l = lignes(t);
     expect(l[0]).toBe(ENTETE_CSV.join(";"));
     expect(l).toHaveLength(1 + 31 + 5 + 1);
-    expect(l[1]).toBe("01/12/2026;Paul;;;;0:00;0,00;;;;;;");
-    expect(l).toContain("07/12/2026;Paul;7:00;16:00;12:00–13:00;8:00;8,00;Dépôt Kerlys;;;;;");
-    expect(l).toContain("08/12/2026;Paul;7:00;16:00;12:00–12:30;8:30;8,50;Dérogation;CFA;dérogation;;;");
-    expect(l).toContain("25/12/2026;Paul;;;;0:00;0,00;;;;;Noël;");
-    expect(l).toContain("Total semaine du lun. 30/11 au dim. 6/12 (semaine entière);Paul;;;;0:00;0,00;;;;;;0:00");
-    expect(l).toContain("Total semaine du lun. 7/12 au dim. 13/12;Paul;;;;16:30;16,50;;;;;;0:00");
-    expect(l[l.length - 1]).toBe("Total décembre 2026;Paul;;;;16:30;16,50;;;;2 jours travaillés;;0:00");
-    expect(l).toContain("Total semaine du lun. 28/12 au dim. 3/1 (semaine entière);Paul;;;;0:00;0,00;;;;;;compté en janvier 2027");
+    expect(l[1]).toBe("01/12/2026;Paul;;;;0:00;0,00;;;;;;;");
+    expect(l).toContain("07/12/2026;Paul;7:00;16:00;12:00–13:00;8:00;8,00;Dépôt Kerlys;;;;;;");
+    expect(l).toContain("08/12/2026;Paul;7:00;16:00;12:00–12:30;8:30;8,50;Dérogation;CFA;dérogation;;;;");
+    expect(l).toContain("25/12/2026;Paul;;;;0:00;0,00;;;;;Noël;;");
+    expect(l).toContain("Total semaine du lun. 30/11 au dim. 6/12 (semaine entière);Paul;;;;0:00;0,00;;;;;;0:00;");
+    expect(l).toContain("Total semaine du lun. 7/12 au dim. 13/12;Paul;;;;16:30;16,50;;;;;;0:00;");
+    expect(l[l.length - 1]).toBe("Total décembre 2026;Paul;;;;16:30;16,50;;;;2 jours travaillés;;0:00;");
+    expect(l).toContain("Total semaine du lun. 28/12 au dim. 3/1 (semaine entière);Paul;;;;0:00;0,00;;;;;;compté en janvier 2027;");
   });
   test("tous les salariés à la suite, nom du fichier", () => {
     const t = csvMois([{ prenom: "Paul", decompte: decembre([]) }, { prenom: "Alice", decompte: decembre([]) }]);
@@ -480,4 +481,191 @@ describe("export CSV", () => {
 test("21:30 en Martinique reste le jour même", () => {
   expect(validerAjoutAdmin({ nature: "fin", date: "2026-12-14", heure: "21:30", motif: "papier, AB" }, A("2026-12-15", "0:30")).champs.jour).toBe("2026-12-14");
   expect(A("2026-12-14", "21:30") - A("2026-12-14", "0:00")).toBe(21 * HEURE + 30 * MINUTE);
+});
+
+// ── Absences RH (admin) ─────────────────────────────────────────────────────
+describe("absences RH dans le décompte", () => {
+  // Document Firestore d'une absence (par l'admin)
+  const absDoc = (id, nature, du, au, debut = "matin", fin = "soir", extra = {}) => ({
+    id, type: "absence", nature, du, au, debut, fin, par: "adm", ...extra,
+  });
+  const actives = (docs) => preparerAbsences(docs).actives;
+  const lignes = (texte) => texte.replace(/^\uFEFF/, "").split("\r\n").filter(Boolean);
+
+  test("indispos : les copies rh- sont ignorées, une ancienne indispo « Maladie » est toujours lue", () => {
+    const i = [
+      { id: "rh-a1", techNom: "Paul", dateDebut: "2026-12-14", dateFin: "2026-12-18", motif: "Absent" },
+      { id: "i1", techNom: "Paul", dateDebut: "2026-12-17", dateFin: "2026-12-17", motif: "Maladie" },
+    ];
+    expect(absenceDuJour(i, "Paul", "2026-12-15")).toBe("");
+    expect(absenceDuJour(i, "Paul", "2026-12-17")).toBe("Maladie");
+    expect(indispoDuJour(i, "Paul", "2026-12-17").id).toBe("i1");
+    expect(indispoDuJour(i, "Paul", "2026-12-15")).toBeNull();
+  });
+
+  test("grille : le libellé RH l'emporte sur l'indispo, jours d'absence, heures inchangées", () => {
+    const docs = ["2026-12-14", "2026-12-15", "2026-12-16"].flatMap((j) => journee(j, "7:00", "12:00", "12:30", "17:30"));
+    const absences = actives([
+      absDoc("c1", "conges", "2026-12-17", "2026-12-18"),
+      absDoc("j1", "justifiee", "2026-12-22", "2026-12-22", "matin", "midi", { payee: true }),
+    ]);
+    const indispos = [
+      { id: "i1", techNom: "Paul", dateDebut: "2026-12-17", dateFin: "2026-12-17", motif: "Congé" },
+      { id: "i2", techNom: "Paul", dateDebut: "2026-12-23", dateFin: "2026-12-23", motif: "Congé" },
+    ];
+    const sans = decembre(docs);
+    const d = decembre(docs, { absences, indispos });
+    expect(jourDuDecompte(d, "2026-12-17")).toMatchObject({
+      absence: "Congés", absenceRh: "Congés", absencePlanning: "Congé", couvert: "journee", joursAbsence: 1, ouvre: true,
+    });
+    expect(jourDuDecompte(d, "2026-12-22")).toMatchObject({ absence: "Absence justifiée (matin)", couvert: "partiel", joursAbsence: 0.5 });
+    expect(jourDuDecompte(d, "2026-12-23")).toMatchObject({ absence: "Congé (planning)", absenceRh: "", couvert: "", joursAbsence: 0 });
+    expect(jourDuDecompte(d, "2026-12-19")).toMatchObject({ couvert: "", ouvre: false, joursAbsence: 0 });
+    // Une absence n'est pas du temps de travail : heures, seuil du contrat et jours travaillés inchangés
+    const s = d.semaines[2];
+    expect(s.minutes).toBe(30 * 60);
+    expect(s.auDela).toBe(0);
+    expect(s.absences.parNature.conges).toBe(2);
+    expect(s.absences.total).toBe(2);
+    expect([d.minutesMois, d.joursTravailles, d.auDelaMois]).toEqual([sans.minutesMois, sans.joursTravailles, sans.auDelaMois]);
+    expect(d.semaines.map((x) => x.auDela)).toEqual(sans.semaines.map((x) => x.auDela));
+    expect(d.absencesMois).toEqual({ parNature: { conges: 2, maladie: 0, justifiee: 0.5, injustifiee: 0 }, total: 2.5 });
+    expect(d.absencesDuMois.map((a) => [a.id, a.joursMois])).toEqual([["c1", 2], ["j1", 0.5]]);
+  });
+
+  test("absence sur deux mois : chaque mois ne compte que ses jours", () => {
+    const absences = actives([absDoc("c1", "conges", "2026-12-28", "2027-01-08")]);
+    const now = A("2027-01-20", "12:00");
+    const dec = decompteMois({ docs: [], mois: "2026-12", maintenantMs: now, ...paul, absences });
+    const jan = decompteMois({ docs: [], mois: "2027-01", maintenantMs: now, ...paul, absences });
+    expect(dec.absencesMois.total).toBe(4);
+    expect(jan.absencesMois.total).toBe(5);
+    expect(dec.absencesDuMois[0].joursMois).toBe(4);
+    // La semaine à cheval porte sur la semaine entière (28/12 → 3/1 : 4 jours, le 1/01 est férié)
+    expect(dec.semaines[4].absences.total).toBe(4);
+  });
+
+  describe("à vérifier", () => {
+    const docs = [
+      ...huitHeures("2026-12-01"),
+      ...huitHeures("2026-12-02"),
+      pt("debut", "2026-12-03", "7:00", { id: "p-annule", lieu: "depot-kerlys" }),
+      { id: "annul-p-annule", type: "annulation", annule: "p-annule", jour: "2026-12-03", source: "admin", motif: "pointé par erreur", par: "adm" },
+      ...["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"].flatMap((j) => huitHeures(j)),
+    ];
+    const absences = actives([
+      absDoc("r1", "conges", "2026-12-01", "2026-12-01"),
+      absDoc("r2", "justifiee", "2026-12-02", "2026-12-02", "matin", "midi", { payee: true }),
+      absDoc("r3", "conges", "2026-12-03", "2026-12-03"),
+      absDoc("r4", "maladie", "2026-12-04", "2026-12-04"),
+      absDoc("r5", "injustifiee", "2026-12-04", "2026-12-04"),
+      absDoc("r6", "conges", "2026-12-11", "2026-12-11", "matin", "midi"),
+      absDoc("r7", "conges", "2026-12-14", "2026-12-14"),
+    ]);
+    const indispos = [
+      { id: "i1", techNom: "Paul", dateDebut: "2026-12-07", dateFin: "2026-12-07", motif: "Congé" },
+      { id: "i2", techNom: "Paul", dateDebut: "2026-12-08", dateFin: "2026-12-08", motif: "Jour férié" },
+      { id: "rh-r7", techNom: "Paul", dateDebut: "2026-12-14", dateFin: "2026-12-14", motif: "Absent" },
+    ];
+    const bons = [
+      { id: "b1", techNom: "Paul", datePrevue: "2026-12-10", statut: "planifié" },
+      { id: "b2", techNom: "Paul", datePrevue: "2026-12-14", statut: "planifié" },
+    ];
+    const cas = (extra) => decembre(docs, { absences, indispos, bons, ...extra }).aVerifier.map((a) => [a.jour, a.code, a.texte]);
+
+    test("pointé pendant une absence, deux absences, planning, ni pointage ni absence, demi-journée, bons", () => {
+      expect(cas({ premierJour: "2026-12-01" })).toEqual([
+        ["2026-12-01", "absence", "Heures pointées pendant une absence (Congés)"],
+        ["2026-12-04", "absence", "Deux absences le même jour : annule celle en trop"],
+        ["2026-12-07", "planning", "Au planning : « Congé », ni pointage ni absence notée"],
+        ["2026-12-09", "manque", "Ni pointage ni absence"],
+        ["2026-12-10", "manque", "Ni pointage ni absence · 1 bon prévu"],
+        ["2026-12-11", "manque", "Demi-journée d'absence notée, aucun pointage"],
+      ]);
+    });
+    test("rien avant le 1er pointage, ni sans 1er pointage connu", () => {
+      expect(cas({ premierJour: "2026-12-10" }).filter((c) => ["planning", "manque"].includes(c[1])).map((c) => c[0]))
+        .toEqual(["2026-12-10", "2026-12-11"]);
+      expect(cas({}).filter((c) => ["planning", "manque"].includes(c[1]))).toEqual([]);
+      // Sans 1er pointage, la ligne « bons » d'avant reste ; pas un jour d'absence RH (14/12)
+      expect(cas({})).toContainEqual(["2026-12-10", "bons", "1 bon, aucun pointage"]);
+      expect(cas({}).some((c) => c[0] === "2026-12-14")).toBe(false);
+    });
+    test("jamais le week-end, un jour férié ni aujourd'hui", () => {
+      const d = decompteMois({ docs: [], mois: "2026-12", maintenantMs: A("2026-12-29", "10:00"), ...paul, premierJour: "2026-12-01" });
+      const jours = d.aVerifier.filter((a) => a.code === "manque").map((a) => a.jour);
+      expect(jours).toHaveLength(19);
+      expect(jours).toContain("2026-12-24");
+      expect(jours).toContain("2026-12-28");
+      ["2026-12-05", "2026-12-06", "2026-12-25", "2026-12-26", "2026-12-29"].forEach((j) => expect(jours).not.toContain(j));
+    });
+    test("demi-journée d'absence et pointage : pas signalé ; pointage annulé : pas signalé", () => {
+      const c = cas({ premierJour: "2026-12-01" });
+      expect(c.some((x) => x[0] === "2026-12-02")).toBe(false);
+      expect(c.some((x) => x[0] === "2026-12-03")).toBe(false);
+    });
+  });
+
+  test("état du jour : absent sans pointage, ou pointé avec « absence notée »", () => {
+    const J = "2026-12-14";
+    const now = A(J, "9:00");
+    const occ = occupationDuJour(actives([absDoc("c1", "conges", "2026-12-14", "2026-12-18")]), J);
+    expect(etatDuJour(analyser([], { maintenantMs: now }), now, occ)).toMatchObject({
+      etat: "absent", texte: "Absent jusqu'au ven. 18/12", absenceNotee: false, minutes: 0,
+    });
+    const docs = [pt("debut", J, "7:00", { lieu: "depot-kerlys" })];
+    expect(etatDuJour(analyser(docs, { maintenantMs: now }), now, occ)).toMatchObject({ etat: "en-poste", texte: "En poste depuis 7:00", absenceNotee: true });
+    expect(etatDuJour(analyser([], { maintenantMs: now }), now)).toMatchObject({ etat: "pas-commence", absenceNotee: false });
+  });
+
+  test("bons pendant une absence : « Equipe » et bons terminés exclus, bon de 2 jours compté", () => {
+    const bons = [
+      { id: "b1", techNom: "Paul", datePrevue: "2026-12-15", statut: "planifié" },
+      { id: "b2", techNom: "Equipe", datePrevue: "2026-12-15", statut: "planifié" },
+      { id: "b3", techNom: "Paul", datePrevue: "2026-12-16", statut: "terminé" },
+      { id: "b4", techNom: "paul ", datePrevue: "2026-12-12", dateFinPrevue: "2026-12-14", statut: "planifié" },
+      { id: "b5", techNom: "Paul", datePrevue: "2026-12-17" },
+      { id: "b6", techNom: "Paul", datePrevue: "2026-12-21", statut: "planifié" },
+      { id: "b7", techNom: "Bruno", datePrevue: "2026-12-15", statut: "planifié" },
+    ];
+    expect(bonsPendantAbsence(bons, "Paul Antoine", { du: "2026-12-14", au: "2026-12-18" }))
+      .toEqual({ nb: 3, jours: ["2026-12-14", "2026-12-15", "2026-12-17"] });
+    expect(bonsPendantAbsence(bons, "", { du: "2026-12-14", au: "2026-12-18" })).toEqual({ nb: 0, jours: [] });
+  });
+
+  test("CSV : 14 colonnes, jours d'absence par jour, semaine et mois, une ligne par absence", () => {
+    const absences = actives([
+      absDoc("a1", "maladie", "2026-12-07", "2026-12-11"),
+      absDoc("a2", "justifiee", "2026-12-04", "2026-12-04", "matin", "midi", { payee: false, note: "Convocation administrative" }),
+      absDoc("a3", "conges", "2026-12-14", "2026-12-16", "apres-midi", "midi"),
+      absDoc("a4", "conges", "2026-12-21", "2026-12-21"),
+      { id: "annul-a4", type: "annulation", annule: "a4", motif: "saisie en double" },
+    ]);
+    const indispos = [{ id: "rh-zz", techNom: "Paul", dateDebut: "2026-12-22", dateFin: "2026-12-22", motif: "Absent" }];
+    const t = csvMois([{ prenom: "Paul", decompte: decembre([], { absences, indispos }) }]);
+    const l = lignes(t);
+    expect(ENTETE_CSV).toHaveLength(14);
+    expect(ENTETE_CSV[13]).toBe("Absence (jours ouvrés)");
+    expect(l.every((x) => x.split(";").length === 14)).toBe(true);
+    expect(l).toHaveLength(1 + 31 + 5 + 1 + 3);
+    expect(l).toContain("04/12/2026;Paul;;;;0:00;0,00;;;;;Absence justifiée (matin);;0,5");
+    expect(l).toContain("07/12/2026;Paul;;;;0:00;0,00;;;;;Arrêt maladie;;1");
+    expect(l).toContain("21/12/2026;Paul;;;;0:00;0,00;;;;;;;");
+    expect(l).toContain("22/12/2026;Paul;;;;0:00;0,00;;;;;;;");
+    expect(l).toContain("Total semaine du lun. 30/11 au dim. 6/12 (semaine entière);Paul;;;;0:00;0,00;;;;;Absence justifiée 0,5 j;0:00;0,5");
+    expect(l).toContain("Total semaine du lun. 7/12 au dim. 13/12;Paul;;;;0:00;0,00;;;;;Arrêt maladie 5 j;0:00;5");
+    expect(l).toContain("Total décembre 2026;Paul;;;;0:00;0,00;;;;0 jour travaillé;Congés 2 j · Arrêt maladie 5 j · Absence justifiée 0,5 j;0:00;7,5");
+    expect(l.slice(-3)).toEqual([
+      "Absence le 04/12/2026 (matin);Paul;;;;;;;;;;Absence justifiée (non payée) · 0,5 j ouvré en décembre 2026;;0,5",
+      "Absence du 07/12/2026 au 11/12/2026;Paul;;;;;;;;;;Arrêt maladie · 5 j ouvrés en décembre 2026;;5",
+      "Absence du 14/12/2026 après-midi au 16/12/2026 matin;Paul;;;;;;;;;;Congés · 2 j ouvrés en décembre 2026;;2",
+    ]);
+    // Jamais la note, ni les absences annulées, ni les copies rh-
+    expect(t).not.toContain("Convocation");
+    expect(t).not.toContain("21/12/2026;Paul;;;;;;");
+    expect(t).not.toContain("Absent");
+    // Un seul jour d'après-midi
+    const pm = csvMois([{ prenom: "Paul", decompte: decembre([], { absences: actives([absDoc("x", "conges", "2026-12-15", "2026-12-15", "apres-midi", "soir")]) }) }]);
+    expect(lignes(pm).pop()).toBe("Absence le 15/12/2026 (après-midi);Paul;;;;;;;;;;Congés · 0,5 j ouvré en décembre 2026;;0,5");
+  });
 });

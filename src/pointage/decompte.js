@@ -10,6 +10,10 @@ import {
   NATURES, LIEUX, MOTIFS_DEROGATION, analyser, etatPointage, estDebut, libelleLieu, libelleNature, natureDe,
   segmentsJour, totalMinutes, alerteSemaine, validerLieu, longueur, ferie, pointagesJournee, journeeEnCours,
 } from "./calcul";
+import {
+  estCopiePlanning, jourOuvre, occupationDuJour, libelleDuJour, fractionDuJour, totauxAbsences, joursOuvresAbsence,
+  etatAbsent, nombreCsv, libelleTotaux, libelleJoursOuvres, NATURES_ABSENCE,
+} from "./absences";
 
 export const SALARIE_OK = /^[A-Za-z0-9_-]{1,40}$/;
 export const CONTRAT_DEFAUT_H = 35;
@@ -72,8 +76,10 @@ export function plageLecture(mois, historique = false) {
 
 export const lieuValide = (p) => !!p && LIEUX.some((l) => l.code === p.lieu);
 
-// Ligne « Aujourd'hui » d'un salarié : état en une phrase, lieu du 1er début, heures de la journée
-export function etatDuJour(analyse, maintenantMs) {
+// Ligne « Aujourd'hui » d'un salarié : état en une phrase, lieu du 1er début, heures de la journée.
+// occupation : absences d'aujourd'hui (occupationDuJour). Pas encore commencé et absent : état
+// « absent », sans le type. Absent mais pointé : état normal, absenceNotee (rien n'est bloqué).
+export function etatDuJour(analyse, maintenantMs, occupation = null) {
   const ep = etatPointage(analyse, maintenantMs);
   const jour = journeeEnCours(analyse, ep, maintenantMs);
   const auj = jourMq(maintenantMs);
@@ -88,9 +94,12 @@ export function etatDuJour(analyse, maintenantMs) {
     etat = "terminee";
     texte = jour === auj ? `Journée terminée à ${heureMq(fin)}` : `Journée du ${libelleJour(jour)} terminée à ${heureMq(fin)}`;
   }
+  const absent = !!occupation && !!(occupation.matin || occupation.apresMidi);
+  if (etat === "pas-commence" && absent) { etat = "absent"; texte = etatAbsent(occupation, auj); }
   const premiere = j ? j.premiereEntree : null;
   return {
     etat, texte, jour, minutes: j ? j.minutes : 0,
+    absenceNotee: absent && pointagesJournee(analyse, auj).some((p) => !p.annule),
     lieu: premiere ? libelleLieu(premiere) : "",
     derogation: !!premiere && premiere.lieu === "derogation",
     sansLieu: !!premiere && !lieuValide(premiere),
@@ -134,12 +143,30 @@ export function libelleBons(b) {
   return b.nb > 1 ? `${plage} · ${b.nb} bons` : plage;
 }
 
+// Indisponibilité du planning pour ce prénom ce jour-là, sinon null. Les copies « rh-<id> » des
+// absences RH sont ignorées : l'absence elle-même est lue dans pointages/{sid}/absences.
+export function indispoDuJour(indispos, prenom, jour) {
+  const n = prenomPlanning(prenom);
+  if (!n) return null;
+  return (indispos || []).find((x) => !estCopiePlanning(x) && normNom(x.techNom) === n
+    && x.dateDebut <= jour && (x.dateFin || x.dateDebut) >= jour) || null;
+}
+
 // Absence notée dans indispos pour ce prénom ce jour-là : son motif (« Congé »…), sinon ""
 export function absenceDuJour(indispos, prenom, jour) {
-  const n = prenomPlanning(prenom);
-  if (!n) return "";
-  const i = (indispos || []).find((x) => normNom(x.techNom) === n && x.dateDebut <= jour && (x.dateFin || x.dateDebut) >= jour);
+  const i = indispoDuJour(indispos, prenom, jour);
   return i ? String(i.motif || "Absent") : "";
+}
+
+// Bons d'un technicien pendant une absence (à déplacer dans le planning) : à son prénom (pas
+// « Equipe »), pas terminés, qui croisent [du, au]. { nb, jours } : jours triés, sans doublon.
+export function bonsPendantAbsence(bons, prenom, champs) {
+  const n = prenomPlanning(prenom);
+  if (!n) return { nb: 0, jours: [] };
+  const liste = (bons || []).filter((b) => normNom(b.techNom) === n && b.statut !== "terminé"
+    && typeof b.datePrevue === "string" && b.datePrevue <= champs.au && (b.dateFinPrevue || b.datePrevue) >= champs.du);
+  const jours = [...new Set(liste.map((b) => (b.datePrevue < champs.du ? champs.du : b.datePrevue)))].sort();
+  return { nb: liste.length, jours };
 }
 
 // ── Libellés ─────────────────────────────────────────────────────────────────
@@ -222,7 +249,7 @@ export function alertesRepos(periodes, lundi, joursTravailles, mineur = false) {
 // ── Décompte d'un mois ───────────────────────────────────────────────────────
 
 // Une journée de la grille
-function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos, prenom, mineur }) {
+function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos, prenom, mineur, absences }) {
   const j = analyse.jours.get(jour) || null;
   const periodes = j ? j.periodes.slice().sort((a, b) => a.debutMs - b.debutMs) : [];
   const segments = segmentsJour(periodes);
@@ -240,6 +267,12 @@ function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos,
   for (let i = 1; i < periodes.length; i++) {
     if (periodes[i].debutMs > periodes[i - 1].finMs) interruptions.push({ debutMs: periodes[i - 1].finMs, finMs: periodes[i].debutMs });
   }
+  // Absences RH (admin) et, à défaut, indisponibilité du planning
+  const occupation = occupationDuJour(absences, jour);
+  const couvert = occupation.matin && occupation.apresMidi ? "journee" : (occupation.matin || occupation.apresMidi ? "partiel" : "");
+  const absenceRh = libelleDuJour(occupation.entrees);
+  const indispo = indispoDuJour(indispos, prenom, jour);
+  const absencePlanning = indispo ? String(indispo.motif || "Absent") : "";
   return {
     jour,
     dansMois: jour >= premier && jour <= dernier,
@@ -260,14 +293,24 @@ function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos,
     anomalies: j ? j.anomalies : [],
     pointages,
     bons: parJourBons.get(jour) || null,
-    absence: absenceDuJour(indispos, prenom, jour),
+    ouvre: jourOuvre(jour),
+    occupation,
+    absencesRh: occupation.entrees,
+    couvert,
+    absenceRh,
+    indispo,
+    absencePlanning,
+    // Libellé RH, sinon « Congé (planning) » : affiché dans la grille et l'export
+    absence: absenceRh || (absencePlanning ? `${absencePlanning} (planning)` : ""),
+    joursAbsence: fractionDuJour(occupation, jour),
     ferie: ferie(jour),
     dimanche: jourSemaine(jour) === 6,
   };
 }
 
-// « À vérifier » d'une journée du mois (jours passés et aujourd'hui seulement)
-function aVerifierJour(d, auj) {
+// « À vérifier » d'une journée du mois (jours passés et aujourd'hui seulement).
+// premierJour : jour du 1er pointage du salarié ; avant, rien n'est signalé.
+function aVerifierJour(d, auj, premierJour = null) {
   const l = [];
   const ajout = (code, texte) => l.push({ jour: d.jour, code, texte });
   if (d.derogation) ajout("lieu", d.lieu);
@@ -279,7 +322,21 @@ function aVerifierJour(d, auj) {
   });
   d.alertes.forEach((a) => ajout("alerte", a));
   const pointe = d.pointages.some((p) => !p.annule);
-  if (d.bons && !pointe && !d.absence && (d.jour < auj || (d.jour === auj && d.bons.arriveeMs != null))) {
+  // Le pointage n'est jamais bloqué : pointé pendant une absence d'une journée entière, on le signale
+  if (d.couvert === "journee" && pointe) ajout("absence", `Heures pointées pendant une absence (${d.absenceRh})`);
+  if (d.occupation.double) ajout("absence", "Deux absences le même jour : annule celle en trop");
+  // Jour ouvré passé, depuis le 1er pointage, sans pointage : absence à noter ?
+  const aNoter = !pointe && d.ouvre && d.jour < auj && !!premierJour && d.jour >= premierJour;
+  let signale = false;
+  if (aNoter && !d.couvert && d.absencePlanning && d.absencePlanning !== "Jour férié") {
+    ajout("planning", `Au planning : « ${d.absencePlanning} », ni pointage ni absence notée`);
+    signale = true;
+  } else if (aNoter && d.couvert !== "journee" && !d.indispo) {
+    const bons = d.bons ? ` · ${pluriel(d.bons.nb, "bon")} prévu${d.bons.nb > 1 ? "s" : ""}` : "";
+    ajout("manque", `${d.couvert === "partiel" ? "Demi-journée d'absence notée, aucun pointage" : "Ni pointage ni absence"}${bons}`);
+    signale = true;
+  }
+  if (!signale && d.bons && !pointe && !d.absence && (d.jour < auj || (d.jour === auj && d.bons.arriveeMs != null))) {
     ajout("bons", `${pluriel(d.bons.nb, "bon")}, aucun pointage`);
   }
   return l;
@@ -289,14 +346,19 @@ function aVerifierJour(d, auj) {
 //   docs         : journal normalisé (calcul.normaliser), au moins plageLecture(mois)
 //   historiqueDu : 1er jour lu (la moyenne sur 12 semaines n'est calculée que si elle est couverte)
 //   premierJour  : jour du tout premier pointage du salarié (null : inconnu, pas de moyenne)
+//   absences     : absences actives du salarié (preparerAbsences(…).actives). Elles ne sont pas du
+//                  temps de travail : les heures, le seuil du contrat et les alertes ne changent pas.
 export function decompteMois({
   docs, mois, maintenantMs = null, mineur = false, heuresHebdo = CONTRAT_DEFAUT_H, bons = [], indispos = [],
-  prenom = "", uid = "", equipe = false, historiqueDu = null, premierJour = null,
+  prenom = "", uid = "", equipe = false, historiqueDu = null, premierJour = null, absences = [],
 }) {
   const analyse = analyser(docs, { maintenantMs, mineur });
   const { premier, dernier, du, au } = plageMois(mois);
   const auj = maintenantMs != null ? jourMq(maintenantMs) : null;
-  const ctx = { analyse, premier, dernier, auj, parJourBons: bonsParJour(bonsDuSalarie(bons, { prenom, uid, equipe })), indispos, prenom, mineur };
+  const ctx = {
+    analyse, premier, dernier, auj, parJourBons: bonsParJour(bonsDuSalarie(bons, { prenom, uid, equipe })), indispos, prenom, mineur,
+    absences: (absences || []).filter((a) => a.du <= au && a.au >= du),
+  };
   const contrat = (Number(heuresHebdo) > 0 ? Number(heuresHebdo) : CONTRAT_DEFAUT_H) * 60;
 
   // Moyenne des 12 semaines qui finissent avec celle-ci, si elles sont lues et pointées
@@ -323,7 +385,7 @@ export function decompteMois({
     if (auj != null && dimanche < auj) {
       alertes.push(...alertesRepos(analyse.periodes, lundi, jours.filter((j) => j.minutes > 0).length, mineur));
     }
-    jours.filter((j) => j.dansMois && auj != null && j.jour <= auj).forEach((j) => aVerifier.push(...aVerifierJour(j, auj)));
+    jours.filter((j) => j.dansMois && auj != null && j.jour <= auj).forEach((j) => aVerifier.push(...aVerifierJour(j, auj, premierJour)));
     if (alertes.length) {
       // Alerte de la semaine : rangée au dernier jour travaillé du mois dans cette semaine
       const dansMois = jours.filter((j) => j.dansMois);
@@ -336,9 +398,10 @@ export function decompteMois({
     semaines.push({
       lundi, dimanche, jours, minutes, contratMinutes: contrat, auDela: Math.max(0, minutes - contrat), alertes, moyenne12: moyenne,
       compteEn, compteDansMois: compteEn === mois,
+      absences: totauxAbsences(ctx.absences, lundi, dimanche),
     });
   }
-  const ordre = ["lieu", "anomalie", "retard", "oubli", "alerte", "bons"];
+  const ordre = ["lieu", "anomalie", "retard", "oubli", "absence", "alerte", "planning", "manque", "bons"];
   aVerifier.sort((a, b) => a.jour.localeCompare(b.jour) || ordre.indexOf(a.code) - ordre.indexOf(b.code));
 
   const joursMois = semaines.flatMap((s) => s.jours).filter((j) => j.dansMois);
@@ -347,6 +410,10 @@ export function decompteMois({
     minutesMois: totalMinutes(analyse.jours, premier, dernier),
     joursTravailles: joursMois.filter((j) => j.minutes > 0).length,
     auDelaMois: semaines.filter((s) => s.compteDansMois).reduce((t, s) => t + s.auDela, 0),
+    absencesMois: totauxAbsences(ctx.absences, premier, dernier),
+    // Absences actives qui touchent le mois, avec leurs jours ouvrés dans le mois
+    absencesDuMois: ctx.absences.filter((a) => a.du <= dernier && a.au >= premier)
+      .map((a) => ({ ...a, joursMois: joursOuvresAbsence(a, premier, dernier) })),
   };
 }
 
@@ -483,7 +550,7 @@ export function cellule(v) {
 
 export const ENTETE_CSV = [
   "Date", "Salarié", "Début", "Fin", "Pauses", "Durée (h:min)", "Durée (décimal)", "Lieu du début", "Dérogation / motif",
-  "Badges", "Alertes", "Absence ou férié", "Au-delà du contrat (indicatif)",
+  "Badges", "Alertes", "Absence ou férié", "Au-delà du contrat (indicatif)", "Absence (jours ouvrés)",
 ];
 
 function motifDerogation(p) {
@@ -506,6 +573,23 @@ function ligneJour(j, prenom) {
     [...j.alertes, ...j.anomalies.filter((a) => a.type !== "doublon").map((a) => `${nomPointage(a.pointage)} : ${ANOMALIES[a.type]}`)].join(" · "),
     [j.absence, j.ferie].filter(Boolean).join(" · "),
     "",
+    j.joursAbsence > 0 ? nombreCsv(j.joursAbsence) : "",
+  ];
+}
+
+const csvTotal = (t) => (t && t.total > 0 ? nombreCsv(t.total) : "");
+
+// Ligne d'une absence du mois (dates saisies, jours calendaires : utiles au cabinet et à la CPAM).
+// Jamais la note.
+function ligneAbsence(a, prenom, mois) {
+  const date = a.du === a.au
+    ? `Absence le ${dateFr(a.du)}${a.debut === "apres-midi" ? " (après-midi)" : a.fin === "midi" ? " (matin)" : ""}`
+    : `Absence du ${dateFr(a.du)}${a.debut === "apres-midi" ? " après-midi" : ""} au ${dateFr(a.au)}${a.fin === "midi" ? " matin" : ""}`;
+  const payee = a.nature === "justifiee" && typeof a.payee === "boolean" ? (a.payee ? " (payée)" : " (non payée)") : "";
+  return [
+    date, prenom, "", "", "", "", "", "", "", "", "",
+    `${NATURES_ABSENCE[a.nature].label}${payee} · ${libelleJoursOuvres(a.joursMois, { csv: true })} en ${libelleMois(mois)}`,
+    "", nombreCsv(a.joursMois),
   ];
 }
 
@@ -520,14 +604,15 @@ export function csvMois(liste) {
       const entiere = jours.length < 7 ? " (semaine entière)" : "";
       lignes.push([
         `Total semaine du ${libelleJour(s.lundi)} au ${libelleJour(s.dimanche)}${entiere}`, prenom, "", "", "",
-        hmin(s.minutes), decimal(s.minutes), "", "", "", s.alertes.join(" · "), "",
-        s.compteDansMois ? hmin(s.auDela) : `compté en ${libelleMois(s.compteEn)}`,
+        hmin(s.minutes), decimal(s.minutes), "", "", "", s.alertes.join(" · "), libelleTotaux(s.absences, { csv: true }),
+        s.compteDansMois ? hmin(s.auDela) : `compté en ${libelleMois(s.compteEn)}`, csvTotal(s.absences),
       ]);
     });
     lignes.push([
       `Total ${libelleMois(d.mois)}`, prenom, "", "", "", hmin(d.minutesMois), decimal(d.minutesMois), "", "", "",
-      joursTravailles(d.joursTravailles), "", hmin(d.auDelaMois),
+      joursTravailles(d.joursTravailles), libelleTotaux(d.absencesMois, { csv: true }), hmin(d.auDelaMois), csvTotal(d.absencesMois),
     ]);
+    (d.absencesDuMois || []).forEach((a) => lignes.push(ligneAbsence(a, prenom, d.mois)));
   });
   return `﻿${lignes.map((l) => l.map(cellule).join(";")).join("\r\n")}\r\n`;
 }
