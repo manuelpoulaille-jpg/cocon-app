@@ -2,7 +2,7 @@
 // À l'appui, le pointage est d'abord écrit dans localStorage (pointage-file-s01), puis envoyé
 // sans attendre. Il ne sort de la file que quand le serveur l'a confirmé.
 import { collection, doc, getDocsFromServer, getDocFromServer, query, serverTimestamp, setDoc, Timestamp, where } from "firebase/firestore";
-import { normaliser } from "./calcul";
+import { natureDe, normaliser } from "./calcul";
 
 const cleFile = (sid) => `pointage-file-${sid}`;
 const cleRefus = (sid) => `pointage-refus-${sid}`;
@@ -68,15 +68,26 @@ export const nouvelId = (db, sid) => doc(collection(db, "pointages", sid, "journ
 
 const refPointage = (db, sid, id) => doc(db, "pointages", sid, "journal", id);
 
+// Nature à écrire (obligatoire pour les règles). Un pointage resté dans la file depuis l'ancienne
+// version n'en a pas : entrée avec lieu = début de journée, entrée sans lieu = fin de pause,
+// sortie = pause (même calcul qu'une fin de journée si rien ne suit)
+export function natureEnvoi(item) {
+  const n = natureDe(item);
+  if (n) return n;
+  if (item.type === "entree") return item.lieu ? "debut" : "reprise";
+  return "pause";
+}
+
 // Document Firestore (annexe A) : heure du serveur imposée pour un pointage direct
 export function versDocument(item, uid) {
   const lieu = {};
   ["lieu", "motifDerogation", "motifDerogationTexte"].forEach((k) => { if (item[k]) lieu[k] = item[k]; });
+  const nature = natureEnvoi(item);
   if (item.source === "oubli") {
-    return { type: item.type, heure: Timestamp.fromMillis(item.heureMs), jour: item.jour, source: "oubli",
+    return { type: item.type, nature, heure: Timestamp.fromMillis(item.heureMs), jour: item.jour, source: "oubli",
       motif: item.motif, par: uid, creeLe: serverTimestamp(), ...lieu };
   }
-  return { type: item.type, heure: serverTimestamp(), heureTel: Timestamp.fromMillis(item.heureTelMs),
+  return { type: item.type, nature, heure: serverTimestamp(), heureTel: Timestamp.fromMillis(item.heureTelMs),
     jour: item.jour, source: "app", par: uid, ...lieu };
 }
 

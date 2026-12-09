@@ -1,20 +1,45 @@
 // Calculs du pointage : fonctions pures (aucun accès à Firestore), testées dans calcul.test.js.
 // Les minutes restent exactes : l'arrondi ne se fait qu'à l'affichage.
-import { MINUTE, HEURE, enMs, jourMq, debutJourMs, ajouterJours, fmtDuree } from "./tempsMq";
+import { MINUTE, HEURE, enMs, jourMq, heureMq, debutJourMs, ajouterJours, fmtDuree } from "./tempsMq";
 
 export const ECART_RETARD_MS = 10 * MINUTE;   // au-delà : « envoyé en retard », heure du téléphone retenue
-export const DOUBLON_MS = 2 * MINUTE;         // même type à moins de 2 min : doublon ignoré
+export const DOUBLON_MS = 2 * MINUTE;         // même type et même nature à moins de 2 min : doublon ignoré
 // Entrée d'un jour précédent : appariée à une sortie à moins de 10 h (travail de nuit), et encore
 // « en poste » au plus 10 h et au plus tard jusqu'à 6 h le lendemain (fin de la nuit, § 4.4)
 export const EN_COURS_MAX_MS = 10 * HEURE;
 export const FIN_NUIT_MS = 6 * HEURE;
 
-// ── Lieu de la 1re prise de poste du jour (décision du 09/12/2026) ──────────────
+// ── Nature d'un pointage (retours du 09/12/2026 : trois boutons) ──────────────────
+// Le champ type (entree/sortie) reste celui du calcul ; nature dit lequel des boutons a servi.
+export const NATURES = {
+  debut: { type: "entree", label: "Début de journée" },
+  pause: { type: "sortie", label: "Pause" },
+  reprise: { type: "entree", label: "Fin de pause" },
+  fin: { type: "sortie", label: "Fin de journée" },
+};
+export const ORDRE_NATURES = ["debut", "pause", "reprise", "fin"];
+
+// Nature d'un pointage si elle est connue et cohérente avec son type, sinon null (pointages
+// créés avant le 09/12/2026 : une entrée sans nature vaut une reprise, une sortie une pause)
+export const natureDe = (p) => (p && NATURES[p.nature] && NATURES[p.nature].type === p.type ? p.nature : null);
+
+// Entrée qui ouvre une journée (pour le lieu) : début de journée, ou entrée ancienne sans nature
+export const estDebut = (p) => !p.annule && p.type === "entree" && natureDe(p) !== "reprise";
+
+// « début de journée », « pause », « fin de pause », « fin de journée » ; anciens : « début », « arrêt »
+export function libelleNature(p) {
+  const n = natureDe(p);
+  if (n) return NATURES[n].label.toLowerCase();
+  return p && p.type === "entree" ? "début" : "arrêt";
+}
+
+// ── Lieu du 1er « Début de journée » du jour (décisions du 09/12/2026) ────────────
 export const LIEUX = [
-  { code: "depot-dillon", label: "Dépôt Dillon (siège)", court: "Dépôt Dillon" },
-  { code: "depot-eucharis", label: "Dépôt Eucharis", detail: "17 rue Georges Eucharis, Fort-de-France", court: "Dépôt Eucharis" },
-  { code: "derogation", label: "Dérogation", court: "Dérogation" },
+  { code: "depot-kerlys", label: "Dépôt Kerlys" },
+  { code: "depot-dillon3000", label: "Dépôt Dillon 3000" },
+  { code: "derogation", label: "Dérogation" },
 ];
+export const DEPOTS = LIEUX.filter((l) => l.code !== "derogation");
 export const MOTIFS_DEROGATION = [
   { code: "chantier", label: "Départ direct chantier" },
   { code: "cfa", label: "CFA" },
@@ -29,10 +54,10 @@ export const longueur = (s) => Array.from(s || "").length;
 
 // Vérifie le choix du lieu. Renvoie les seuls champs à écrire dans le pointage.
 export function validerLieu({ lieu, motifDerogation, motifDerogationTexte } = {}) {
-  if (!LIEUX.some((l) => l.code === lieu)) return { ok: false, erreur: "Choisis où tu commences." };
+  if (!LIEUX.some((l) => l.code === lieu)) return { ok: false, erreur: "Choisis ton dépôt." };
   if (lieu !== "derogation") return { ok: true, champs: { lieu } };
   if (!MOTIFS_DEROGATION.some((m) => m.code === motifDerogation)) {
-    return { ok: false, erreur: "Choisis le motif de la dérogation." };
+    return { ok: false, erreur: "Dis pourquoi tu n'es pas au dépôt." };
   }
   if (motifDerogation !== "autre") return { ok: true, champs: { lieu, motifDerogation } };
   const texte = (motifDerogationTexte || "").trim();
@@ -41,11 +66,11 @@ export function validerLieu({ lieu, motifDerogation, motifDerogationTexte } = {}
   return { ok: true, champs: { lieu, motifDerogation, motifDerogationTexte: texte } };
 }
 
-// « Dépôt Dillon », « Dérogation : CFA », « Dérogation : rdv chez le comptable »
+// « Dépôt Kerlys », « Dérogation : CFA », « Dérogation : rdv chez le comptable »
 export function libelleLieu(p) {
   const l = LIEUX.find((x) => x.code === p?.lieu);
   if (!l) return "";
-  if (p.lieu !== "derogation") return l.court;
+  if (p.lieu !== "derogation") return l.label;
   if (p.motifDerogation === "autre" && p.motifDerogationTexte) return `Dérogation : ${p.motifDerogationTexte}`;
   const m = MOTIFS_DEROGATION.find((x) => x.code === p.motifDerogation);
   return m ? `Dérogation : ${m.label}` : "Dérogation";
@@ -85,7 +110,8 @@ export function heureRetenue(p) {
   return { ms: p.heureMs ?? p.heureTelMs ?? null, badge: null };
 }
 
-// Entrées et sorties triées, avec heure retenue, jour (Martinique) et annulation éventuelle.
+// Entrées et sorties triées, avec heure retenue, jour (Martinique), nature (null si inconnue)
+// et annulation éventuelle.
 // Une annulation se reconnaît à type == 'annulation' et à son champ annule.
 export function preparer(docs) {
   const annulations = new Map();
@@ -96,7 +122,7 @@ export function preparer(docs) {
     const { ms, badge } = heureRetenue(d);
     if (ms == null) return;
     const a = annulations.get(d.id);
-    liste.push({ ...d, ms, badge, jourRetenu: jourMq(ms), annule: !!a, motifAnnulation: a ? a.motif || "" : "" });
+    liste.push({ ...d, nature: natureDe(d), ms, badge, jourRetenu: jourMq(ms), annule: !!a, motifAnnulation: a ? a.motif || "" : "" });
   });
   return liste.sort((x, y) => x.ms - y.ms);
 }
@@ -104,21 +130,33 @@ export function preparer(docs) {
 // Périodes : chaque entrée est appariée à la sortie suivante. Une période qui passe minuit
 // reste rattachée au jour de son début, si elle dure 10 h au plus : au-delà, l'entrée oubliée
 // d'un jour précédent ne ferme pas sur la sortie d'un autre jour (deux anomalies à corriger).
+// « Fin de journée » pendant une pause : la journée s'est arrêtée au début de la pause. La
+// période finie par la pause est requalifiée (champ requalifiee), sans temps ajouté ni anomalie.
 // Anomalies : doublon, entrée en double, sortie sans entrée, journée non close.
+// dernier : dernier pointage retenu (ni annulé, ni doublon, ni en anomalie).
 export function construirePeriodes(liste, maintenantMs = null) {
   const periodes = [];
   const anomalies = [];
   let ouverte = null;
   let precedent = null;
   const signaler = (type, p) => anomalies.push({ type, jour: p.jourRetenu, ms: p.ms, pointage: p });
+  // Sortie « fin » juste après une pause (ou une sortie ancienne sans nature) : requalification
+  const requalifie = (p) => p.nature === "fin" && precedent && precedent.type === "sortie" && precedent.nature !== "fin"
+    && (precedent.jourRetenu === p.jourRetenu || p.ms - precedent.ms <= EN_COURS_MAX_MS);
 
   for (const p of liste) {
     if (p.annule) continue;
-    if (precedent && precedent.type === p.type && p.ms - precedent.ms < DOUBLON_MS) { signaler("doublon", p); continue; }
+    if (precedent && precedent.type === p.type && precedent.nature === p.nature && p.ms - precedent.ms < DOUBLON_MS) {
+      signaler("doublon", p);
+      continue;
+    }
     if (p.type === "entree") {
       if (ouverte && ouverte.jourRetenu === p.jourRetenu) { signaler("entree-en-double", p); continue; }
       if (ouverte) signaler("non-close", ouverte);
       ouverte = p;
+    } else if (!ouverte && requalifie(p)) {
+      const derniere = periodes[periodes.length - 1];
+      if (derniere && derniere.fin === precedent) derniere.requalifiee = p;
     } else if (!ouverte) {
       signaler("sortie-sans-entree", p);
       continue;
@@ -137,15 +175,53 @@ export function construirePeriodes(liste, maintenantMs = null) {
   let enCours = null;
   if (ouverte) {
     const now = maintenantMs;
-    const nuit = (t) => t - ouverte.ms < EN_COURS_MAX_MS && t < debutJourMs(ajouterJours(ouverte.jourRetenu, 1)) + FIN_NUIT_MS;
-    if (now != null && (ouverte.jourRetenu === jourMq(now) || nuit(now))) {
+    if (now != null && (ouverte.jourRetenu === jourMq(now) || nuitEnCours(ouverte, now))) {
       enCours = { jour: ouverte.jourRetenu, debut: ouverte, fin: null, debutMs: ouverte.ms, finMs: Math.max(now, ouverte.ms), ms: Math.max(0, now - ouverte.ms), enCours: true };
       periodes.push(enCours);
     } else {
       signaler("non-close", ouverte);
     }
   }
-  return { periodes, anomalies, enCours };
+  return { periodes, anomalies, enCours, dernier: precedent };
+}
+
+// Pointage d'un jour précédent encore « en cours » : 10 h au plus, et au plus tard 6 h le lendemain
+function nuitEnCours(p, now) {
+  return now - p.ms < EN_COURS_MAX_MS && now < debutJourMs(ajouterJours(p.jourRetenu, 1)) + FIN_NUIT_MS;
+}
+
+// Une journée affichée en segments : un segment va d'un début de journée à une fin de journée,
+// et l'écart entre deux périodes d'un même segment est une pause. Un segment se ferme sur une
+// « fin » (ou une pause requalifiée), ou quand la période suivante commence par un « début ».
+// Pointages anciens sans nature : chaque écart est une pause, comme avant.
+export function segmentsJour(periodes) {
+  const segments = [];
+  let s = null;
+  let prec = null;
+  periodes.slice().sort((a, b) => a.debutMs - b.debutMs).forEach((p) => {
+    const coupe = !s || (prec.fin && prec.fin.nature === "fin") || prec.requalifiee || p.debut.nature === "debut";
+    if (coupe) {
+      s = { debutMs: p.debutMs, finMs: p.finMs, enCours: p.enCours, pauses: [] };
+      segments.push(s);
+    } else {
+      s.pauses.push({ debutMs: prec.finMs, finMs: p.debutMs });
+      s.finMs = p.finMs;
+      s.enCours = p.enCours;
+    }
+    prec = p;
+  });
+  return segments;
+}
+
+// « 7:42–16:10, pause 12:05–12:40 » ; plusieurs segments séparés par « · » ; enPause : la
+// journée est en pause en ce moment (dernier segment)
+export function libelleSegments(segments, enPause = false) {
+  return segments.map((s, i) => {
+    const fin = s.enCours ? "en cours" : heureMq(s.finMs);
+    const pauses = s.pauses.map((pa) => `, pause ${heureMq(pa.debutMs)}–${heureMq(pa.finMs)}`).join("");
+    const enCoursPause = enPause && i === segments.length - 1 ? ", en pause" : "";
+    return `${heureMq(s.debutMs)}–${fin}${pauses}${enCoursPause}`;
+  }).join(" · ");
 }
 
 // ── Alertes douces, jamais bloquantes (§ 4.4) ──────────────────────────────────
@@ -190,7 +266,7 @@ function ajouterAlertes(jours, periodes, s) {
 // Analyse complète : pointages, périodes, anomalies et, par jour, totaux, lieu et alertes
 export function analyser(docs, { maintenantMs = null, mineur = false } = {}) {
   const pointages = preparer(docs);
-  const { periodes, anomalies, enCours } = construirePeriodes(pointages, maintenantMs);
+  const { periodes, anomalies, enCours, dernier } = construirePeriodes(pointages, maintenantMs);
   const jours = new Map();
   const jourDe = (jour) => {
     if (!jours.has(jour)) jours.set(jour, { jour, pointages: [], periodes: [], anomalies: [], alertes: [], minutes: 0 });
@@ -199,9 +275,10 @@ export function analyser(docs, { maintenantMs = null, mineur = false } = {}) {
   pointages.forEach((p) => jourDe(p.jourRetenu).pointages.push(p));
   periodes.forEach((p) => { const j = jourDe(p.jour); j.periodes.push(p); j.minutes += p.ms / MINUTE; });
   anomalies.forEach((a) => jourDe(a.jour).anomalies.push(a));
-  jours.forEach((j) => { j.premiereEntree = j.pointages.find((p) => !p.annule && p.type === "entree") || null; });
+  // 1er début du jour (porte le lieu) : une fin de pause après minuit appartient à la nuit d'avant
+  jours.forEach((j) => { j.premiereEntree = j.pointages.find(estDebut) || null; });
   ajouterAlertes(jours, periodes, mineur ? SEUILS.mineur : SEUILS.normal);
-  return { pointages, periodes, anomalies, enCours, jours };
+  return { pointages, periodes, anomalies, enCours, dernier, jours };
 }
 
 // Total en minutes des jours compris entre deux dates AAAA-MM-JJ (incluses)
@@ -216,12 +293,32 @@ export const alerteSemaine = (minutes, mineur = false) => {
   return minutes * MINUTE > s.semaine ? `Plus de ${duree(s.semaine)} cette semaine` : "";
 };
 
-// Prochain appui proposé : « J'arrête » si en poste, « Je reprends » si déjà commencé
-// aujourd'hui, sinon « Je commence » (1re prise de poste du jour : lieu obligatoire)
-export function prochaineAction(analyse, maintenantMs) {
-  if (analyse.enCours) return "sortie";
+// État du salarié maintenant, pour les trois boutons :
+//   en-poste   : « Pause » et « Fin de journée »
+//   en-pause   : « Fin de pause » et « Fin de journée » (la journée s'arrête alors au début de la pause)
+//   hors-poste : « Début de journée » (pas commencé aujourd'hui, ou journée terminée)
+// dejaCommence : un début existe déjà aujourd'hui, le lieu n'est donc plus demandé.
+// Une pause reste « en cours » le jour même, ou la nuit (10 h au plus, jusqu'à 6 h le lendemain).
+export function etatPointage(analyse, maintenantMs) {
   const j = analyse.jours.get(jourMq(maintenantMs));
-  return j && j.premiereEntree ? "reprise" : "debut";
+  const dejaCommence = !!(j && j.premiereEntree);
+  if (analyse.enCours) return { etat: "en-poste", dejaCommence, periode: analyse.enCours, depuisMs: analyse.enCours.debutMs };
+  const d = analyse.dernier;
+  if (d && d.type === "sortie" && d.nature !== "fin" && (d.jourRetenu === jourMq(maintenantMs) || nuitEnCours(d, maintenantMs))) {
+    const periode = analyse.periodes.find((p) => p.fin === d) || null;
+    return { etat: "en-pause", dejaCommence, periode, pause: d, depuisMs: d.ms };
+  }
+  return { etat: "hors-poste", dejaCommence };
+}
+
+// Boutons actifs dans un état : { debut, pause, reprise, fin }
+export function boutonsActifs(etat) {
+  return {
+    debut: etat === "hors-poste",
+    pause: etat === "en-poste",
+    reprise: etat === "en-pause",
+    fin: etat === "en-poste" || etat === "en-pause",
+  };
 }
 
 // Oublis des 7 derniers jours à signaler à l'ouverture
