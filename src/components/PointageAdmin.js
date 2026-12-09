@@ -14,19 +14,32 @@ import {
   validerAjoutAdmin, premierDebutDuJour, natureParDefaut, documentAjout, documentAnnulation, idAnnulation, csvMois,
   nomFichierCsv,
 } from "../pointage/decompte";
+import {
+  preparerAbsences, occupationDuJour, jourOuvre, documentAbsence, documentAnnulationAbsence, idPlanning, versPlanning,
+  documentPlanning, libelleTotaux, libellePartie,
+} from "../pointage/absences";
 import PointageCarte from "./PointageCarte";
+import { CSS_ABSENCES, BadgeAbsence, BlocAbsences, AbsencesDuJour } from "./PointageAbsences";
 
 // Écran admin « Pointage » (PR 2) : qui est en poste aujourd'hui, décompte du mois par salarié,
 // « À vérifier », détail d'un jour, corrections tracées (ajout, annulation, correction = les deux
 // dans un seul batch) et export CSV. Ni géolocalisation, ni modification des bons.
 // Le journal est en ajout seul (règles) : rien n'est jamais modifié ni supprimé. Un pointage
 // annulé reste visible, barré, avec le motif.
+// Absences (congés, arrêt maladie, absence justifiée ou injustifiée) : notées et lues par l'admin
+// seul (PointageAbsences.js), en ajout seul elles aussi ; le planning ne reçoit, pour un technicien,
+// qu'une copie au motif « Absent ».
 
 // ── Lectures, gardées tant que l'app reste ouverte (l'écran est démonté quand on change de menu) ──
 // Le journal n'est jamais modifié : une relecture n'apporte que des pointages nouveaux.
 // bons : un seul exemplaire par bon (id → bon), la lecture la plus récente l'emporte ; moisBons :
 // mois dont les bons ont été lus
-const cache = { uid: null, journaux: new Map(), premiers: new Map(), bons: new Map(), moisBons: new Set() };
+// absences : sid → documents de pointages/{sid}/absences (toute la sous-collection) ;
+// erreurAbsences : sid dont la lecture a été refusée (règles pas encore publiées ?)
+const cache = {
+  uid: null, journaux: new Map(), premiers: new Map(), bons: new Map(), moisBons: new Set(),
+  absences: new Map(), erreurAbsences: new Set(),
+};
 function cachePour(uid) {
   if (cache.uid !== uid) {
     cache.uid = uid;
@@ -34,6 +47,8 @@ function cachePour(uid) {
     cache.premiers.clear();
     cache.bons.clear();
     cache.moisBons.clear();
+    cache.absences.clear();
+    cache.erreurAbsences.clear();
   }
 }
 // Plage gardée d'un seul tenant : étendue seulement si la nouvelle la touche
@@ -74,12 +89,30 @@ async function lireBons(mois) {
   s.docs.forEach((d) => cache.bons.set(d.id, { id: d.id, ...d.data() }));
   cache.moisBons.add(mois);
 }
+// Absences d'un salarié : toute la sous-collection (quelques dizaines de documents par an, sans
+// index). Une lecture refusée est notée sans faire échouer le reste de l'écran.
+async function lireAbsences(sid) {
+  try {
+    const s = await getDocsFromServer(collection(db, "pointages", sid, "absences"));
+    cache.absences.set(sid, s.docs.map((d) => ({ id: d.id, ...d.data() })));
+    cache.erreurAbsences.delete(sid);
+  } catch (e) {
+    cache.erreurAbsences.add(sid);
+    console.warn("Absences : lecture impossible", e);
+  }
+}
 // Copie figée du cache pour le rendu
 function photo() {
   const journaux = new Map();
   cache.journaux.forEach((c, sid) => journaux.set(sid, { du: c.du, docs: [...c.docs.values()] }));
-  return { journaux, premiers: new Map(cache.premiers), bons: [...cache.bons.values()] };
+  const absences = new Map();
+  cache.absences.forEach((docs, sid) => absences.set(sid, preparerAbsences(docs)));
+  return {
+    journaux, premiers: new Map(cache.premiers), bons: [...cache.bons.values()], absences, erreurAbsences: new Set(cache.erreurAbsences),
+  };
 }
+const SANS_ABSENCE = { toutes: [], actives: [] };
+const absencesDe = (src, sid) => src.absences.get(sid) || SANS_ABSENCE;
 
 function calculer(s, mois, src, maintenantMs, indispos) {
   const c = src.journaux.get(s.sid);
@@ -87,6 +120,7 @@ function calculer(s, mois, src, maintenantMs, indispos) {
   return decompteMois({
     docs: c.docs, mois, maintenantMs, mineur: s.mineur, heuresHebdo: s.heuresHebdo, bons: src.bons, indispos,
     prenom: s.prenom, uid: s.uid, equipe: s.role === "technicien", historiqueDu: c.du, premierJour: src.premiers.has(s.sid) ? src.premiers.get(s.sid) : null,
+    absences: absencesDe(src, s.sid).actives,
   });
 }
 
@@ -105,6 +139,9 @@ const FB = { depuisMs: (ms) => Timestamp.fromMillis(ms), serveur: () => serverTi
 const messageErreur = (e) => (e?.code === "permission-denied"
   ? "Refusé par les règles Firestore (pointage déjà annulé ?). Actualise avec ↻ puis réessaie."
   : `Écriture impossible (${e?.code || "réseau"}) : vérifie le réseau, puis réessaie.`);
+const messageErreurAbsence = (e) => (e?.code === "permission-denied"
+  ? "Refusé par les règles Firestore (absence déjà annulée, ou règles pas encore publiées ?). Actualise avec ↻ puis réessaie."
+  : messageErreur(e));
 
 // ── Présentation ─────────────────────────────────────────────────────────────
 
@@ -175,8 +212,11 @@ const cliquable = (fn) => ({
   onKeyDown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fn(); } },
 });
 const Badge = ({ code, texte }) => <span className={`pa-badge pa-b-${code}`}>{texte || BADGES[code]}</span>;
-const COULEUR_ETAT = { "en-poste": "#0e6b50", "en-pause": "#b5562f", terminee: "#555", "pas-commence": "#888" };
-const POINT = { lieu: "#E8845C", anomalie: "#c0392b", retard: "#d4a017", oubli: "#5c35b4", alerte: "#c0392b", bons: "#999" };
+const COULEUR_ETAT = { "en-poste": "#0e6b50", "en-pause": "#b5562f", terminee: "#555", "pas-commence": "#888", absent: "#2E6FD8" };
+const POINT = {
+  lieu: "#E8845C", anomalie: "#c0392b", retard: "#d4a017", oubli: "#5c35b4", alerte: "#c0392b", bons: "#999",
+  absence: "#2E6FD8", planning: "#888", manque: "#c0392b",
+};
 
 function Lieu({ d }) {
   if (d.sansLieu) return <Badge code="sanslieu" texte="sans lieu" />;
@@ -198,7 +238,7 @@ export default function PointageAdmin({ user }) {
   const [etatDecompte, setEtatDecompte] = useState("chargement");
   const [exportEnCours, setExportEnCours] = useState(false);
   const [msgExport, setMsgExport] = useState("");
-  const [detail, setDetail] = useState(null);   // { sid, jour }
+  const [detail, setDetail] = useState(null);   // { sid, jour, types } (types : les 4 boutons d'absence ouverts)
 
   const maj = useCallback(() => { setDonnees(photo()); setMaintenant(Date.now()); }, []);
 
@@ -214,7 +254,7 @@ export default function PointageAdmin({ user }) {
         if (fini) return;
         const users = u.docs.map((d) => ({ id: d.id, ...d.data() }));
         const salaries = listeSalaries(users);
-        setBase({ etat: "ok", salaries, indispos: i.docs.map((d) => d.data()), profilAdmin: users.find((x) => x.id === uid) || null });
+        setBase({ etat: "ok", salaries, indispos: i.docs.map((d) => ({ id: d.id, ...d.data() })), profilAdmin: users.find((x) => x.id === uid) || null });
         setChoix((c) => (salaries.some((s) => s.sid === c && s.valide) ? c : (salaries.find((s) => s.valide)?.sid || "")));
         const auj = jourMq(Date.now());
         const moisCourant = auj.slice(0, 7);
@@ -223,8 +263,15 @@ export default function PointageAdmin({ user }) {
           lireBons(moisCourant),
           ...salaries.filter((s) => s.valide).map(async (s) => {
             const deja = cache.journaux.has(s.sid);
-            await couvrir(s.sid, p.du, p.au);
-            if (deja) await relire(s.sid, ajouterJours(auj, -4), ajouterJours(auj, 1));
+            await Promise.all([
+              (async () => {
+                await couvrir(s.sid, p.du, p.au);
+                if (deja) await relire(s.sid, ajouterJours(auj, -4), ajouterJours(auj, 1));
+              })(),
+              // 1er pointage : « À vérifier (n) » compte les jours sans pointage ni absence, comme le décompte
+              cache.premiers.has(s.sid) ? null : lirePremier(s.sid),
+              lireAbsences(s.sid),
+            ]);
           }),
         ]);
         if (!fini) setEtatJour("ok");
@@ -255,6 +302,7 @@ export default function PointageAdmin({ user }) {
       couvrir(sidChoisi, p.du, p.au),
       cache.premiers.has(sidChoisi) ? null : lirePremier(sidChoisi),
       cache.moisBons.has(mois) ? null : lireBons(mois),
+      cache.absences.has(sidChoisi) ? null : lireAbsences(sidChoisi),
     ])
       .then(() => { if (!fini) { setEtatDecompte("ok"); maj(); } })
       .catch((e) => { console.warn("Pointage admin : décompte illisible", e); if (!fini) setEtatDecompte("erreur"); });
@@ -266,7 +314,7 @@ export default function PointageAdmin({ user }) {
     setEtatDecompte("chargement");
     try {
       const p = plageLecture(mois, true);
-      await Promise.all([relire(sidChoisi, p.du, p.au), lirePremier(sidChoisi), lireBons(mois)]);
+      await Promise.all([relire(sidChoisi, p.du, p.au), lirePremier(sidChoisi), lireBons(mois), lireAbsences(sidChoisi)]);
       setEtatDecompte("ok");
     } catch (e) {
       console.warn("Pointage admin : décompte illisible", e);
@@ -281,7 +329,8 @@ export default function PointageAdmin({ user }) {
   const lignesAujourdhui = useMemo(() => base.salaries.map((s) => {
     if (!s.valide) return { s };
     const d = calculer(s, moisCourant, donnees, maintenant, base.indispos);
-    return d ? { s, d, etat: etatDuJour(d.analyse, maintenant) } : { s };
+    const occupation = occupationDuJour(absencesDe(donnees, s.sid).actives, jourMq(maintenant));
+    return d ? { s, d, etat: etatDuJour(d.analyse, maintenant, occupation) } : { s };
   }), [base, donnees, maintenant, moisCourant]);
 
   const decompte = useMemo(
@@ -297,6 +346,48 @@ export default function PointageAdmin({ user }) {
     if (!d) return null;
     return { s, d, j: jourDuDecompte(d, detail.jour), lignes: lignesDetail(c.docs, d.analyse, detail.jour, base.salaries) };
   }, [detail, base, donnees, maintenant]);
+
+  // ── Absences : écritures en un seul batch (absence, copie au planning), puis relecture ──
+  const relireIndispos = useCallback(async () => {
+    const i = await getDocs(collection(db, "indispos"));
+    setBase((b) => ({ ...b, indispos: i.docs.map((d) => ({ id: d.id, ...d.data() })) }));
+  }, []);
+  const colAbsences = (sid) => collection(db, "pointages", sid, "absences");
+  const ecrireAbsence = async (s, remplir) => {
+    const b = writeBatch(db);
+    remplir(b);
+    await b.commit();
+    try { await Promise.all([lireAbsences(s.sid), relireIndispos()]); } catch (e) { console.warn("Absences : relecture impossible", e); }
+    maj();
+  };
+  const actionsAbsence = {
+    // Noter, et Prolonger
+    noter: (s, v) => ecrireAbsence(s, (b) => {
+      const ref = doc(colAbsences(s.sid));
+      b.set(ref, documentAbsence(v, uid, FB));
+      if (versPlanning(s, v.champs)) b.set(doc(db, "indispos", idPlanning(ref.id)), documentPlanning(s.prenom, v.champs));
+    }),
+    // Annuler : l'absence reste, barrée ; la copie au planning est retirée
+    annuler: (s, a, motif) => ecrireAbsence(s, (b) => {
+      b.set(doc(db, "pointages", s.sid, "absences", idAnnulation(a.id)), documentAnnulationAbsence(a, motif, uid, FB));
+      b.delete(doc(db, "indispos", idPlanning(a.id)));
+    }),
+    // Corriger = annuler + noter avec remplace, dans un seul batch (la règle de l'ajout l'exige)
+    corriger: (s, a, v, motif) => ecrireAbsence(s, (b) => {
+      b.set(doc(db, "pointages", s.sid, "absences", idAnnulation(a.id)), documentAnnulationAbsence(a, motif, uid, FB));
+      b.delete(doc(db, "indispos", idPlanning(a.id)));
+      const ref = doc(colAbsences(s.sid));
+      b.set(ref, documentAbsence(v, uid, FB, a.id));
+      if (versPlanning(s, v.champs)) b.set(doc(db, "indispos", idPlanning(ref.id)), documentPlanning(s.prenom, v.champs));
+    }),
+  };
+  const ctxAbsences = (s, analyse) => {
+    const a = absencesDe(donnees, s.sid);
+    return {
+      s, toutes: a.toutes, actives: a.actives, indispos: base.indispos, salaries: base.salaries, bons: donnees.bons, analyse,
+      actions: actionsAbsence, messageErreur: messageErreurAbsence, erreurLecture: donnees.erreurAbsences.has(s.sid),
+    };
+  };
 
   // ── Écritures de l'admin (cas 3 et 4 des règles), puis relecture des jours touchés ──
   const ecrire = async (s, operation, jours) => {
@@ -333,6 +424,7 @@ export default function PointageAdmin({ user }) {
       await Promise.all([
         cache.moisBons.has(mois) ? null : lireBons(mois),
         ...valides.map(async (s) => { await couvrir(s.sid, p.du, p.au); if (!cache.premiers.has(s.sid)) await lirePremier(s.sid); }),
+        ...valides.filter((s) => !cache.absences.has(s.sid)).map((s) => lireAbsences(s.sid)),
       ]);
       const src = photo();
       const now = Date.now();
@@ -356,7 +448,7 @@ export default function PointageAdmin({ user }) {
 
   return (
     <div className="pa">
-      <style>{CSS}</style>
+      <style>{CSS + CSS_ABSENCES}</style>
 
       {base.profilAdmin?.salarie && (
         <div style={{ maxWidth: 520 }}><PointageCarte user={user} profil={base.profilAdmin} /></div>
@@ -399,12 +491,13 @@ export default function PointageAdmin({ user }) {
             );
           }
           const n = d.aVerifier.length;
+          const absent = etat.etat === "absent";
           return (
             <div key={s.sid} className="pa-ligne pa-auj pa-clic" {...cliquable(() => setDetail({ sid: s.sid, jour: etat.jour }))}>
               <span className="a-nom">{s.prenom}</span>
               <span className="a-etat" style={{ color: COULEUR_ETAT[etat.etat] }}>{etat.texte}</span>
-              <span className="a-lieu"><Lieu d={etat} /></span>
-              <span className="a-h">{fmtDuree(etat.minutes)}</span>
+              <span className="a-lieu">{absent ? "" : <><Lieu d={etat} />{etat.absenceNotee && <> <Badge code="absence" texte="absence notée" /></>}</>}</span>
+              <span className="a-h">{absent ? "—" : fmtDuree(etat.minutes)}</span>
               <span className="a-ver">
                 {n > 0
                   ? <button type="button" className="pa-btn rouge" onClick={(e) => { e.stopPropagation(); voirDecompte(s.sid); }}>À vérifier ({n})</button>
@@ -437,12 +530,13 @@ export default function PointageAdmin({ user }) {
         {msgExport && <div className="pa-corps pa-rouge">{msgExport}</div>}
         {etatDecompte === "erreur" && <div className="pa-corps pa-rouge">Lecture du mois impossible : vérifie le réseau, puis ↻.</div>}
         {salarie && decompte && (
-          <Decompte s={salarie} d={decompte} chargement={etatDecompte === "chargement"} onJour={(jour) => setDetail({ sid: salarie.sid, jour })} />
+          <Decompte s={salarie} d={decompte} chargement={etatDecompte === "chargement"} auj={auj} ctx={ctxAbsences(salarie, decompte.analyse)}
+            onJour={(jour, types = false) => setDetail({ sid: salarie.sid, jour, types })} />
         )}
       </div>
 
       {vue && (
-        <DetailJour vue={vue} jour={detail.jour} onFermer={() => setDetail(null)}
+        <DetailJour vue={vue} jour={detail.jour} typesOuverts={!!detail.types} ctx={ctxAbsences(vue.s, vue.d.analyse)} onFermer={() => setDetail(null)}
           onAjouter={(v) => ajouter(vue.s, v)} onAnnuler={(p, motif) => annuler(vue.s, p, motif)} onCorriger={(p, v) => corriger(vue.s, p, v)} />
       )}
     </div>
@@ -451,17 +545,20 @@ export default function PointageAdmin({ user }) {
 
 // ── Décompte du mois : résumé, « À vérifier », grille par semaine ────────────
 
-function Decompte({ s, d, chargement, onJour }) {
+function Decompte({ s, d, chargement, onJour, ctx, auj }) {
+  const absences = libelleTotaux(d.absencesMois);
   return (
     <>
       <div className="pa-corps">
         <div>
-          Total du mois : <b>{fmtDuree(d.minutesMois)}</b> · {joursTravailles(d.joursTravailles)} · Contrat : {d.heuresHebdo} h par semaine
+          Total du mois : <b>{fmtDuree(d.minutesMois)}</b> · {joursTravailles(d.joursTravailles)}
+          {absences && <> · Absences : {absences} (jours ouvrés)</>} · Contrat : {d.heuresHebdo} h par semaine
           {s.mineur && <> · <b>mineur</b> (seuils plus stricts)</>}
           {chargement && <span className="pa-gris pa-petit"> · chargement…</span>}
         </div>
         <div className="pa-gris pa-petit">
           Heures au-delà du contrat, alertes et colonne « bons » : indicatif. Le cabinet de paie décide. Une semaine à cheval sur deux mois compte dans le mois de son dimanche.
+          {" "}Les absences ne sont pas du temps de travail : le seuil du contrat ne change pas.
         </div>
       </div>
 
@@ -471,7 +568,7 @@ function Decompte({ s, d, chargement, onJour }) {
           {d.aVerifier.length === 0 && <p className="pa-sous">Rien à vérifier pour ce mois.</p>}
         </div>
         {d.aVerifier.map((a, i) => (
-          <button type="button" key={`${a.jour}-${a.code}-${i}`} className="pa-ver" onClick={() => onJour(a.jour)}>
+          <button type="button" key={`${a.jour}-${a.code}-${i}`} className="pa-ver" onClick={() => onJour(a.jour, a.code === "manque")}>
             <span className="pa-point" style={{ background: POINT[a.code] }} />
             <span style={{ minWidth: 72, fontWeight: 600 }}>{libelleJour(a.jour)}</span>
             <span style={{ flex: 1 }}>{a.texte}</span>
@@ -479,6 +576,8 @@ function Decompte({ s, d, chargement, onJour }) {
           </button>
         ))}
       </div>
+
+      <BlocAbsences ctx={ctx} d={d} auj={auj} />
 
       {d.semaines.map((sem) => <Semaine key={sem.lundi} sem={sem} onJour={onJour} />)}
     </>
@@ -505,6 +604,7 @@ function Semaine({ sem, onJour }) {
           <span className="pa-gris">({sem.compteDansMois ? "indicatif" : `indicatif, compté en ${libelleMois(sem.compteEn)}`})</span>
         </span>
         {sem.moyenne12 != null && <span className="pa-gris">Moyenne sur 12 semaines : {fmtDuree(sem.moyenne12)}</span>}
+        {sem.absences.total > 0 && <span className="pa-gris">Absences : {libelleTotaux(sem.absences)}</span>}
         {sem.alertes.map((a) => <span key={a} className="pa-rouge" style={{ fontSize: 12, fontWeight: 600 }}>{a}</span>)}
       </div>
     </div>
@@ -512,15 +612,24 @@ function Semaine({ sem, onJour }) {
 }
 
 function LigneJour({ j, onJour }) {
-  const notes = [j.ferie, j.absence].filter(Boolean).join(" · ");
+  // Absence RH : un badge par type ; sinon, la note grise du planning (« Congé (planning) »)
+  const notes = [j.ferie, j.absencesRh.length ? "" : j.absence].filter(Boolean).join(" · ");
   const alertes = [
     ...j.anomalies.filter((a) => a.type !== "doublon").map((a) => `${nomPointage(a.pointage)} : ${ANOMALIES[a.type]}`),
     ...j.alertes,
   ];
-  const cls = `pa-ligne pa-jour pa-clic${j.dansMois ? "" : " hors"}${j.dimanche || j.ferie ? " dim" : ""}`;
+  const cls = `pa-ligne pa-jour pa-clic${j.dansMois ? "" : " hors"}${j.dimanche || j.ferie ? " dim" : ""}${j.couvert === "journee" ? " abs" : ""}`;
   return (
     <div className={cls} {...cliquable(() => onJour(j.jour))}>
-      <span className="j-date">{libelleJour(j.jour)}{notes && <span className="pa-gris pa-petit" style={{ display: "block", fontWeight: 400 }}>{notes}</span>}</span>
+      <span className="j-date">
+        {libelleJour(j.jour)}
+        {j.absencesRh.length > 0 && (
+          <span style={{ display: "block", fontWeight: 400 }}>
+            {j.absencesRh.map((e) => <BadgeAbsence key={e.a.id} nature={e.a.nature} partie={libellePartie(e)} />)}
+          </span>
+        )}
+        {notes && <span className="pa-gris pa-petit" style={{ display: "block", fontWeight: 400 }}>{notes}</span>}
+      </span>
       <span className="j-h">{j.minutes > 0 || j.enCours ? fmtDuree(j.minutes) : <span className="pa-gris">—</span>}</span>
       <span className="j-plage">{libellePlages(j.segments)}</span>
       <span className="j-pauses">{j.pauses.length ? `Pause ${j.pauses.map((p) => `${heureMq(p.debutMs)}–${heureMq(p.finMs)}`).join(", ")}` : ""}</span>
@@ -586,9 +695,11 @@ function FormPointage({ valeur, onChange, lieuRequis }) {
   );
 }
 
-function DetailJour({ vue, jour, onFermer, onAjouter, onAnnuler, onCorriger }) {
+function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnuler, onCorriger }) {
   const { s, d, j, lignes } = vue;   // d : décompte du mois du jour
   const [mode, setMode] = useState(null);   // { type: 'ajout' | 'corriger' | 'annuler', p }
+  // Absences : null, { type: 'types' } (les 4 boutons) ou { type: 'form', ouvert } (un formulaire)
+  const [absence, setAbsence] = useState(() => (typesOuverts ? { type: "types" } : null));
   const [saisie, setSaisie] = useState(SAISIE_VIDE);
   const [motifAnnul, setMotifAnnul] = useState("");
   const [erreur, setErreur] = useState("");
@@ -597,6 +708,7 @@ function DetailJour({ vue, jour, onFermer, onAjouter, onAnnuler, onCorriger }) {
   const [lent, setLent] = useState(false);
 
   useEffect(() => { setMode(null); setErreur(""); setInfo(""); }, [jour, s.sid]);
+  useEffect(() => { setAbsence(typesOuverts ? { type: "types" } : null); }, [jour, s.sid, typesOuverts]);
   useEffect(() => {
     if (!envoi) { setLent(false); return undefined; }
     const t = setTimeout(() => setLent(true), 15000);
@@ -607,6 +719,7 @@ function DetailJour({ vue, jour, onFermer, onAjouter, onAnnuler, onCorriger }) {
     setErreur("");
     setInfo("");
     setMotifAnnul("");
+    setAbsence(null);
     if (type === "ajout") setSaisie({ ...SAISIE_VIDE, date: jour });
     if (type === "corriger") {
       setSaisie({
@@ -674,6 +787,12 @@ function DetailJour({ vue, jour, onFermer, onAjouter, onAnnuler, onCorriger }) {
   );
 
   const anomalies = j ? j.anomalies.map((a) => `${nomPointage(a.pointage)} : ${ANOMALIES[a.type]}`) : [];
+  // Un seul formulaire à la fois : pendant un formulaire d'absence, les boutons du pointage sont masqués
+  const formAbsence = !!absence && absence.type === "form";
+  const pointe = lignes.some((l) => !l.annule);
+  const couvert = ctx.actives.some((a) => a.du <= jour && a.au >= jour);
+  // Jour avec des pointages, ou samedi, dimanche, férié : simple bouton (sinon les 4 boutons sont déjà ouverts)
+  const boutonAbsence = !mode && !absence && !couvert && (pointe || !jourOuvre(jour));
 
   return (
     <div className="pa-voile" onClick={(e) => { if (e.target === e.currentTarget && !envoi) onFermer(); }} role="presentation">
@@ -691,7 +810,9 @@ function DetailJour({ vue, jour, onFermer, onAjouter, onAnnuler, onCorriger }) {
               {j.pauses.length > 0 && <> · pause {j.pauses.map((p) => `${heureMq(p.debutMs)}–${heureMq(p.finMs)}`).join(", ")}</>}
             </div>
             {(j.lieu || j.sansLieu) && <div>Lieu du début : <Lieu d={j} /></div>}
-            {(j.absence || j.ferie) && <div className="pa-gris">{[j.ferie, j.absence && `Absence : ${j.absence}`].filter(Boolean).join(" · ")}</div>}
+            {((j.absence && !j.absenceRh) || j.ferie) && (
+              <div className="pa-gris">{[j.ferie, j.absence && !j.absenceRh && `Absence : ${j.absence}`].filter(Boolean).join(" · ")}</div>
+            )}
             {j.bons && <div className="pa-gris">Bons (indicatif, heures du téléphone) : {libelleBons(j.bons)}</div>}
             {anomalies.map((a) => <div key={a} className="pa-rouge" style={{ fontSize: 12 }}>{a}</div>)}
             {j.alertes.length > 0 && <div>{j.alertes.map((a) => <Badge key={a} code="alerte" texte={a} />)}</div>}
@@ -699,6 +820,8 @@ function DetailJour({ vue, jour, onFermer, onAjouter, onAnnuler, onCorriger }) {
         )}
 
         {info && <p className="pa-ok">{info}</p>}
+
+        <AbsencesDuJour ctx={ctx} jour={jour} pointe={pointe} etat={absence} setEtat={setAbsence} masquer={!!mode} onInfo={setInfo} />
 
         {lignes.length === 0 && <p className="pa-gris" style={{ margin: "0 0 8px" }}>Aucun pointage ce jour-là.</p>}
         {lignes.map((l) => (
@@ -714,7 +837,7 @@ function DetailJour({ vue, jour, onFermer, onAjouter, onAnnuler, onCorriger }) {
             {l.motif && <div>Motif : « {l.motif} »</div>}
             {l.remplace && <div className="pa-gris">Remplace : {l.remplace}</div>}
             {l.annulation && <div className="pa-rouge" style={{ fontSize: 12 }}>Annulé par {l.annulation.auteur} ({l.annulation.le}) : « {l.annulation.motif} »</div>}
-            {l.annulable && !mode && (
+            {l.annulable && !mode && !formAbsence && (
               <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
                 <button type="button" className="pa-btn" onClick={() => ouvrir("corriger", l.p)}>Corriger l'heure</button>
                 <button type="button" className="pa-btn rouge" onClick={() => ouvrir("annuler", l.p)}>Annuler</button>
@@ -735,7 +858,14 @@ function DetailJour({ vue, jour, onFermer, onAjouter, onAnnuler, onCorriger }) {
           </div>
         ))}
 
-        {!mode && <button type="button" className="pa-btn vert" onClick={() => ouvrir("ajout")}>+ Ajouter un pointage</button>}
+        {!mode && !formAbsence && (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button type="button" className="pa-btn vert" onClick={() => ouvrir("ajout")}>+ Ajouter un pointage</button>
+            {boutonAbsence && (
+              <button type="button" className="pa-btn" onClick={() => { setInfo(""); setAbsence({ type: "types" }); }}>Noter une absence</button>
+            )}
+          </div>
+        )}
         {mode && mode.type === "ajout" && formulaire("Ajouter un pointage", "Marqué « ajouté par l'admin », visible par le salarié.", "Ajouter")}
         <p className="pa-gris pa-petit" style={{ marginTop: 10 }}>
           Rien n'est jamais modifié ni supprimé : une correction annule l'original (barré, avec le motif) et ajoute le bon pointage.

@@ -8,10 +8,11 @@ const act = React.act || require("react-dom/test-utils").act;
 // Firestore simulé : le serveur ne renvoie rien, chaque envoi réussit et est noté dans mockEnvois
 // (fonctions simples : CRA remet les jest.fn à zéro avant chaque test)
 const mockEnvois = [];
+const mockChemins = [];   // chemins passés à collection() (confidentialité des absences)
 let mockCompteur = 0;
 jest.mock("../firebase", () => ({ db: {} }));
 jest.mock("firebase/firestore", () => ({
-  collection: () => ({}),
+  collection: (_db, ...p) => { mockChemins.push(p.join("/")); return {}; },
   doc: () => ({ id: `id${++mockCompteur}` }),
   query: () => ({}),
   where: () => ({}),
@@ -471,4 +472,15 @@ test("pointage refusé : aujourd'hui, déclarable ; un jour passé, message cour
   expect(mockEnvois[0]).toMatchObject({ type: "entree", nature: "debut", source: "oubli", jour: J, lieu: "depot-dillon3000",
     motif: "Pointage refusé à l'envoi", heure: { ms: instantMq(J, "6:30") } });
   expect(texte()).not.toContain("Pointage refusé");
+});
+
+// Confidentialité : la carte du salarié ne lit jamais les absences (congés, arrêt maladie…), réservées
+// à l'admin ; il ne voit que les pointages de sa journée en cours
+test("la carte ne lit jamais les absences", async () => {
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  expect(mockEnvois).toHaveLength(1);
+  expect(mockChemins.length).toBeGreaterThan(0);
+  expect(mockChemins.filter((c) => c.includes("absences"))).toEqual([]);
 });

@@ -6,16 +6,25 @@ import { instantMq } from "../pointage/tempsMq";
 const act = React.act || require("react-dom/test-utils").act;
 
 // Firestore simulé : mockBase est la base, chaque écriture y est ajoutée et notée dans mockEcrits
-// (setDoc : { chemin, data } ; batch : { batch: [{ chemin, data }…] })
-const mockBase = { users: [], journaux: {}, bons: [], indispos: [] };
+// (setDoc : { chemin, data } ; batch : { batch: [{ chemin, data } ou { chemin, supprime: true }…] }).
+// Rangement par chemin : pointages/<sid>/journal/<id>, pointages/<sid>/absences/<id>, indispos/<id>.
+// refuserAbsences : la lecture des absences est refusée (règles pas encore publiées).
+const mockBase = { users: [], journaux: {}, absences: {}, bons: [], indispos: [], refuserAbsences: false };
 const mockEcrits = [];
 let mockN = 0;
 jest.mock("../firebase", () => ({ db: {} }));
 jest.mock("firebase/firestore", () => {
   const instantane = (docs) => ({ docs: docs.map((d) => ({ id: d.id, data: () => d.data })) });
-  const enBase = ({ chemin, data }) => {
-    const [, sid, , id] = chemin.split("/");
-    (mockBase.journaux[sid] = mockBase.journaux[sid] || []).push({ id, data });
+  const enBase = ({ chemin, data, supprime }) => {
+    const p = chemin.split("/");
+    if (p[0] === "indispos") {
+      mockBase.indispos = mockBase.indispos.filter((d) => d.id !== p[1]);
+      if (!supprime) mockBase.indispos.push({ id: p[1], data });
+      return;
+    }
+    const [, sid, sous, id] = p;
+    const rangement = sous === "absences" ? mockBase.absences : mockBase.journaux;
+    (rangement[sid] = rangement[sid] || []).push({ id, data });
   };
   return {
     collection: (_db, ...p) => ({ chemin: p.join("/") }),
@@ -28,12 +37,17 @@ jest.mock("firebase/firestore", () => {
     limit: (n) => ({ limit: n }),
     getDocs: (q) => Promise.resolve(instantane({ users: mockBase.users, indispos: mockBase.indispos, bons: mockBase.bons }[q.chemin] || [])),
     getDocsFromServer: (q) => {
-      let docs = (mockBase.journaux[q.chemin.split("/")[1]] || []).slice();
-      q.contraintes.forEach((c) => {
+      const [, sid, sous] = q.chemin.split("/");
+      if (sous === "absences") {
+        if (mockBase.refuserAbsences) return Promise.reject(Object.assign(new Error("refusé"), { code: "permission-denied" }));
+        return Promise.resolve(instantane((mockBase.absences[sid] || []).slice()));
+      }
+      let docs = (mockBase.journaux[sid] || []).slice();
+      (q.contraintes || []).forEach((c) => {
         if (c.where) docs = docs.filter((d) => (c.where[1] === ">=" ? d.data[c.where[0]] >= c.where[2] : d.data[c.where[0]] <= c.where[2]));
       });
-      if (q.contraintes.some((c) => c.orderBy)) docs.sort((a, b) => a.data.jour.localeCompare(b.data.jour));
-      const l = q.contraintes.find((c) => c.limit);
+      if ((q.contraintes || []).some((c) => c.orderBy)) docs.sort((a, b) => a.data.jour.localeCompare(b.data.jour));
+      const l = (q.contraintes || []).find((c) => c.limit);
       return Promise.resolve(instantane(l ? docs.slice(0, l.limit) : docs));
     },
     getDocFromServer: () => Promise.resolve({ exists: () => false, metadata: { hasPendingWrites: false } }),
@@ -42,6 +56,7 @@ jest.mock("firebase/firestore", () => {
       const ops = [];
       return {
         set: (ref, data) => { ops.push({ chemin: ref.chemin, data }); },
+        delete: (ref) => { ops.push({ chemin: ref.chemin, supprime: true }); },
         commit: () => { mockEcrits.push({ batch: ops }); ops.forEach(enBase); return Promise.resolve(); },
       };
     },
@@ -89,10 +104,9 @@ beforeAll(() => { global.IS_REACT_ACT_ENVIRONMENT = true; });
 beforeEach(async () => {
   jest.useFakeTimers("modern");
   jest.setSystemTime(A("9:30"));
-  admin = `adm${++numero}`;
   mockEcrits.length = 0;
   mockBase.users = [
-    { id: admin, data: { role: "admin", prenom: "Direction" } },
+    null,   // l'admin, posé par monter()
     { id: "u1", data: { role: "technicien", prenom: "Paul", salarie: "s01", heuresHebdo: 35 } },
     { id: "u2", data: { role: "bureau", prenom: "Rémi", salarie: "s02" } },
     { id: "u3", data: { role: "technicien", prenom: "Zoé", salarie: "s 03" } },
@@ -103,15 +117,25 @@ beforeEach(async () => {
   };
   mockBase.bons = [];
   mockBase.indispos = [];
+  mockBase.absences = {};
+  mockBase.refuserAbsences = false;
+  await monter();
+});
+// (Re)monte l'écran admin, après avoir préparé mockBase : un admin neuf, donc un cache neuf
+const monter = async () => {
+  if (racine) { act(() => racine.unmount()); conteneur.remove(); }
+  admin = `adm${++numero}`;
+  mockBase.users[0] = { id: admin, data: { role: "admin", prenom: "Direction" } };
   conteneur = document.createElement("div");
   document.body.appendChild(conteneur);
   racine = createRoot(conteneur);
   await act(async () => { racine.render(<PointageAdmin user={{ uid: admin }} />); });
   await vider();
-});
+};
 afterEach(() => {
   act(() => racine.unmount());
   conteneur.remove();
+  racine = null;
   jest.useRealTimers();
 });
 
@@ -244,4 +268,202 @@ test("export CSV du salarié et de tous les salariés", async () => {
   expect(fichiers[0].texte).toContain("14/12/2026;Paul;7:00;en cours;;2:30;2,50;Dérogation;Départ direct chantier;dérogation;;;");
   expect(fichiers[1].texte).toContain("Total décembre 2026;Rémi;");
   expect(fichiers[1].texte).toContain("Total décembre 2026;Paul;");
+});
+
+// ── Absences RH ──────────────────────────────────────────────────────────────
+const TYPES = ["Congés", "Arrêt maladie", "Absence justifiée", "Absence injustifiée"];
+const visible = (t) => boutons().some((b) => b.textContent.trim() === t);
+const jourGrille = (libelle) => Array.from(document.body.querySelectorAll(".pa-jour.pa-clic"))
+  .find((r) => (r.querySelector(".j-date")?.textContent || "").startsWith(libelle));
+const absence = (id, data) => ({ id, data: { type: "absence", debut: "matin", fin: "soir", par: "adm0", creeLe: ts(A("8:00")), ...data } });
+// Congés de Paul du mer. 16 au ven. 18/12, bloqués au planning
+const congesPaul = async () => {
+  mockBase.absences = { s01: [absence("c1", { nature: "conges", du: "2026-12-16", au: "2026-12-18" })] };
+  mockBase.indispos = [{ id: "rh-c1", data: { techNom: "Paul", dateDebut: "2026-12-16", dateFin: "2026-12-18", motif: "Absent" } }];
+  await monter();
+};
+
+test("détail d'un jour sans pointage : les 4 types, puis un seul batch (absence et copie « Absent » au planning)", async () => {
+  await cliquerEl(jourGrille("ven. 11/12"));
+  expect(texte()).toContain("Détail du vendredi 11/12 · Paul");
+  expect(texte()).toContain("Absent ce jour-là ?");
+  TYPES.forEach((t) => expect(visible(t)).toBe(true));
+  expect(texte()).toContain("Visible par toi seul. Au planning, un technicien absent apparaît « Absent », sans le motif.");
+  await cliquer("Arrêt maladie");
+  expect(texte()).toContain("Noter une absence · Paul");
+  expect(texte()).toContain("1 j ouvré : ven. 11/12 (samedis, dimanches et fériés non comptés)");
+  expect(texte()).toContain("Planning : Paul apparaîtra « Absent » le ven. 11/12. L'équipe ne voit jamais le type.");
+  await cliquer("Enregistrer l'absence");
+  expect(mockEcrits).toHaveLength(1);
+  const [abs, copie] = mockEcrits[0].batch;
+  expect(mockEcrits[0].batch).toHaveLength(2);
+  expect(abs.chemin).toMatch(/^pointages\/s01\/absences\/auto\d+$/);
+  expect(abs.data).toEqual({
+    type: "absence", nature: "maladie", du: "2026-12-11", au: "2026-12-11", debut: "matin", fin: "soir", par: admin, creeLe: "serveur",
+  });
+  expect(copie).toEqual({
+    chemin: `indispos/rh-${abs.chemin.split("/").pop()}`,
+    data: { techNom: "Paul", dateDebut: "2026-12-11", dateFin: "2026-12-11", motif: "Absent" },
+  });
+  expect(texte()).toContain("Absence enregistrée : Arrêt maladie · ven. 11/12 (1 j ouvré). Planning : « Absent ».");
+  expect(texte()).toContain("ven. 11/12 (journée) · 1 j ouvré");
+  expect(texte()).toContain("Planning : « Absent »");
+  expect(texte()).toContain("Absences (1)");
+});
+
+test("salarié du bureau : l'absence est notée, sans copie au planning", async () => {
+  await saisir('select[aria-label="Salarié"]', "s02");
+  await cliquerEl(jourGrille("ven. 11/12"));
+  expect(texte()).toContain("Détail du vendredi 11/12 · Rémi");
+  await cliquer("Congés");
+  expect(texte()).not.toContain("apparaîtra « Absent »");
+  await cliquer("Enregistrer l'absence");
+  expect(mockEcrits).toHaveLength(1);
+  expect(mockEcrits[0].batch.map((o) => o.chemin)).toEqual([expect.stringMatching(/^pointages\/s02\/absences\/auto\d+$/)]);
+  expect(mockBase.indispos).toEqual([]);
+  expect(texte()).toContain("Absence enregistrée : Congés · ven. 11/12 (1 j ouvré).");
+});
+
+test("jour avec des pointages : seul le bouton « Noter une absence », qui ouvre les 4 types", async () => {
+  await cliquerEl(ligneDe("Paul"));
+  expect(texte()).toContain("Détail du lundi 14/12 · Paul");
+  expect(visible("Noter une absence")).toBe(true);
+  TYPES.forEach((t) => expect(visible(t)).toBe(false));
+  expect(texte()).not.toContain("Absent ce jour-là ?");
+  await cliquer("Noter une absence");
+  TYPES.forEach((t) => expect(visible(t)).toBe(true));
+  // Un seul formulaire à la fois : les boutons du pointage sont masqués pendant le formulaire d'absence
+  await cliquer("Congés");
+  expect(visible("+ Ajouter un pointage")).toBe(false);
+  expect(visible("Corriger l'heure")).toBe(false);
+  await cliquer("Fermer");
+  expect(visible("+ Ajouter un pointage")).toBe(true);
+});
+
+test("absence justifiée sans « Payée ? » : message, rien n'est écrit", async () => {
+  await cliquerEl(jourGrille("ven. 11/12"));
+  await cliquer("Absence justifiée");
+  expect(texte()).toContain("Événement familial, convocation, enfant malade, congé sans solde… Indique si elle est payée.");
+  await cliquer("Enregistrer l'absence");
+  expect(texte()).toContain("Dis si l'absence justifiée est payée ou non.");
+  expect(mockEcrits).toHaveLength(0);
+  await cliquer("Non, retenue sur salaire");
+  await saisir("#pa-abs-note", " Convocation ");
+  await cliquer("Enregistrer l'absence");
+  expect(mockEcrits[0].batch[0].data).toMatchObject({ nature: "justifiee", payee: false, note: "Convocation" });
+});
+
+test("annuler une absence : motif obligatoire, puis annulation et planning libéré dans un seul batch", async () => {
+  await congesPaul();
+  expect(texte()).toContain("Absences (1)");
+  expect(texte()).toContain("mer. 16/12 → ven. 18/12 · 3 j ouvrés");
+  expect(texte()).toContain("Planning : « Absent »");
+  await cliquer("Annuler");
+  await saisir("#pa-abs-annul", "abcd");
+  await cliquer("Confirmer l'annulation");
+  expect(texte()).toContain("Motif obligatoire : 5 à 300 caractères.");
+  expect(mockEcrits).toHaveLength(0);
+  await saisir("#pa-abs-annul", " saisie en double, AB ");
+  await cliquer("Confirmer l'annulation");
+  expect(mockEcrits).toEqual([{
+    batch: [
+      { chemin: "pointages/s01/absences/annul-c1", data: { type: "annulation", annule: "c1", motif: "saisie en double, AB", par: admin, creeLe: "serveur" } },
+      { chemin: "indispos/rh-c1", supprime: true },
+    ],
+  }]);
+  expect(texte()).toContain("Absence annulée : Congés · mer. 16/12 → ven. 18/12. Elle reste visible, barrée. Planning libéré.");
+  expect(texte()).toContain("Absences (0)");
+  expect(texte()).toContain("Congés · mer. 16/12 → ven. 18/12 annulée");
+  expect(texte()).toContain("Annulée par admin");
+  expect(mockBase.indispos).toEqual([]);
+});
+
+test("corriger une absence : annulation, nouvelle absence (remplace) et copies au planning dans un seul batch", async () => {
+  await congesPaul();
+  await cliquer("Corriger");
+  expect(texte()).toContain("Corriger l'absence « Congés · mer. 16/12 → ven. 18/12 » · Paul");
+  expect(document.body.querySelector("#pa-abs-du").value).toBe("2026-12-16");
+  await saisir("#pa-abs-au", "2026-12-17");
+  await cliquer("Enregistrer la correction");
+  expect(texte()).toContain("Motif obligatoire : 5 à 300 caractères.");
+  await saisir("#pa-abs-motif", "reprise anticipée, AB");
+  await cliquer("Enregistrer la correction");
+  expect(mockEcrits).toHaveLength(1);
+  const [annul, suppr, nouvelle, copie] = mockEcrits[0].batch;
+  expect(mockEcrits[0].batch).toHaveLength(4);
+  expect(annul).toEqual({
+    chemin: "pointages/s01/absences/annul-c1", data: { type: "annulation", annule: "c1", motif: "reprise anticipée, AB", par: admin, creeLe: "serveur" },
+  });
+  expect(suppr).toEqual({ chemin: "indispos/rh-c1", supprime: true });
+  expect(nouvelle.chemin).toMatch(/^pointages\/s01\/absences\/auto\d+$/);
+  expect(nouvelle.data).toEqual({
+    type: "absence", nature: "conges", du: "2026-12-16", au: "2026-12-17", debut: "matin", fin: "soir", par: admin, creeLe: "serveur", remplace: "c1",
+  });
+  expect(copie).toEqual({
+    chemin: `indispos/rh-${nouvelle.chemin.split("/").pop()}`,
+    data: { techNom: "Paul", dateDebut: "2026-12-16", dateFin: "2026-12-17", motif: "Absent" },
+  });
+  expect(texte()).toContain("Correction enregistrée : Congés · mer. 16/12 → ven. 18/12 → Congés · mer. 16/12 → jeu. 17/12.");
+  expect(texte()).toContain("Remplace : Congés · mer. 16/12 → ven. 18/12");
+  expect(texte()).toContain("Remplacée par : Congés · mer. 16/12 → jeu. 17/12");
+});
+
+test("Aujourd'hui : « Absent aujourd'hui » sans le type ; « À vérifier » compte les jours sans pointage ni absence", async () => {
+  mockBase.journaux.s02 = [
+    { id: "r1", data: { type: "entree", nature: "debut", heure: ts(A("8:00", "2026-12-10")), heureTel: ts(A("8:00", "2026-12-10")), jour: "2026-12-10", source: "app", par: "u2", lieu: "depot-kerlys" } },
+    { id: "r2", data: { type: "sortie", nature: "fin", heure: ts(A("12:00", "2026-12-10")), heureTel: ts(A("12:00", "2026-12-10")), jour: "2026-12-10", source: "app", par: "u2" } },
+  ];
+  mockBase.absences = { s02: [absence("c2", { nature: "conges", du: J, au: J })] };
+  await monter();
+  const g = ligneDe("Rémi").textContent;
+  expect(g).toContain("Absent aujourd'hui");
+  expect(g).not.toContain("Congés");
+  expect(g).toContain("—");
+  // ven. 11/12 : ni pointage ni absence (le 10/12 est le 1er pointage)
+  expect(g).toContain("À vérifier (1)");
+  await saisir('select[aria-label="Salarié"]', "s02");
+  expect(texte()).toContain("ven. 11/12Ni pointage ni absence");
+  // Paul a pointé aujourd'hui malgré une absence notée : état normal, badge « absence notée »
+  mockBase.absences.s01 = [absence("c3", { nature: "maladie", du: J, au: J })];
+  await cliquer("↻");
+  expect(ligneDe("Paul").textContent).toContain("En poste depuis 7:00");
+  expect(ligneDe("Paul").textContent).toContain("absence notée");
+  expect(ligneDe("Paul").textContent).not.toContain("Arrêt maladie");
+});
+
+test("bloc Absences : titre, « À venir » ; une lecture refusée n'empêche pas « Aujourd'hui »", async () => {
+  mockBase.absences = {
+    s01: [
+      absence("c1", { nature: "conges", du: "2026-12-16", au: "2026-12-18" }),
+      absence("c9", { nature: "conges", du: "2027-01-04", au: "2027-01-08" }),
+    ],
+  };
+  await monter();
+  expect(texte()).toContain("Absences (1)décembre 2026");
+  expect(texte()).toContain("À venir");
+  expect(texte()).toContain("lun. 4/1 → ven. 8/1 · 5 j ouvrés");
+  expect(texte()).toContain("Visible par toi seul : l'équipe et le salarié ne voient jamais le type.");
+  expect(texte()).toContain("Planning non bloqué");
+  mockBase.refuserAbsences = true;
+  await monter();
+  expect(ligneDe("Paul").textContent).toContain("En poste depuis 7:00");
+  expect(texte()).toContain("Absences illisibles (règles Firestore pas encore publiées ?) : ↻ pour réessayer.");
+});
+
+test("export CSV de tous les salariés : une ligne par absence", async () => {
+  await congesPaul();
+  const fichiers = [];
+  const BlobAvant = global.Blob;
+  global.Blob = class { constructor(parts) { fichiers.push(parts.join("")); } };
+  global.URL.createObjectURL = () => "blob:test";
+  global.URL.revokeObjectURL = () => {};
+  const clic = jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  try {
+    await cliquer("Tous les salariés (CSV)");
+  } finally {
+    global.Blob = BlobAvant;
+    clic.mockRestore();
+  }
+  expect(fichiers[0]).toContain("Absence du 16/12/2026 au 18/12/2026;Paul;;;;;;;;;;Congés · 3 j ouvrés en décembre 2026;;3");
+  expect(fichiers[0]).toContain("16/12/2026;Paul;;;;0:00;0,00;;;;;Congés;;1");
 });
