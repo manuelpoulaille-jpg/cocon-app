@@ -315,6 +315,67 @@ export function analyser(docs, { maintenantMs = null, mineur = false } = {}) {
   return { pointages, periodes, anomalies, enCours, dernier, jours };
 }
 
+// ── Journée de rattachement (carte du salarié et écran admin) ────────────────────
+// Un pointage appartient à la journée de sa période (début, fin, ou fin de journée qui requalifie
+// une pause), sinon à celle de son anomalie, sinon à son propre jour : une fin de nuit après minuit
+// reste avec sa nuit. Un pointage annulé suit celui qui le remplace (correction de l'admin), sinon
+// il garde la journée qu'il aurait sans l'annulation : l'original barré reste avec sa nuit.
+const cacheRattachements = new WeakMap();
+function rattacher(m, { periodes, anomalies }) {
+  periodes.forEach((p) => [p.debut, p.fin, p.requalifiee].forEach((x) => { if (x) m.set(x.id, p.jour); }));
+  anomalies.forEach((a) => { if (!m.has(a.pointage.id)) m.set(a.pointage.id, a.jour); });
+}
+function rattachements(analyse) {
+  if (cacheRattachements.has(analyse)) return cacheRattachements.get(analyse);
+  const m = new Map();
+  rattacher(m, analyse);
+  const remplacant = new Map();
+  analyse.pointages.forEach((q) => { if (typeof q.remplace === "string" && !remplacant.has(q.remplace)) remplacant.set(q.remplace, q); });
+  const sansAnnulation = (p) => {
+    const s = new Map();
+    rattacher(s, construirePeriodes(analyse.pointages.map((x) => (x.id === p.id ? { ...x, annule: false } : x))));
+    return s.has(p.id) ? s.get(p.id) : p.jourRetenu;
+  };
+  const jourAnnule = (p, vus) => {
+    if (m.has(p.id)) return m.get(p.id);
+    const q = remplacant.get(p.id);
+    let jour;
+    if (q && !vus.has(q.id)) {
+      vus.add(q.id);
+      jour = q.annule ? jourAnnule(q, vus) : (m.has(q.id) ? m.get(q.id) : q.jourRetenu);
+    } else {
+      jour = sansAnnulation(p);
+    }
+    m.set(p.id, jour);
+    return jour;
+  };
+  analyse.pointages.forEach((p) => { if (p.annule) jourAnnule(p, new Set([p.id])); });
+  cacheRattachements.set(analyse, m);
+  return m;
+}
+
+// Journée à laquelle appartient un pointage de l'analyse
+export function journeeDe(analyse, p) {
+  const m = rattachements(analyse);
+  return m.has(p.id) ? m.get(p.id) : p.jourRetenu;
+}
+
+// Pointages d'une journée, annulés compris
+export const pointagesJournee = (analyse, jour) => analyse.pointages.filter((p) => journeeDe(analyse, p) === jour);
+
+// Journée en cours : celle de la période ou de la pause en cours (une nuit commencée la veille le
+// reste), sinon aujourd'hui. Une nuit finie après minuit le reste jusqu'à 6 h (fin de la nuit, comme
+// pour une nuit en cours), tant que rien n'est pointé aujourd'hui.
+export function journeeEnCours(analyse, ep, maintenantMs) {
+  const auj = jourMq(maintenantMs);
+  if (ep.etat === "en-poste") return analyse.enCours.jour;
+  if (ep.etat === "en-pause") return ep.periode ? ep.periode.jour : ep.pause.jourRetenu;
+  if (maintenantMs >= debutJourMs(auj) + FIN_NUIT_MS) return auj;
+  const veille = ajouterJours(auj, -1);
+  const nuit = analyse.periodes.some((p) => p.jour === veille && jourMq(p.finMs) === auj);
+  return nuit && pointagesJournee(analyse, auj).length === 0 ? veille : auj;
+}
+
 // Total en minutes des jours compris entre deux dates AAAA-MM-JJ (incluses)
 export function totalMinutes(jours, du, au) {
   let t = 0;

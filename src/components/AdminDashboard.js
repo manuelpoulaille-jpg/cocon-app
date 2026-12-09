@@ -14,6 +14,23 @@ import PrestationsEditor from "./PrestationsEditor";
 
 // Pointage (RH) : chargé seulement à l'ouverture du menu
 const PointageAdmin = lazy(() => import("./PointageAdmin"));
+// Si le fichier du pointage ne se charge pas (nouvelle version en ligne, pas de réseau) ou si
+// l'écran plante, seul ce menu affiche un message : le reste de l'admin reste utilisable. lazy
+// garde l'échec en mémoire : il faut recharger la page.
+class GardePointage extends React.Component {
+  state = { plante: false };
+  static getDerivedStateFromError() { return { plante: true }; }
+  componentDidCatch(e) { console.warn("Pointage admin :", e); }
+  render() {
+    if (!this.state.plante) return this.props.children;
+    return (
+      <div className="ca-empty">
+        Le pointage n'a pas pu se charger : recharge la page.{" "}
+        <button type="button" onClick={() => window.location.reload()} style={{marginLeft:8,padding:"6px 12px",borderRadius:8,border:"0.5px solid #ccc",background:"white",cursor:"pointer"}}>Recharger</button>
+      </div>
+    );
+  }
+}
 
 const TYPES = [
   "Désinsectisation", "Dératisation", "Traitement anti-termites",
@@ -402,7 +419,7 @@ export default function AdminDashboard({ user, onLogout }) {
     if(view==="carburant") return <div style={{flex:1,overflow:"auto"}}><CarburantModule user={user}/></div>;
     if(view==="taches") return <div style={{flex:1,overflow:"auto"}}><TachesModule/></div>;
     if(view==="planning") return <div style={{flex:1,overflow:"auto"}}><PlanningDashboard user={user} isAdmin={true}/></div>;
-    if(view==="pointage") return <div style={{flex:1,overflow:"auto"}}><Suspense fallback={<div className="ca-empty">Chargement…</div>}><PointageAdmin user={user}/></Suspense></div>;
+    if(view==="pointage") return <div style={{flex:1,overflow:"auto"}}><GardePointage><Suspense fallback={<div className="ca-empty">Chargement…</div>}><PointageAdmin user={user}/></Suspense></GardePointage></div>;
     if(view==="devis") return <div style={{flex:1,overflow:"auto"}}><DevisModule onPlanifier={()=>{fetchBons();fetchDevisHome();flashMsg("✅ Bon d'intervention créé depuis le devis !");}}/></div>;
 
     if(view==="new") return(

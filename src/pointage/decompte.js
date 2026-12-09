@@ -3,12 +3,12 @@
 // fait qu'à l'affichage et dans l'export. Les heures au-delà du contrat et les alertes sont
 // indicatives : le cabinet de paie applique sa convention.
 import {
-  MINUTE, HEURE, JOUR, enMs, jourMq, heureMq, instantMq, ajouterJours, ajouterMois, jourSemaine, lundiDe,
+  MINUTE, HEURE, JOUR, enMs, jourMq, heureMq, instantMq, debutJourMs, ajouterJours, ajouterMois, jourSemaine, lundiDe,
   libelleJour, libelleMois, fmtDuree,
 } from "./tempsMq";
 import {
   NATURES, LIEUX, MOTIFS_DEROGATION, analyser, etatPointage, estDebut, libelleLieu, libelleNature, natureDe,
-  segmentsJour, totalMinutes, alerteSemaine, validerLieu, longueur, ferie,
+  segmentsJour, totalMinutes, alerteSemaine, validerLieu, longueur, ferie, pointagesJournee, journeeEnCours,
 } from "./calcul";
 
 export const SALARIE_OK = /^[A-Za-z0-9_-]{1,40}$/;
@@ -66,26 +66,8 @@ export function plageLecture(mois, historique = false) {
 }
 
 // ── Journée d'un salarié ─────────────────────────────────────────────────────
-
-// Pointages d'une journée : ceux de son jour, sauf ceux rattachés à une autre journée (fin d'une
-// nuit après minuit), plus ceux d'après minuit rattachés à elle (même règle que la carte)
-export function pointagesJournee(analyse, jour) {
-  const rattache = new Map();
-  analyse.periodes.forEach((p) => [p.debut, p.fin, p.requalifiee].forEach((x) => { if (x) rattache.set(x.id, p.jour); }));
-  analyse.anomalies.forEach((a) => { if (!rattache.has(a.pointage.id)) rattache.set(a.pointage.id, a.jour); });
-  return analyse.pointages.filter((p) => (rattache.has(p.id) ? rattache.get(p.id) : p.jourRetenu) === jour);
-}
-
-// Journée en cours : celle de la période ou de la pause en cours (une nuit commencée la veille
-// le reste), sinon aujourd'hui ; une nuit finie après minuit le reste tant que rien n'est pointé
-function journeeEnCours(analyse, ep, maintenantMs) {
-  const auj = jourMq(maintenantMs);
-  if (ep.etat === "en-poste") return analyse.enCours.jour;
-  if (ep.etat === "en-pause") return ep.periode ? ep.periode.jour : ep.pause.jourRetenu;
-  const veille = ajouterJours(auj, -1);
-  const nuit = analyse.periodes.some((p) => p.jour === veille && jourMq(p.finMs) === auj);
-  return nuit && pointagesJournee(analyse, auj).length === 0 ? veille : auj;
-}
+// Pointages d'une journée et journée en cours : pointagesJournee et journeeEnCours (calcul.js),
+// les mêmes que la carte du salarié.
 
 export const lieuValide = (p) => !!p && LIEUX.some((l) => l.code === p.lieu);
 
@@ -160,8 +142,9 @@ export function absenceDuJour(indispos, prenom, jour) {
 
 export const BADGES = {
   derogation: "dérogation", declare: "heure déclarée", admin: "ajouté par l'admin", retard: "envoyé en retard", annule: "annulé",
+  nuit: "nuit",
 };
-const ORDRE_BADGES = ["derogation", "declare", "admin", "retard", "annule"];
+const ORDRE_BADGES = ["derogation", "declare", "admin", "retard", "annule", "nuit"];
 
 export const ANOMALIES = {
   "non-close": "pas de fin de journée pointée",
@@ -177,10 +160,65 @@ export const libellePlages = (segments) =>
   segments.map((s) => `${heureMq(s.debutMs)}–${s.enCours ? "en cours" : heureMq(s.finMs)}`).join(" · ");
 const libelleIntervalles = (liste) => liste.map((p) => `${heureMq(p.debutMs)}–${heureMq(p.finMs)}`).join(", ");
 
+// ── Alertes légales de la semaine et de la nuit (§ 4.4, indicatives) ──────────
+
+// Travail de nuit : 21 h – 6 h, marqué (L3122-20) ; pour un mineur, interdit de 22 h à 6 h (16 à
+// 18 ans ; avant 16 ans, dès 20 h : l'âge n'est pas dans la fiche)
+export const NUIT_DEBUT = 21 * HEURE;
+export const NUIT_DEBUT_MINEUR = 22 * HEURE;
+export const NUIT_FIN = 6 * HEURE;
+export function toucheNuit(periode, debutNuit = NUIT_DEBUT) {
+  for (let jour = ajouterJours(jourMq(periode.debutMs), -1); jour <= jourMq(periode.finMs); jour = ajouterJours(jour, 1)) {
+    const a = debutJourMs(jour) + debutNuit;
+    const b = debutJourMs(ajouterJours(jour, 1)) + NUIT_FIN;
+    if (periode.debutMs < b && periode.finMs > a) return true;
+  }
+  return false;
+}
+export const ALERTE_NUIT_MINEUR = "Travail de nuit interdit (mineur, 22 h – 6 h)";
+
+// Repos hebdomadaire (L3132-1 et L3132-2) : pas plus de 6 jours travaillés dans la semaine civile,
+// et un repos de 35 h d'affilée qui touche la semaine ; pour un mineur, 2 jours de repos d'affilée.
+export const REPOS_HEBDO_MS = 35 * HEURE;
+export const ALERTES_REPOS = {
+  septJours: "7 jours travaillés cette semaine",
+  repos35: "Repos hebdomadaire de 35 h non respecté",
+  deuxJours: "Pas 2 jours de repos d'affilée (mineur)",
+};
+// Plus long écart entre deux périodes de travail qui touche [debutMs, finMs[. Avant la 1re période
+// lue et après la dernière, le repos est inconnu : compté sans fin (pas d'alerte).
+export function plusLongRepos(periodes, debutMs, finMs) {
+  let max = 0;
+  let fin = -Infinity;
+  periodes.slice().sort((a, b) => a.debutMs - b.debutMs).forEach((p) => {
+    if (fin < finMs && p.debutMs > debutMs) max = Math.max(max, p.debutMs - fin);
+    fin = Math.max(fin, p.finMs);
+  });
+  return fin < finMs ? Infinity : max;
+}
+// Jour sans aucune période de travail (une nuit qui passe minuit occupe les deux jours)
+const jourDeRepos = (periodes, jour) => {
+  const a = debutJourMs(jour);
+  const b = debutJourMs(ajouterJours(jour, 1));
+  return !periodes.some((p) => p.debutMs < b && p.finMs > a);
+};
+// Alertes de repos d'une semaine finie (lundi AAAA-MM-JJ). joursTravailles : journées avec des heures.
+export function alertesRepos(periodes, lundi, joursTravailles, mineur = false) {
+  if (joursTravailles === 0) return [];
+  if (mineur) {
+    // Paires de jours qui touchent la semaine : du dimanche d'avant au lundi d'après
+    const jours = [-1, 0, 1, 2, 3, 4, 5, 6, 7].map((i) => jourDeRepos(periodes, ajouterJours(lundi, i)));
+    return jours.some((r, i) => i > 0 && r && jours[i - 1]) ? [] : [ALERTES_REPOS.deuxJours];
+  }
+  if (joursTravailles >= 7) return [ALERTES_REPOS.septJours];
+  const repos = plusLongRepos(periodes, debutJourMs(lundi), debutJourMs(ajouterJours(lundi, 7)));
+  return repos < REPOS_HEBDO_MS ? [ALERTES_REPOS.repos35] : [];
+}
+
 // ── Décompte d'un mois ───────────────────────────────────────────────────────
 
 // Une journée de la grille
-function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos, prenom }) {
+function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos, prenom, mineur }) {
   const j = analyse.jours.get(jour) || null;
   const periodes = j ? j.periodes.slice().sort((a, b) => a.debutMs - b.debutMs) : [];
   const segments = segmentsJour(periodes);
@@ -189,6 +227,9 @@ function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos,
   const badges = new Set();
   pointages.forEach((p) => { if (p.annule) badges.add("annule"); else if (p.badge) badges.add(p.badge); });
   if (premiere && premiere.lieu === "derogation") badges.add("derogation");
+  if (periodes.some((p) => toucheNuit(p))) badges.add("nuit");
+  const alertes = j ? [...j.alertes] : [];
+  if (mineur && periodes.some((p) => toucheNuit(p, NUIT_DEBUT_MINEUR))) alertes.push(ALERTE_NUIT_MINEUR);
   // Toutes les interruptions entre deux périodes (pauses et coupures entre deux journées) : la
   // durée vaut fin − début − interruptions
   const interruptions = [];
@@ -211,7 +252,7 @@ function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos,
     derogation: !!premiere && premiere.lieu === "derogation",
     sansLieu: !!premiere && !lieuValide(premiere),
     badges: ORDRE_BADGES.filter((b) => badges.has(b)),
-    alertes: j ? j.alertes : [],
+    alertes,
     anomalies: j ? j.anomalies : [],
     pointages,
     bons: parJourBons.get(jour) || null,
@@ -251,7 +292,7 @@ export function decompteMois({
   const analyse = analyser(docs, { maintenantMs, mineur });
   const { premier, dernier, du, au } = plageMois(mois);
   const auj = maintenantMs != null ? jourMq(maintenantMs) : null;
-  const ctx = { analyse, premier, dernier, auj, parJourBons: bonsParJour(bonsDuSalarie(bons, { prenom, uid })), indispos, prenom };
+  const ctx = { analyse, premier, dernier, auj, parJourBons: bonsParJour(bonsDuSalarie(bons, { prenom, uid })), indispos, prenom, mineur };
   const contrat = (Number(heuresHebdo) > 0 ? Number(heuresHebdo) : CONTRAT_DEFAUT_H) * 60;
 
   // Moyenne des 12 semaines qui finissent avec celle-ci, si elles sont lues et pointées
@@ -273,6 +314,11 @@ export function decompteMois({
     if (!mineur && moyenne != null && moyenne > MOYENNE_MAX_H * 60) {
       alertes.push(`Plus de ${MOYENNE_MAX_H} h de moyenne sur 12 semaines (${fmtDuree(moyenne)})`);
     }
+    const dimanche = ajouterJours(lundi, 6);
+    // Repos hebdomadaire : une fois la semaine finie (le repos peut encore venir)
+    if (auj != null && dimanche < auj) {
+      alertes.push(...alertesRepos(analyse.periodes, lundi, jours.filter((j) => j.minutes > 0).length, mineur));
+    }
     jours.filter((j) => j.dansMois && auj != null && j.jour <= auj).forEach((j) => aVerifier.push(...aVerifierJour(j, auj)));
     if (alertes.length) {
       // Alerte de la semaine : rangée au dernier jour travaillé du mois dans cette semaine
@@ -280,7 +326,13 @@ export function decompteMois({
       const cible = dansMois.filter((j) => j.minutes > 0).pop() || dansMois[0];
       alertes.forEach((a) => aVerifier.push({ jour: cible.jour, code: "alerte", texte: a }));
     }
-    semaines.push({ lundi, dimanche: ajouterJours(lundi, 6), jours, minutes, contratMinutes: contrat, auDela: Math.max(0, minutes - contrat), alertes, moyenne12: moyenne });
+    // Au-delà du contrat : compté dans un seul mois, celui où la semaine finit (son dimanche), pour
+    // qu'une semaine à cheval sur deux mois ne soit pas comptée deux fois (à confirmer avec le cabinet)
+    const compteEn = dimanche.slice(0, 7);
+    semaines.push({
+      lundi, dimanche, jours, minutes, contratMinutes: contrat, auDela: Math.max(0, minutes - contrat), alertes, moyenne12: moyenne,
+      compteEn, compteDansMois: compteEn === mois,
+    });
   }
   const ordre = ["lieu", "anomalie", "retard", "oubli", "alerte", "bons"];
   aVerifier.sort((a, b) => a.jour.localeCompare(b.jour) || ordre.indexOf(a.code) - ordre.indexOf(b.code));
@@ -290,6 +342,7 @@ export function decompteMois({
     mois, premier, dernier, semaines, aVerifier, analyse, heuresHebdo: contrat / 60,
     minutesMois: totalMinutes(analyse.jours, premier, dernier),
     joursTravailles: joursMois.filter((j) => j.minutes > 0).length,
+    auDelaMois: semaines.filter((s) => s.compteDansMois).reduce((t, s) => t + s.auDela, 0),
   };
 }
 
@@ -463,12 +516,13 @@ export function csvMois(liste) {
       const entiere = jours.length < 7 ? " (semaine entière)" : "";
       lignes.push([
         `Total semaine du ${libelleJour(s.lundi)} au ${libelleJour(s.dimanche)}${entiere}`, prenom, "", "", "",
-        hmin(s.minutes), decimal(s.minutes), "", "", "", s.alertes.join(" · "), "", hmin(s.auDela),
+        hmin(s.minutes), decimal(s.minutes), "", "", "", s.alertes.join(" · "), "",
+        s.compteDansMois ? hmin(s.auDela) : `compté en ${libelleMois(s.compteEn)}`,
       ]);
     });
     lignes.push([
       `Total ${libelleMois(d.mois)}`, prenom, "", "", "", hmin(d.minutesMois), decimal(d.minutesMois), "", "", "",
-      joursTravailles(d.joursTravailles), "", "",
+      joursTravailles(d.joursTravailles), "", hmin(d.auDelaMois),
     ]);
   });
   return `﻿${lignes.map((l) => l.map(cellule).join(";")).join("\r\n")}\r\n`;

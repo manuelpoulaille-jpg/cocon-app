@@ -195,7 +195,7 @@ test("J'ai oublié de pointer : les quatre natures, aujourd'hui seulement", asyn
   await saisir('input[type="text"]', "oublié");
   await cliquer("Dépôt Kerlys");
   await cliquer("Enregistrer");
-  expect(texte()).toContain("Cette heure n'est pas encore passée.");
+  expect(texte()).toContain("Cette heure n'est pas encore passée aujourd'hui. Pour hier, préviens le bureau.");
   expect(mockEnvois).toHaveLength(0);
   await saisir('input[type="time"]', "06:40");
   await cliquer("Enregistrer");
@@ -275,8 +275,130 @@ test("fin de journée oubliée la veille : message court, la déclaration ne vis
   await saisir('input[type="time"]', "16:00");
   await saisir('input[type="text"]', "oublié");
   await cliquer("Enregistrer");
-  expect(texte()).toContain("Cette heure n'est pas encore passée.");
+  expect(texte()).toContain("Cette heure n'est pas encore passée aujourd'hui. Pour hier, préviens le bureau.");
   expect(mockEnvois).toHaveLength(1);
+});
+
+test("nuit finie après minuit : affichée jusqu'à 6 h, ensuite la journée repart de zéro", async () => {
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("12:00");
+  await cliquer("Fin de journée");
+  await cliquer("Oui");
+  aHeure("20:00");
+  await cliquer("Début de journée");
+  await cliquer("Oui");
+  aHeure("4:10", "2026-12-15");
+  await cliquer("Fin de journée");
+  await cliquer("Oui");
+  expect(texte()).toContain("Journée du lun. 14/12 terminée à 4:10");
+  aHeure("5:30", "2026-12-15");
+  await cliquer("↻");
+  expect(texte()).toContain("Journée du lun. 14/12 : 13 h 10");
+
+  // Après 6 h : rien de la veille à l'écran, et sa nuit ne se complète plus
+  aHeure("15:00", "2026-12-15");
+  await cliquer("↻");
+  expect(texte()).toContain("Pas encore commencé aujourd'hui");
+  expect(texte()).toContain("Aujourd'hui : 0 min");
+  expect(texte()).toContain("Aucun pointage.");
+  ["20:00", "4:10", "13 h 10", "Il manque"].forEach((t) => expect(texte()).not.toContain(t));
+  await cliquer("J'ai oublié de pointer");
+  expect(texte()).toContain("Pour aujourd'hui seulement.");
+  await cliquer("○ Pause");
+  await saisir('input[type="time"]', "21:00");
+  await saisir('input[type="text"]', "oublié");
+  expect(texte()).not.toContain("Heure du lundi 14/12.");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Cette heure n'est pas encore passée aujourd'hui. Pour hier, préviens le bureau.");
+  expect(mockEnvois).toHaveLength(4);
+});
+
+test("nouveau début avant 6 h après une nuit : la journée d'aujourd'hui commence, son message reste", async () => {
+  aHeure("20:00");
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("2:00", "2026-12-15");
+  await cliquer("Fin de journée");
+  await cliquer("Oui");
+  expect(texte()).toContain("C'est noté : fin de journée à 2:00.");
+  aHeure("5:00", "2026-12-15");
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Dillon 3000");
+  await cliquer("Oui");
+  expect(texte()).toContain("C'est noté : début de journée à 5:00 (Dépôt Dillon 3000).");
+  expect(texte()).toContain("Aujourd'hui : 0 min");
+  expect(texte()).not.toContain("20:00");
+});
+
+test("après une nuit, avant 6 h : un refus de l'après-midi de la veille n'est plus déclarable", async () => {
+  await monter((sid) => window.localStorage.setItem(`pointage-refus-${sid}`, JSON.stringify([
+    { id: "r-aprem", source: "app", type: "sortie", nature: "fin", heureTelMs: instantMq(J, "16:00"), jour: J },
+  ])));
+  aHeure("20:00");
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("3:00", "2026-12-15");
+  await cliquer("Pause");
+  await cliquer("Oui");
+  aHeure("4:00", "2026-12-15");
+  await cliquer("↻");
+  expect(texte()).toContain("Journée du lun. 14/12");
+  expect(texte()).toContain("Un pointage du lundi 14/12 n'est pas passé : préviens le bureau.");
+  expect(bouton("Déclarer l'heure")).toBeUndefined();
+});
+
+test("une heure d'après minuit qui compléterait la veille est refusée : préviens le bureau", async () => {
+  aHeure("18:00");
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("22:00");
+  await cliquer("Pause");
+  await cliquer("Oui");
+  aHeure("7:00", "2026-12-15");
+  await cliquer("↻");
+  expect(texte()).toContain("Il manque une fin de pause le lundi 14/12 : préviens le bureau.");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Fin de journée");
+  await saisir('input[type="time"]', "04:00");
+  await saisir('input[type="text"]', "oublié");
+  expect(texte()).not.toContain("Ta pause de 22:00");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Ce pointage compléterait ta journée du lundi 14/12 : préviens le bureau.");
+  await cliquer("○ Fin de pause");
+  await saisir('input[type="time"]', "00:30");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Ce pointage compléterait ta journée du lundi 14/12 : préviens le bureau.");
+  expect(mockEnvois).toHaveLength(2);
+  expect(texte()).toContain("Aujourd'hui : 0 min");
+});
+
+test("nuit en cours : une heure de la veille d'avant la nuit n'est pas prise pour elle", async () => {
+  aHeure("21:00");
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("2:00", "2026-12-15");
+  await cliquer("↻");
+  expect(texte()).toContain("En poste depuis lun. 14/12 21:00");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Pause");
+  await saisir('input[type="time"]', "03:00");   // faute de frappe : pas encore passé, et 18 h avant la nuit
+  await saisir('input[type="text"]', "oublié");
+  expect(texte()).not.toContain("Heure du lundi 14/12.");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Cette heure n'est pas encore passée.");
+  expect(texte()).not.toContain("Pour hier");
+  expect(mockEnvois).toHaveLength(1);
+  await saisir('input[type="time"]', "23:00");
+  expect(texte()).toContain("Heure du lundi 14/12.");
+  await cliquer("Enregistrer");
+  expect(mockEnvois[1]).toMatchObject({ type: "sortie", nature: "pause", source: "oubli", jour: J, heure: { ms: instantMq(J, "23:00") } });
+  expect(texte()).toContain("Heure déclarée : pause à 23:00 (lundi 14/12).");
 });
 
 test("nuit commencée la veille : c'est la journée en cours, affichée et déclarable", async () => {

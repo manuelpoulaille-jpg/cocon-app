@@ -24,13 +24,16 @@ import PointageCarte from "./PointageCarte";
 
 // ── Lectures, gardées tant que l'app reste ouverte (l'écran est démonté quand on change de menu) ──
 // Le journal n'est jamais modifié : une relecture n'apporte que des pointages nouveaux.
-const cache = { uid: null, journaux: new Map(), premiers: new Map(), bons: new Map() };
+// bons : un seul exemplaire par bon (id → bon), la lecture la plus récente l'emporte ; moisBons :
+// mois dont les bons ont été lus
+const cache = { uid: null, journaux: new Map(), premiers: new Map(), bons: new Map(), moisBons: new Set() };
 function cachePour(uid) {
   if (cache.uid !== uid) {
     cache.uid = uid;
     cache.journaux.clear();
     cache.premiers.clear();
     cache.bons.clear();
+    cache.moisBons.clear();
   }
 }
 // Plage gardée d'un seul tenant : étendue seulement si la nouvelle la touche
@@ -60,20 +63,22 @@ async function lirePremier(sid) {
   const j = s.docs.length ? s.docs[0].data().jour : null;
   cache.premiers.set(sid, typeof j === "string" ? j : null);
 }
-// Bons des semaines du mois, un jour de marge (rapprochement indicatif : rien n'y est écrit)
+// Bons des semaines du mois, un jour de marge (rapprochement indicatif : rien n'y est écrit).
+// La plage relue remplace tout ce que le cache avait dans cette plage : un bon modifié prend sa
+// dernière version, un bon supprimé ou déplacé ailleurs disparaît.
 async function lireBons(mois) {
   const { du, au } = plageMois(mois);
-  const s = await getDocs(query(collection(db, "bons"),
-    where("datePrevue", ">=", ajouterJours(du, -1)), where("datePrevue", "<=", ajouterJours(au, 1))));
-  cache.bons.set(mois, s.docs.map((d) => ({ id: d.id, ...d.data() })));
+  const [a, b] = [ajouterJours(du, -1), ajouterJours(au, 1)];
+  const s = await getDocs(query(collection(db, "bons"), where("datePrevue", ">=", a), where("datePrevue", "<=", b)));
+  cache.bons.forEach((x, id) => { if (typeof x.datePrevue === "string" && x.datePrevue >= a && x.datePrevue <= b) cache.bons.delete(id); });
+  s.docs.forEach((d) => cache.bons.set(d.id, { id: d.id, ...d.data() }));
+  cache.moisBons.add(mois);
 }
 // Copie figée du cache pour le rendu
 function photo() {
   const journaux = new Map();
   cache.journaux.forEach((c, sid) => journaux.set(sid, { du: c.du, docs: [...c.docs.values()] }));
-  const bons = new Map();
-  [...cache.bons.values()].flat().forEach((b) => bons.set(b.id, b));
-  return { journaux, premiers: new Map(cache.premiers), bons: [...bons.values()] };
+  return { journaux, premiers: new Map(cache.premiers), bons: [...cache.bons.values()] };
 }
 
 function calculer(s, mois, src, maintenantMs, indispos) {
@@ -138,6 +143,7 @@ const CSS = `
 .pa-b-admin{background:#e3edfb;color:#2E6FD8;border:0.5px solid #b5cdf3}
 .pa-b-retard{background:#fff4cc;color:#8a6d00;border:0.5px solid #ecd77a}
 .pa-b-annule{background:#eee;color:#777;text-decoration:line-through}
+.pa-b-nuit{background:#e6e8f2;color:#33406b;border:0.5px solid #c3c8de}
 .pa-b-sanslieu,.pa-b-alerte{background:#fdecea;color:#c0392b;border:0.5px solid #f5b7b1}
 .pa-pied{padding:8px 14px;font-size:12px;background:#faf7f2;display:flex;flex-wrap:wrap;gap:4px 16px;align-items:baseline}
 .pa-ver{display:flex;gap:10px;align-items:baseline;width:100%;text-align:left;background:white;border:none;border-bottom:0.5px solid #f0ede8;padding:8px 14px;cursor:pointer;font-size:12px;color:#1a1a1a;font-family:inherit}
@@ -248,7 +254,7 @@ export default function PointageAdmin({ user }) {
     Promise.all([
       couvrir(sidChoisi, p.du, p.au),
       cache.premiers.has(sidChoisi) ? null : lirePremier(sidChoisi),
-      cache.bons.has(mois) ? null : lireBons(mois),
+      cache.moisBons.has(mois) ? null : lireBons(mois),
     ])
       .then(() => { if (!fini) { setEtatDecompte("ok"); maj(); } })
       .catch((e) => { console.warn("Pointage admin : décompte illisible", e); if (!fini) setEtatDecompte("erreur"); });
@@ -325,7 +331,7 @@ export default function PointageAdmin({ user }) {
       const p = plageLecture(mois, true);
       const valides = base.salaries.filter((s) => s.valide);
       await Promise.all([
-        cache.bons.has(mois) ? null : lireBons(mois),
+        cache.moisBons.has(mois) ? null : lireBons(mois),
         ...valides.map(async (s) => { await couvrir(s.sid, p.du, p.au); if (!cache.premiers.has(s.sid)) await lirePremier(s.sid); }),
       ]);
       const src = photo();
@@ -454,7 +460,9 @@ function Decompte({ s, d, chargement, onJour }) {
           {s.mineur && <> · <b>mineur</b> (seuils plus stricts)</>}
           {chargement && <span className="pa-gris pa-petit"> · chargement…</span>}
         </div>
-        <div className="pa-gris pa-petit">Heures au-delà du contrat, alertes et colonne « bons » : indicatif. Le cabinet de paie décide.</div>
+        <div className="pa-gris pa-petit">
+          Heures au-delà du contrat, alertes et colonne « bons » : indicatif. Le cabinet de paie décide. Une semaine à cheval sur deux mois compte dans le mois de son dimanche.
+        </div>
       </div>
 
       <div style={{ borderTop: "0.5px solid #e8e5e0" }}>
@@ -492,7 +500,10 @@ function Semaine({ sem, onJour }) {
       {sem.jours.map((j) => <LigneJour key={j.jour} j={j} onJour={onJour} />)}
       <div className="pa-pied">
         <span>Total{entiere ? " (semaine entière)" : ""} : <b>{fmtDuree(sem.minutes)}</b></span>
-        <span>Au-delà de {sem.contratMinutes / 60} h : <b>{fmtDuree(sem.auDela)}</b> <span className="pa-gris">(indicatif)</span></span>
+        <span>
+          Au-delà de {sem.contratMinutes / 60} h : <b>{fmtDuree(sem.auDela)}</b>{" "}
+          <span className="pa-gris">({sem.compteDansMois ? "indicatif" : `indicatif, compté en ${libelleMois(sem.compteEn)}`})</span>
+        </span>
         {sem.moyenne12 != null && <span className="pa-gris">Moyenne sur 12 semaines : {fmtDuree(sem.moyenne12)}</span>}
         {sem.alertes.map((a) => <span key={a} className="pa-rouge" style={{ fontSize: 12, fontWeight: 600 }}>{a}</span>)}
       </div>

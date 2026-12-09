@@ -8,7 +8,7 @@ import {
 import {
   LIEUX, DEPOTS, MOTIFS_DEROGATION, TEXTE_MAX, NATURES, ORDRE_NATURES, longueur, validerLieu, libelleLieu,
   natureDe, libelleNature, estDebut, depuisFile, fusionner, analyser, etatPointage, boutonsActifs, finRequalifiee,
-  oublisRecents,
+  oublisRecents, journeeDe, journeeEnCours, pointagesJournee, segmentsJour,
 } from "../pointage/calcul";
 import {
   abonner, ajouterFile, envoyer, garderJournal, lireCache, lireFile, lireJournal, lireRefus, nouvelId, retirerRefus,
@@ -70,34 +70,16 @@ const ANOMALIE = {
 };
 const nom = (p) => `${maj1(libelleNature(p))} ${heureMq(p.ms)}`;
 
-// Pointages d'une journée : ceux de son jour, sauf ceux rattachés à une autre journée (fin d'une
-// nuit après minuit), plus ceux d'après minuit rattachés à elle (nuit commencée la veille)
-function pointagesJournee(analyse, jour) {
-  const rattache = new Map();
-  analyse.periodes.forEach((p) => [p.debut, p.fin, p.requalifiee].forEach((x) => { if (x) rattache.set(x.id, p.jour); }));
-  analyse.anomalies.forEach((a) => { if (!rattache.has(a.pointage.id)) rattache.set(a.pointage.id, a.jour); });
-  return analyse.pointages.filter((p) => (rattache.has(p.id) ? rattache.get(p.id) : p.jourRetenu) === jour);
-}
-
-// Journée en cours : celle de la période ou de la pause en cours (une nuit commencée la veille
-// reste la journée en cours), sinon aujourd'hui. Une nuit finie après minuit le reste tant que
-// rien n'est pointé aujourd'hui.
-function journeeEnCours(analyse, ep, maintenant) {
-  const auj = jourMq(maintenant);
-  if (ep.etat === "en-poste") return analyse.enCours.jour;
-  if (ep.etat === "en-pause") return ep.periode ? ep.periode.jour : ep.pause.jourRetenu;
-  const veille = ajouterJours(auj, -1);
-  const nuit = analyse.periodes.some((p) => p.jour === veille && jourMq(p.finMs) === auj);
-  return nuit && pointagesJournee(analyse, auj).length === 0 ? veille : auj;
-}
-
-// Heure HH:MM déclarée → instant. Pas de choix du jour : aujourd'hui ; pendant une journée
-// commencée la veille (jour), la veille si cette heure n'est pas encore passée aujourd'hui.
-function instantDeclare(heure, jour, nowMs) {
+// Heure HH:MM déclarée → instant. Pas de choix du jour : aujourd'hui. Pendant une nuit commencée
+// la veille (jour), la veille si l'heure n'est pas encore passée aujourd'hui et tombe dans cette
+// nuit (au plus 1 h avant son début, pour un début pointé en retard) ; sinon l'heure d'aujourd'hui,
+// refusée ensuite (« pas encore passée »).
+function instantDeclare(heure, jour, nowMs, debutNuitMs) {
   const auj = jourMq(nowMs);
   const ms = instantMq(auj, heure);
-  if (ms == null || jour === auj || ms <= nowMs) return ms;
-  return instantMq(jour, heure);
+  if (ms == null || jour === auj || ms <= nowMs || debutNuitMs == null) return ms;
+  const v = instantMq(jour, heure);
+  return v >= debutNuitMs - HEURE ? v : ms;
 }
 
 // Précisions d'un pointage dans la liste du jour : lieu, journée arrêtée, badge, attente, annulation
@@ -260,7 +242,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const [action, setAction] = useState(null);       // { nature } : confirmation en cours
   const [choix, setChoix] = useState(LIEU_VIDE);
   const [erreur, setErreur] = useState("");
-  const [info, setInfo] = useState("");
+  const [info, setInfo] = useState(null);         // { texte, id } : « C'est noté… » du dernier pointage
   const [declaration, setDeclaration] = useState(null);
   const [ecartHorloge, setEcartHorloge] = useState(null);   // minutes, positif : le téléphone avance
   const [absent, setAbsent] = useState({ jour: null, valeur: null });   // absence dans indispos, pour ce jour-là
@@ -289,7 +271,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       setFile(lireFile(sid));
       setRefus(lireRefus(sid));
       if (evt === "confirme" && item) { setConfirmes(lireCache(sid, uid).confirmes); charger(); }
-      if (evt === "refus" && item) setInfo("");
+      if (evt === "refus" && item) setInfo(null);
     });
     const enLigne = () => { verifierFile(db, sid, uid); charger(); };
     window.addEventListener("online", enLigne);
@@ -330,12 +312,14 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const analyse = useMemo(() => analyser(docs, { maintenantMs: maintenant, mineur }), [docs, maintenant, mineur]);
 
   const auj = jourMq(maintenant);
-  // « C'est noté… » de la veille : effacé au changement de jour (app restée ouverte la nuit)
-  useEffect(() => { setInfo(""); }, [auj]);
   const ep = etatPointage(analyse, maintenant);
   const actifs = boutonsActifs(ep.etat);
   // Journée en cours : la seule que le salarié voit (aujourd'hui, ou une nuit commencée la veille)
   const jc = journeeEnCours(analyse, ep, maintenant);
+  // « C'est noté… » : affiché tant que son pointage appartient à la journée en cours (effacé après
+  // minuit si l'app reste ouverte, ou à 6 h après une nuit)
+  const pointageInfo = info ? analyse.pointages.find((p) => p.id === info.id) : null;
+  const texteInfo = pointageInfo && journeeDe(analyse, pointageInfo) === jc ? info.texte : "";
   const jourJc = analyse.jours.get(jc) || null;
   const pointagesJc = pointagesJournee(analyse, jc);
   const anomaliesJc = analyse.anomalies.filter((a) => a.jour === jc);
@@ -387,7 +371,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     setAction({ nature });
     setChoix(LIEU_VIDE);
     setErreur("");
-    setInfo("");
+    setInfo(null);
     setDeclaration(null);
   };
 
@@ -407,15 +391,15 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     envoyer(db, sid, uid, item);
     setAction(null);
     setMaintenant(t);
-    setInfo(finPause != null
+    setInfo({ id: item.id, texte: finPause != null
       ? `C'est noté : journée terminée à ${heureMq(finPause)}, au début de ta pause.`
-      : `C'est noté : ${NATURES[nature].label.toLowerCase()} à ${heureMq(t)}${champs.lieu ? ` (${libelleLieu(champs)})` : ""}.`);
+      : `C'est noté : ${NATURES[nature].label.toLowerCase()} à ${heureMq(t)}${champs.lieu ? ` (${libelleLieu(champs)})` : ""}.` });
   };
 
   const ouvrirDeclaration = (init = {}) => {
     setMaintenant(Date.now());
     setAction(null);
-    setInfo("");
+    setInfo(null);
     setErreur("");
     setDeclaration({ nature: null, heure: "", motif: "", choix: LIEU_VIDE, depuisRefus: null, ...init });
   };
@@ -423,16 +407,33 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   // Heure du serveur (estimée) : les règles refusent une déclaration de plus de 24 h
   const nowServeur = maintenant - corrHorloge;
   const aujServeur = jourMq(nowServeur);
-  // Pointage (refusé) qu'on peut encore déclarer : dans la journée en cours et dans les 24 h
-  const declarable = (ms) => Number.isFinite(ms) && ms >= nowServeur - DECLARATION_MAX_MS && [aujServeur, jc].includes(jourMq(ms));
-
+  // Nuit commencée la veille : début du dernier segment de la journée en cours (une heure de la
+  // veille d'avant n'est pas prise pour cette nuit)
+  const segmentsJc = jourJc ? segmentsJour(jourJc.periodes) : [];
+  const debutNuit = segmentsJc.length ? segmentsJc[segmentsJc.length - 1].debutMs : null;
+  // Pointage (refusé) qu'on peut encore déclarer, dans les 24 h : aujourd'hui, ou la nuit en cours
+  // commencée la veille (les mêmes heures que la déclaration accepte)
+  const declarable = (ms) => Number.isFinite(ms) && ms >= nowServeur - DECLARATION_MAX_MS && (jourMq(ms) === aujServeur
+    || (jourMq(ms) === jc && debutNuit != null && ms >= debutNuit - HEURE));
   // Déclaration d'un début de journée : lieu demandé s'il n'y a pas de début plus tôt ce jour-là
-  const msDecl = declaration ? instantDeclare(declaration.heure, jc, nowServeur) : null;
+  const msDecl = declaration ? instantDeclare(declaration.heure, jc, nowServeur, debutNuit) : null;
   const jourDecl = declaration ? analyse.jours.get(jourMq(msDecl ?? nowServeur)) : null;
   const premiereDecl = !!declaration && declaration.nature === "debut" &&
     !(jourDecl && jourDecl.pointages.some((p) => estDebut(p) && (msDecl == null || p.ms < msDecl)));
+  // Journée que compléterait le pointage déclaré (même calcul que l'affichage) : seulement la journée
+  // en cours ou aujourd'hui. Une heure d'après minuit qui ferait la fin d'une pause ou d'une journée
+  // de la veille est refusée : les jours passés, c'est le bureau qui corrige.
+  let jourEssai = null;
+  if (declaration && NATURES[declaration.nature] && msDecl != null) {
+    const essai = { id: "essai-declaration", type: NATURES[declaration.nature].type, nature: declaration.nature, source: "oubli", heureMs: msDecl };
+    const a = analyser([...docs, essai], { maintenantMs: maintenant, mineur });
+    const p = a.pointages.find((x) => x.id === essai.id);
+    jourEssai = p ? journeeDe(a, p) : null;
+  }
+  const autreJournee = jourEssai != null && jourEssai !== jc && jourEssai !== aujServeur;
   // Fin de journée déclarée après une pause sans fin de pause : la journée s'arrêtera au début de la pause
-  const finPauseDecl = declaration && declaration.nature === "fin" && msDecl != null ? finRequalifiee(docs, msDecl, maintenant) : null;
+  const finPauseDecl = declaration && declaration.nature === "fin" && msDecl != null && !autreJournee
+    ? finRequalifiee(docs, msDecl, maintenant) : null;
 
   const declarer = () => {
     const v = declaration;
@@ -441,8 +442,12 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     const motif = (v.motif || "").trim();
     if (!NATURES[v.nature]) { setErreur("Choisis ce que tu as oublié de pointer."); return; }
     if (msDecl == null) { setErreur("Indique l'heure."); return; }
-    if (msDecl > tServeur - MINUTE) { setErreur("Cette heure n'est pas encore passée."); return; }
+    if (msDecl > tServeur - MINUTE) {
+      setErreur(jc === aujServeur ? "Cette heure n'est pas encore passée aujourd'hui. Pour hier, préviens le bureau." : "Cette heure n'est pas encore passée.");
+      return;
+    }
     if (msDecl < tServeur - DECLARATION_MAX_MS) { setErreur("Trop ancien pour être déclaré ici : préviens le bureau."); return; }
+    if (autreJournee) { setErreur(`Ce pointage compléterait ta journée du ${libelleJourLong(jourEssai)} : préviens le bureau.`); return; }
     if (longueur(motif) < 3 || longueur(motif) > 300) { setErreur("Explique en quelques mots pourquoi tu n'as pas pointé (3 à 300 caractères)."); return; }
     let champs = {};
     if (premiereDecl) {
@@ -458,9 +463,9 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     setDeclaration(null);
     setErreur("");
     setMaintenant(t);
-    setInfo(finPauseDecl != null
+    setInfo({ id: item.id, texte: finPauseDecl != null
       ? `Heure déclarée : journée arrêtée à ${heureMq(finPauseDecl)}, au début de ta pause.`
-      : `Heure déclarée : ${NATURES[v.nature].label.toLowerCase()} à ${heureMq(msDecl)}${item.jour !== jourMq(tServeur) ? ` (${libelleJourLong(item.jour)})` : ""}.`);
+      : `Heure déclarée : ${NATURES[v.nature].label.toLowerCase()} à ${heureMq(msDecl)}${item.jour !== jourMq(tServeur) ? ` (${libelleJourLong(item.jour)})` : ""}.` });
   };
 
   const hAction = heureMq(maintenant);
@@ -519,7 +524,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
         </div>
       )}
 
-      {info && <p style={{ fontSize: 12, color: C.vertFonce, margin: "4px 0" }}>{info}</p>}
+      {texteInfo && <p style={{ fontSize: 12, color: C.vertFonce, margin: "4px 0" }}>{texteInfo}</p>}
 
       {pret && <Journee titre={jc === auj ? "Aujourd'hui" : `Journée du ${libelleJour(jc)}`} j={jourJc} pointages={pointagesJc} anomalies={anomaliesJc} />}
 

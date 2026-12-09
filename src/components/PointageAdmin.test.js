@@ -206,6 +206,23 @@ test("ajouter un pointage : document admin, badge, état mis à jour", async () 
   expect(ligneDe("Paul").textContent).toContain("Journée terminée à 9:00");
 });
 
+test("bons relus : la lecture la plus récente l'emporte, même après un autre mois", async () => {
+  mockBase.bons = [{ id: "b1", data: { techNom: "Paul", datePrevue: J } }];
+  await cliquer("↻");
+  await cliquerEl(document.body.querySelector('[aria-label="Mois précédent"]'));
+  await cliquerEl(document.body.querySelector('[aria-label="Mois suivant"]'));
+  expect(texte()).toContain("1 bon prévu");
+  // Paul arrive sur son bon, puis ↻ : la copie lue avec novembre ne masque plus la nouvelle
+  mockBase.bons = [{ id: "b1", data: { techNom: "Paul", datePrevue: J, heureArrivee: ts(A("8:00")) } }];
+  await cliquer("↻");
+  expect(texte()).toContain("8:00 → pas clôturé");
+  expect(texte()).not.toContain("1 bon prévu");
+  // Bon supprimé : il disparaît à la relecture
+  mockBase.bons = [];
+  await cliquer("↻");
+  expect(texte()).not.toContain("8:00 → pas clôturé");
+});
+
 test("export CSV du salarié et de tous les salariés", async () => {
   const fichiers = [];
   const BlobAvant = global.Blob;
