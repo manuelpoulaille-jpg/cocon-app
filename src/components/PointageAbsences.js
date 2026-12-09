@@ -59,7 +59,9 @@ export function LigneAbsence({ ctx, a, plage = null, partie = "", boutons = true
     );
   }
   const jours = joursOuvresAbsence(a);
-  const dansMois = plage && (a.du < plage.premier || a.au > plage.dernier) ? joursOuvresAbsence(a, plage.premier, plage.dernier) : null;
+  // Absence qui déborde du mois affiché : ses jours dans le mois (pas pour « À venir »)
+  const deborde = plage && a.du <= plage.dernier && a.au >= plage.premier && (a.du < plage.premier || a.au > plage.dernier);
+  const dansMois = deborde ? joursOuvresAbsence(a, plage.premier, plage.dernier) : null;
   const origine = a.remplace ? ctx.toutes.find((x) => x.id === a.remplace) : null;
   const details = [`Noté par ${qui(a.par)} le ${horodatage(a.creeLeMs)}`];
   if (a.nature === "justifiee" && typeof a.payee === "boolean") details.push(a.payee ? "payée" : "non payée");

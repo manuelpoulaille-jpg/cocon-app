@@ -441,7 +441,7 @@ test("bloc Absences : titre, « À venir » ; une lecture refusée n'empêche pa
   await monter();
   expect(texte()).toContain("Absences (1)décembre 2026");
   expect(texte()).toContain("À venir");
-  expect(texte()).toContain("lun. 4/1 → ven. 8/1 · 5 j ouvrés");
+  expect(texte()).toContain("lun. 4/1 → ven. 8/1 · 5 j ouvrésNoté par");
   expect(texte()).toContain("Visible par toi seul : l'équipe et le salarié ne voient jamais le type.");
   expect(texte()).toContain("Planning non bloqué");
   mockBase.refuserAbsences = true;
@@ -466,4 +466,14 @@ test("export CSV de tous les salariés : une ligne par absence", async () => {
   }
   expect(fichiers[0]).toContain("Absence du 16/12/2026 au 18/12/2026;Paul;;;;;;;;;;Congés · 3 j ouvrés en décembre 2026;;3");
   expect(fichiers[0]).toContain("16/12/2026;Paul;;;;0:00;0,00;;;;;Congés;;1");
+});
+
+test("absence à cheval sur deux mois : ses jours ouvrés, dont ceux du mois affiché ; badges dans la grille", async () => {
+  mockBase.absences = { s01: [absence("c5", { nature: "conges", du: "2026-12-28", au: "2027-01-08" })] };
+  await monter();
+  expect(texte()).toContain("lun. 28/12 → ven. 8/1 · 9 j ouvrés (dont 4 j en décembre)");
+  const l = jourGrille("lun. 28/12");
+  expect(l.className).toContain(" abs");
+  expect(l.querySelector(".pa-b-conges").textContent).toBe("Congés");
+  expect(texte()).toContain("Absences : Congés 4 j (jours ouvrés)");
 });
