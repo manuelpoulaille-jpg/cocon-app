@@ -1,0 +1,223 @@
+import {
+  enMs, jourMq, heureMq, instantMq, ajouterJours, ajouterMois, lundiDe, jourSemaine,
+  libelleJour, libelleJourLong, libelleMois, fmtDuree, MINUTE,
+} from "./tempsMq";
+import {
+  validerLieu, libelleLieu, heureRetenue, fusionner, depuisFile, analyser, prochaineAction,
+  oublisRecents, totalMinutes, alerteSemaine, ventilerSemaine, paques, ferie, plusLongBloc,
+} from "./calcul";
+
+let n = 0;
+// Pointage direct reçu par le serveur, téléphone à l'heure (5 s d'écart)
+const app = (type, jour, hhmm, extra = {}) => {
+  const ms = instantMq(jour, hhmm);
+  return { id: `p${++n}`, type, source: "app", heureMs: ms, heureTelMs: ms - 5000, jour, ...extra };
+};
+const J = "2026-12-14"; // lundi
+const A = (jour, hhmm) => instantMq(jour, hhmm);
+
+describe("heure de Martinique (UTC-4)", () => {
+  test("20:00 en Martinique = 00:00 UTC le lendemain, rangé au bon jour", () => {
+    expect(jourMq(Date.UTC(2026, 11, 15, 0, 0))).toBe("2026-12-14");
+    expect(jourMq(Date.UTC(2026, 11, 15, 3, 59))).toBe("2026-12-14");
+    expect(jourMq(Date.UTC(2026, 11, 15, 4, 0))).toBe("2026-12-15");
+    expect(instantMq("2026-12-14", "20:00")).toBe(Date.UTC(2026, 11, 15, 0, 0));
+    expect(instantMq("2026-12-14", "25:00")).toBeNull();
+  });
+  test("affichage des heures et des jours", () => {
+    expect(heureMq(Date.UTC(2026, 11, 14, 11, 42))).toBe("7:42");
+    expect(libelleJour("2026-12-07")).toBe("lun. 7/12");
+    expect(libelleJourLong("2026-12-08")).toBe("mardi 8/12");
+    expect(libelleMois("2026-12")).toBe("décembre 2026");
+  });
+  test("semaines, jours et mois", () => {
+    expect(lundiDe("2026-12-09")).toBe("2026-12-07");
+    expect(lundiDe("2026-12-13")).toBe("2026-12-07");
+    expect(lundiDe("2026-12-14")).toBe("2026-12-14");
+    expect(jourSemaine("2026-12-13")).toBe(6);
+    expect(ajouterJours("2026-12-31", 1)).toBe("2027-01-01");
+    expect(ajouterMois("2026-12", 1)).toBe("2027-01");
+    expect(ajouterMois("2027-01", -1)).toBe("2026-12");
+  });
+  test("durées arrondies seulement à l'affichage", () => {
+    expect(fmtDuree(275)).toBe("4 h 35");
+    expect(fmtDuree(420)).toBe("7 h");
+    expect(fmtDuree(45)).toBe("45 min");
+    expect(fmtDuree(473.4)).toBe("7 h 53");
+  });
+  test("conversion des instants", () => {
+    expect(enMs({ toMillis: () => 5 })).toBe(5);
+    expect(enMs({ seconds: 2, nanoseconds: 5e6 })).toBe(2005);
+    expect(enMs(null)).toBeNull();
+  });
+});
+
+describe("lieu de la 1re prise de poste", () => {
+  test("un lieu est obligatoire", () => {
+    expect(validerLieu({}).ok).toBe(false);
+    expect(validerLieu({ lieu: "chantier" }).ok).toBe(false);
+  });
+  test("dépôt : seul le lieu est écrit", () => {
+    expect(validerLieu({ lieu: "depot-eucharis", motifDerogation: "cfa" })).toEqual({ ok: true, champs: { lieu: "depot-eucharis" } });
+  });
+  test("dérogation : motif obligatoire, dans la liste", () => {
+    expect(validerLieu({ lieu: "derogation" }).ok).toBe(false);
+    expect(validerLieu({ lieu: "derogation", motifDerogation: "plage" }).ok).toBe(false);
+    expect(validerLieu({ lieu: "derogation", motifDerogation: "fournisseur", motifDerogationTexte: "x" }))
+      .toEqual({ ok: true, champs: { lieu: "derogation", motifDerogation: "fournisseur" } });
+  });
+  test("motif « Autre » : texte de 3 à 200 caractères, sans espaces autour", () => {
+    expect(validerLieu({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "  ab " }).ok).toBe(false);
+    expect(validerLieu({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "a".repeat(201) }).ok).toBe(false);
+    expect(validerLieu({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: " rdv banque " }).champs)
+      .toEqual({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "rdv banque" });
+  });
+  test("libellés", () => {
+    expect(libelleLieu({ lieu: "depot-dillon" })).toBe("Dépôt Dillon");
+    expect(libelleLieu({ lieu: "derogation", motifDerogation: "chantier" })).toBe("Dérogation : Départ direct chantier");
+    expect(libelleLieu({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "médecin" })).toBe("Dérogation : médecin");
+    expect(libelleLieu({})).toBe("");
+  });
+});
+
+describe("heure retenue", () => {
+  const s = A(J, "7:42");
+  test("heure du serveur par défaut", () => {
+    expect(heureRetenue({ source: "app", heureMs: s, heureTelMs: s - 30000 })).toEqual({ ms: s, badge: null });
+  });
+  test("téléphone plus de 10 min en arrière : heure du téléphone, envoyé en retard", () => {
+    expect(heureRetenue({ source: "app", heureMs: s, heureTelMs: s - 15 * MINUTE })).toEqual({ ms: s - 15 * MINUTE, badge: "retard" });
+    expect(heureRetenue({ source: "app", heureMs: s, heureTelMs: s - 9 * MINUTE }).ms).toBe(s);
+  });
+  test("un téléphone en avance ne compte jamais", () => {
+    expect(heureRetenue({ source: "app", heureMs: s, heureTelMs: s + 30 * MINUTE }).ms).toBe(s);
+  });
+  test("en attente de réseau, déclaré, admin", () => {
+    expect(heureRetenue(depuisFile({ source: "app", heureTelMs: s }))).toEqual({ ms: s, badge: null });
+    expect(heureRetenue({ source: "oubli", heureMs: s })).toEqual({ ms: s, badge: "declare" });
+    expect(heureRetenue({ source: "admin", heureMs: s })).toEqual({ ms: s, badge: "admin" });
+  });
+  test("fusion : le serveur l'emporte sur la file", () => {
+    const r = fusionner([{ id: "a", source: "app" }], [depuisFile({ id: "a" }), depuisFile({ id: "b" })]);
+    expect(r.map((d) => [d.id, !!d.enAttente])).toEqual([["a", false], ["b", true]]);
+  });
+});
+
+describe("périodes et totaux", () => {
+  const journee = () => [
+    app("entree", J, "7:42", { lieu: "depot-dillon" }), app("sortie", J, "12:05"),
+    app("entree", J, "12:40"), app("sortie", J, "16:10"),
+  ];
+  test("une journée : 7:42–12:05, 12:40–16:10 = 7 h 53", () => {
+    const a = analyser(journee(), { maintenantMs: A(J, "18:00") });
+    const j = a.jours.get(J);
+    expect(j.periodes).toHaveLength(2);
+    expect(Math.round(j.minutes)).toBe(473);
+    expect(libelleLieu(j.premiereEntree)).toBe("Dépôt Dillon");
+    expect(a.anomalies).toEqual([]);
+    expect(prochaineAction(a, A(J, "18:00"))).toBe("reprise");
+  });
+  test("pointage annulé : ignoré dans le calcul, gardé barré", () => {
+    const d = journee();
+    d.push({ id: "annul-x", type: "annulation", annule: d[3].id, motif: "erreur de saisie", jour: J });
+    const a = analyser(d, { maintenantMs: A("2026-12-15", "8:00") });
+    const j = a.jours.get(J);
+    expect(j.pointages.find((p) => p.annule).motifAnnulation).toBe("erreur de saisie");
+    expect(Math.round(j.minutes)).toBe(263);
+    expect(j.anomalies.map((x) => x.type)).toEqual(["non-close"]);
+  });
+  test("doublon à moins de 2 min : ignoré et signalé", () => {
+    const d = [app("entree", J, "7:00"), app("entree", J, "7:01"), app("sortie", J, "12:00")];
+    const a = analyser(d, { maintenantMs: A(J, "13:00") });
+    expect(a.anomalies.map((x) => x.type)).toEqual(["doublon"]);
+    expect(Math.round(a.jours.get(J).minutes)).toBe(300);
+  });
+  test("une période qui passe minuit reste au jour de son début", () => {
+    const d = [app("entree", J, "20:00"), app("sortie", "2026-12-15", "1:00")];
+    const a = analyser(d, { maintenantMs: A("2026-12-15", "9:00") });
+    expect(Math.round(a.jours.get(J).minutes)).toBe(300);
+    expect(a.jours.get("2026-12-15").minutes).toBe(0);
+  });
+  test("en poste : la période en cours compte jusqu'à maintenant", () => {
+    const a = analyser([app("entree", J, "7:00")], { maintenantMs: A(J, "11:30") });
+    expect(a.enCours).not.toBeNull();
+    expect(Math.round(a.jours.get(J).minutes)).toBe(270);
+    expect(prochaineAction(a, A(J, "11:30"))).toBe("sortie");
+    expect(prochaineAction(analyser([], {}), A(J, "7:00"))).toBe("debut");
+  });
+  test("fin oubliée la veille : signalée, et la journée suivante recommence", () => {
+    const veille = "2026-12-13";
+    const d = [app("entree", veille, "13:00"), app("entree", J, "7:00"), app("sortie", J, "12:00")];
+    const a = analyser(d, { maintenantMs: A(J, "12:30") });
+    expect(oublisRecents(a, A(J, "12:30")).map((x) => [x.type, x.jour])).toEqual([["non-close", veille]]);
+    expect(Math.round(a.jours.get(J).minutes)).toBe(300);
+    const matin = analyser([app("entree", veille, "13:00")], { maintenantMs: A(J, "7:00") });
+    expect(prochaineAction(matin, A(J, "7:00"))).toBe("debut");
+  });
+  test("sortie sans entrée", () => {
+    const a = analyser([app("sortie", J, "17:00")], { maintenantMs: A(J, "18:00") });
+    expect(a.anomalies.map((x) => x.type)).toEqual(["sortie-sans-entree"]);
+  });
+  test("total de la semaine", () => {
+    const d = [];
+    for (let i = 0; i < 5; i++) {
+      const jour = ajouterJours(J, i);
+      d.push(app("entree", jour, "7:00"), app("sortie", jour, "12:00"), app("entree", jour, "13:00"), app("sortie", jour, "16:00"));
+    }
+    const a = analyser(d, { maintenantMs: A("2026-12-19", "10:00") });
+    expect(totalMinutes(a.jours, J, ajouterJours(J, 6))).toBe(40 * 60);
+    expect(totalMinutes(a.jours, J, J)).toBe(8 * 60);
+  });
+});
+
+describe("alertes douces", () => {
+  test("10 h dépassées et 6 h sans pause de 20 min", () => {
+    const a = analyser([app("entree", J, "7:00"), app("sortie", J, "17:30")], { maintenantMs: A(J, "18:00") });
+    expect(a.jours.get(J).alertes).toEqual(["10 h dépassées", "6 h sans pause de 20 min"]);
+  });
+  test("une pause de moins de 20 min ne coupe pas le bloc", () => {
+    const p = (d, f) => ({ debutMs: A(J, d), finMs: A(J, f) });
+    expect(plusLongBloc([p("7:00", "12:00"), p("12:10", "14:00")], 20 * MINUTE)).toBe(7 * 60 * MINUTE);
+    expect(plusLongBloc([p("7:00", "12:00"), p("12:30", "14:00")], 20 * MINUTE)).toBe(5 * 60 * MINUTE);
+  });
+  test("repos de 11 h non respecté", () => {
+    const d = [app("entree", J, "14:00"), app("sortie", J, "22:00"), app("entree", "2026-12-15", "6:00"), app("sortie", "2026-12-15", "9:00")];
+    const a = analyser(d, { maintenantMs: A("2026-12-15", "10:00") });
+    expect(a.jours.get("2026-12-15").alertes).toEqual(["Repos de 11 h non respecté"]);
+    expect(a.jours.get(J).alertes).toEqual(["6 h sans pause de 20 min"]);
+  });
+  test("seuils du salarié mineur", () => {
+    const a = analyser([app("entree", J, "7:00"), app("sortie", J, "15:30")], { maintenantMs: A(J, "18:00"), mineur: true });
+    expect(a.jours.get(J).alertes).toEqual(["8 h dépassées", "4 h 30 sans pause de 30 min"]);
+    expect(alerteSemaine(49 * 60)).toBe("Plus de 48 h cette semaine");
+    expect(alerteSemaine(36 * 60, true)).toBe("Plus de 35 h cette semaine");
+    expect(alerteSemaine(36 * 60)).toBe("");
+  });
+});
+
+describe("semaine : heures sup et complémentaires (indicatif)", () => {
+  test("au-delà de 35 h : 8 h à 25 %, puis 50 %", () => {
+    expect(ventilerSemaine(38 * 60 + 10, 35)).toMatchObject({ sup: 190, sup25: 190, sup50: 0, compl: 0 });
+    expect(ventilerSemaine(45 * 60, 35)).toMatchObject({ sup: 600, sup25: 480, sup50: 120 });
+  });
+  test("contrat de 39 h : 4 h sup prévues au contrat", () => {
+    expect(ventilerSemaine(39 * 60, 39)).toMatchObject({ sup: 240, supPrevuesContrat: 240 });
+  });
+  test("temps partiel : complémentaires à 10 % jusqu'au dixième du contrat", () => {
+    expect(ventilerSemaine(26 * 60, 24)).toMatchObject({ compl: 120, compl10: 120, compl25: 0 });
+    expect(ventilerSemaine(30 * 60, 24)).toMatchObject({ compl: 360, compl10: 144, compl25: 216 });
+  });
+});
+
+describe("jours fériés", () => {
+  test("Pâques et fêtes mobiles", () => {
+    expect(paques(2026)).toBe("2026-04-05");
+    expect(paques(2027)).toBe("2027-03-28");
+    expect(ferie("2027-03-29")).toBe("Lundi de Pâques");
+    expect(ferie("2026-05-14")).toBe("Ascension");
+  });
+  test("22 mai en Martinique, jour ordinaire", () => {
+    expect(ferie("2027-05-22")).toBe("Abolition de l'esclavage");
+    expect(ferie("2026-12-09")).toBe("");
+  });
+});
