@@ -258,7 +258,7 @@ export default function PlanningDashboard({ user, isAdmin: isAdminProp, onOpenBo
   const [copie, setCopie]               = useState("");
   const [tousBons, setTousBons]         = useState([]);
   const [indispoFormOpen, setIndispoFormOpen] = useState(false);
-  const [indispoData, setIndispoData] = useState({ techNom:"",dateDebut:"",dateFin:"",motif:"Congé",jourUnique:false });
+  const [indispoData, setIndispoData] = useState({ techNom:"",dateDebut:"",dateFin:"",motif:"Absent",jourUnique:false });
 
   useEffect(() => { fetchData(); }, [weekOffset]);
 
@@ -551,7 +551,7 @@ export default function PlanningDashboard({ user, isAdmin: isAdminProp, onOpenBo
       };
       await addDoc(collection(db,"indispos"), dataToSave);
       setIndispoFormOpen(false);
-      setIndispoData({ techNom:"",dateDebut:"",dateFin:"",motif:"Congé",jourUnique:false });
+      setIndispoData({ techNom:"",dateDebut:"",dateFin:"",motif:"Absent",jourUnique:false });
       setIndispoError("");
       await fetchData();
     } catch(e) {
@@ -1707,9 +1707,9 @@ export default function PlanningDashboard({ user, isAdmin: isAdminProp, onOpenBo
           )}
           <div className="field"><label>Motif</label>
             <select style={selectStyle} value={indispoData.motif} onChange={e=>setIndispoData(d=>({...d,motif:e.target.value}))}>
-              {["Congé","Absent","Formation","Jour férié","Autre"].map(m=><option key={m} value={m}>{m}</option>)}
+              {["Absent","Formation","Jour férié","Autre"].map(m=><option key={m} value={m}>{m}</option>)}
             </select>
-            <p style={{fontSize:11,color:"#888",marginTop:4}}>Arrêt maladie ou absence d'un salarié : à noter dans RH › Pointage (l'équipe ne voit que « Absent »).</p>
+            <p style={{fontSize:11,color:"#888",marginTop:4}}>Congés, arrêt maladie, absence d'un salarié : à noter dans RH › Pointage (l'équipe ne voit que « Absent »).</p>
           </div>
         </div>
 
