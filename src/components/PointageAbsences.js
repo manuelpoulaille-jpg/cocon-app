@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from "react";
-import { libelleJour, libelleMois } from "../pointage/tempsMq";
+import { ajouterJours, jourMq, libelleJour, libelleMois } from "../pointage/tempsMq";
 import {
-  NATURES_ABSENCE, ORDRE_ABSENCES, AIDE_ABSENCE, SAISIE_ABSENCE_VIDE, NOTE_MAX, jourValide, jourOuvre, jusquaVendredi,
-  parts, absencesDuJour, occupationDuJour, joursOuvresAbsence, saisieVersChamps, saisieDepuisAbsence, prolongation,
-  validerAbsence, idPlanning, versPlanning, nomPlanning, libellePeriode, libelleAbsence, libellePartie,
-  libelleJoursOuvres, fmtJours,
+  NATURES_ABSENCE, ORDRE_ABSENCES, AIDE_ABSENCE, SAISIE_ABSENCE_VIDE, NOTE_MAX, FENETRE_JOURS, jourValide, jourOuvre,
+  jusquaVendredi, parts, absencesDuJour, occupationDuJour, joursOuvresAbsence, saisieVersChamps, saisieDepuisAbsence,
+  prolongation, avecDates, choixDu, moisDeLaPeriode, validerAbsence, idPlanning, versPlanning, nomPlanning, libellePeriode,
+  libelleAbsence, libellePartie, libelleJoursOuvres, fmtJours,
 } from "../pointage/absences";
 import { auteur, horodatage, bonsPendantAbsence, indispoDuJour, motifAdminOk, MOTIF_ADMIN_MIN, MOTIF_MAX } from "../pointage/decompte";
 
@@ -14,7 +14,9 @@ import { auteur, horodatage, bonsPendantAbsence, indispoDuJour, motifAdminOk, MO
 // une erreur s'annule (barrée, avec le motif) ; « Corriger » annule et remplace en une écriture.
 //
 // ctx (préparé par PointageAdmin) : { s (salarié), toutes, actives (preparerAbsences), indispos
-// (avec leur id), salaries, bons, analyse, actions: { noter, annuler, corriger }, messageErreur }
+// (avec leur id), salaries, bons, moisBons (mois dont les bons sont lus), lireBons(mois[]),
+// analyse, actions: { noter, annuler, corriger }, messageErreur, envoi (une écriture d'absence est
+// en cours : rien d'autre ne s'enregistre, rien ne se ferme) }
 
 export const CSS_ABSENCES = `
 .pa-b-conges{background:${NATURES_ABSENCE.conges.fond};color:${NATURES_ABSENCE.conges.texte}}
@@ -101,6 +103,8 @@ function useLent(envoi) {
 
 const MESSAGE_LENT = "Pas encore de réponse du serveur : vérifie le réseau et garde la page ouverte.";
 
+const MOIS_BONS_MAX = 14;   // une absence dure 366 jours au plus
+
 // ── Formulaire : noter, corriger, prolonger ──────────────────────────────────
 // mode : 'noter' | 'corriger' | 'prolonger' ; origine : absence corrigée ou prolongée ;
 // initiale : saisie de départ ; indispo : ancienne indispo du planning dont on vient (facultatif)
@@ -113,6 +117,8 @@ export function FormAbsence({ ctx, mode, origine = null, initiale, indispo = nul
   const lent = useLent(envoi);
   const correction = mode === "corriger";
   const maj = (champs) => { setSaisie((v) => ({ ...v, ...champs })); setErreur(""); };
+  // Dates : les demi-journées choisies suivent le passage d'un jour à plusieurs (avecDates)
+  const dates = (f) => { setSaisie(f); setErreur(""); };
 
   const titre = correction ? `Corriger l'absence « ${libelleAbsence(origine)} » · ${s.prenom}`
     : mode === "prolonger" ? `Prolonger l'arrêt maladie · ${s.prenom}` : `Noter une absence · ${s.prenom}`;
@@ -127,6 +133,23 @@ export function FormAbsence({ ctx, mode, origine = null, initiale, indispo = nul
   const unJour = jourValide(saisie.du) && saisie.du === saisie.au;
   const resume = [];
   const avertissements = [];
+
+  // Bons des mois de l'absence pas encore lus (congés posés à l'avance) : lus ici, avant l'avertissement
+  const auj = jourMq(Date.now());
+  const dansFenetre = !!champs && champs.du >= ajouterJours(auj, -FENETRE_JOURS) && champs.au <= ajouterJours(auj, FENETRE_JOURS);
+  const moisManquants = dansFenetre && technicien(s) ? moisDeLaPeriode(champs.du, champs.au).filter((m) => !ctx.moisBons?.has(m)) : [];
+  const cleMois = moisManquants.length <= MOIS_BONS_MAX ? moisManquants.join(",") : "";
+  const lireBons = ctx.lireBons;
+  const [bonsIllisibles, setBonsIllisibles] = useState("");
+  useEffect(() => {
+    if (!cleMois || !lireBons) return undefined;
+    let fini = false;
+    lireBons(cleMois.split(",")).catch((e) => {
+      console.warn("Absences : bons illisibles", e);
+      if (!fini) setBonsIllisibles(cleMois);
+    });
+    return () => { fini = true; };
+  }, [cleMois, lireBons]);
   if (champs && !(champs.du === champs.au && champs.debut === "apres-midi" && champs.fin === "midi")) {
     resume.push(`${libelleJoursOuvres(joursOuvresAbsence(champs))} : ${libellePeriode(champs)} (samedis, dimanches et fériés non comptés)`);
     if (technicien(s)) {
@@ -140,6 +163,11 @@ export function FormAbsence({ ctx, mode, origine = null, initiale, indispo = nul
       if (b.nb > 0) {
         const un = b.nb === 1;
         avertissements.push(`${b.nb} bon${un ? "" : "s"} prévu${un ? "" : "s"} pour ${s.prenom} pendant cette absence (${b.jours.map(libelleJour).join(", ")}) : pense à ${un ? "le" : "les"} déplacer dans le planning.`);
+      }
+      if (moisManquants.length) {
+        const noms = moisManquants.map(libelleMois).join(", ");
+        if (!cleMois || bonsIllisibles === cleMois) avertissements.push(`Bons de ${noms} non vérifiés : regarde le planning.`);
+        else resume.push(`Bons de ${noms} : vérification…`);
       }
     }
     if (saisie.nature) {
@@ -177,11 +205,6 @@ export function FormAbsence({ ctx, mode, origine = null, initiale, indispo = nul
     onSucces(message);
   };
 
-  const choixDu = (du) => {
-    const au = !saisie.au || saisie.au < du ? du : saisie.au;
-    maj({ du, au });
-  };
-
   return (
     <div className="pa-form">
       <b>{titre}</b>
@@ -201,17 +224,20 @@ export function FormAbsence({ ctx, mode, origine = null, initiale, indispo = nul
       <div className="pa-g2">
         <div>
           <label className="pa-etiq" htmlFor="pa-abs-du">Du</label>
-          <input id="pa-abs-du" type="date" className="pa-champ" value={saisie.du} onChange={(e) => choixDu(e.target.value)} />
+          <input id="pa-abs-du" type="date" className="pa-champ" value={saisie.du}
+            onChange={(e) => { const du = e.target.value; dates((v) => choixDu(v, du)); }} />
         </div>
         <div>
           <label className="pa-etiq" htmlFor="pa-abs-au">Au (dernier jour d'absence)</label>
           <input id="pa-abs-au" type="date" className="pa-champ" value={saisie.au} min={saisie.du || undefined}
-            onChange={(e) => maj({ au: e.target.value })} />
+            onChange={(e) => { const au = e.target.value; dates((v) => avecDates(v, v.du, au)); }} />
         </div>
       </div>
       <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-        <button type="button" className="pa-btn" disabled={!jourValide(saisie.du)} onClick={() => maj({ au: saisie.du })}>Ce jour seulement</button>
-        <button type="button" className="pa-btn" disabled={!jourValide(saisie.du)} onClick={() => maj({ au: jusquaVendredi(saisie.du) })}>Jusqu'à vendredi</button>
+        <button type="button" className="pa-btn" disabled={!jourValide(saisie.du)}
+          onClick={() => dates((v) => avecDates(v, v.du, v.du))}>Ce jour seulement</button>
+        <button type="button" className="pa-btn" disabled={!jourValide(saisie.du)}
+          onClick={() => dates((v) => avecDates(v, v.du, jusquaVendredi(v.du)))}>Jusqu'à vendredi</button>
       </div>
 
       {unJour ? (
@@ -270,7 +296,7 @@ export function FormAbsence({ ctx, mode, origine = null, initiale, indispo = nul
       {lent && <p className="pa-erreur">{MESSAGE_LENT}</p>}
       <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
         <button type="button" className="pa-btn" style={{ flex: 1 }} onClick={onFermer} disabled={envoi}>Fermer</button>
-        <button type="button" className="pa-btn vert" style={{ flex: 1 }} onClick={enregistrer} disabled={envoi}>{envoi ? "Enregistrement…" : texteBouton}</button>
+        <button type="button" className="pa-btn vert" style={{ flex: 1 }} onClick={enregistrer} disabled={envoi || ctx.envoi}>{envoi ? "Enregistrement…" : texteBouton}</button>
       </div>
     </div>
   );
@@ -310,7 +336,7 @@ export function FormAnnulationAbsence({ ctx, a, onFermer, onSucces }) {
       {lent && <p className="pa-erreur">{MESSAGE_LENT}</p>}
       <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
         <button type="button" className="pa-btn" style={{ flex: 1 }} onClick={onFermer} disabled={envoi}>Fermer</button>
-        <button type="button" className="pa-btn vert" style={{ flex: 1 }} onClick={confirmer} disabled={envoi}>{envoi ? "Enregistrement…" : "Confirmer l'annulation"}</button>
+        <button type="button" className="pa-btn vert" style={{ flex: 1 }} onClick={confirmer} disabled={envoi || ctx.envoi}>{envoi ? "Enregistrement…" : "Confirmer l'annulation"}</button>
       </div>
     </div>
   );
@@ -345,6 +371,7 @@ export function BlocAbsences({ ctx, d, auj }) {
   const [info, setInfo] = useState("");
   const mois = d.mois;
   const moisCourant = auj.slice(0, 7);
+  // Autre salarié ou autre mois : formulaire fermé (pendant une écriture, PointageAdmin bloque ces choix)
   useEffect(() => { setOuvert(null); setInfo(""); }, [ctx.s.sid, mois]);
   const plage = { premier: d.premier, dernier: d.dernier, mois };
   const lignes = ctx.toutes.filter((a) => a.du <= d.dernier && a.au >= d.premier);

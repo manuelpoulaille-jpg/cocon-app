@@ -2,7 +2,8 @@ import { instantMq } from "./tempsMq";
 import {
   NATURES_ABSENCE, ORDRE_ABSENCES, PRIORITE_ABSENCES, AIDE_ABSENCE, jourValide, jourOuvre, jusquaVendredi, parts,
   preparerAbsences, absencesDuJour, occupationDuJour, fractionDuJour, totauxAbsences, joursOuvresAbsence, chevauchement,
-  SAISIE_ABSENCE_VIDE, saisieVersChamps, saisieDepuisAbsence, prolongation, validerAbsence, documentAbsence,
+  SAISIE_ABSENCE_VIDE, saisieVersChamps, saisieDepuisAbsence, prolongation, avecDates, choixDu, couvreEntierement,
+  moisDeLaPeriode, validerAbsence, documentAbsence,
   documentAnnulationAbsence, idPlanning, estCopiePlanning, versPlanning, documentPlanning, libellePeriode, libelleAbsence,
   libelleDuJour, fmtJours, nombreCsv, libelleJoursOuvres, libelleTotaux, etatAbsent,
 } from "./absences";
@@ -92,8 +93,57 @@ describe("saisie du formulaire", () => {
     const p1 = prolongation(abs("maladie", "2026-12-07", "2026-12-11"));
     expect(p1).toMatchObject({ nature: "maladie", du: "2026-12-12", au: "2026-12-12", moment: "journee" });
     const p2 = prolongation(abs("maladie", "2026-12-07", "2026-12-11", "matin", "midi"));
-    expect(p2).toMatchObject({ nature: "maladie", du: "2026-12-11", au: "2026-12-11", moment: "apres-midi" });
+    expect(p2).toMatchObject({ nature: "maladie", du: "2026-12-11", au: "2026-12-11", moment: "apres-midi", apresMidiDebut: true });
     expect(saisieVersChamps(p2)).toMatchObject({ debut: "apres-midi", fin: "soir" });
+    expect(p1.apresMidiDebut).toBe(false);
+  });
+  test("prolonger un arrêt qui finit à midi, puis repousser « Au » : l'après-midi du 1er jour reste, pas de chevauchement", () => {
+    const a = abs("maladie", "2026-12-07", "2026-12-09", "matin", "midi");
+    const p = prolongation(a);
+    const s = avecDates(p, p.du, "2026-12-11");
+    expect(saisieVersChamps(s)).toEqual({ du: "2026-12-09", au: "2026-12-11", debut: "apres-midi", fin: "soir" });
+    const v = validerAbsence(s, now, { actives: [a] });
+    expect(v.ok).toBe(true);
+    expect(v.jours).toBe(2.5);
+  });
+  test("d'un jour à plusieurs, et retour : les demi-journées choisies sont gardées", () => {
+    const un = (moment) => saisie({ du: "2026-12-14", au: "2026-12-14", moment });
+    // Après-midi seulement → 1er jour l'après-midi ; matin seulement → dernier jour le matin
+    expect(avecDates(un("apres-midi"), "2026-12-14", "2026-12-16")).toMatchObject({ apresMidiDebut: true, matinFin: false });
+    expect(avecDates(un("matin"), "2026-12-10", "2026-12-14")).toMatchObject({ apresMidiDebut: false, matinFin: true });
+    expect(avecDates(un("journee"), "2026-12-14", "2026-12-16")).toMatchObject({ apresMidiDebut: false, matinFin: false });
+    // Cases d'avant oubliées : recalculées au passage à plusieurs jours
+    expect(avecDates({ ...un("journee"), apresMidiDebut: true, matinFin: true }, "2026-12-14", "2026-12-16"))
+      .toMatchObject({ apresMidiDebut: false, matinFin: false });
+    // Retour à un seul jour : la demi-journée du jour gardé
+    const p = saisie({ du: "2026-12-14", au: "2026-12-16", apresMidiDebut: true, matinFin: true });
+    expect(avecDates(p, "2026-12-14", "2026-12-14").moment).toBe("apres-midi");
+    expect(avecDates(p, "2026-12-16", "2026-12-16").moment).toBe("matin");
+    expect(avecDates(p, "2026-12-15", "2026-12-15").moment).toBe("journee");
+    expect(avecDates(saisie({ apresMidiDebut: false }), "2026-12-14", "2026-12-14").moment).toBe("journee");
+    // Plusieurs jours → plusieurs jours, un jour → un jour : rien d'autre ne change
+    expect(avecDates(p, "2026-12-14", "2026-12-18")).toEqual({ ...p, au: "2026-12-18" });
+    expect(avecDates(un("matin"), "2026-12-15", "2026-12-15")).toEqual({ ...un("matin"), du: "2026-12-15", au: "2026-12-15" });
+  });
+  test("« Noter une autre absence ce jour-là » (après-midi libre), puis « Au » repoussé : accepté", () => {
+    const matin = abs("conges", "2026-12-14", "2026-12-14", "matin", "midi");
+    const s = avecDates(saisie({ nature: "maladie", du: "2026-12-14", au: "2026-12-14", moment: "apres-midi" }), "2026-12-14", "2026-12-16");
+    expect(saisieVersChamps(s)).toMatchObject({ debut: "apres-midi", fin: "soir" });
+    expect(validerAbsence(s, now, { actives: [matin] }).ok).toBe(true);
+  });
+  test("choixDu : « Au » suit « Du » s'il est vide, plus tôt, ou si la saisie couvrait un seul jour", () => {
+    // Un seul jour (09/12), « Du » avancé au 03/12 : toujours un seul jour, demi-journée gardée
+    expect(choixDu(saisie({ du: "2026-12-09", au: "2026-12-09", moment: "matin" }), "2026-12-03"))
+      .toMatchObject({ du: "2026-12-03", au: "2026-12-03", moment: "matin" });
+    expect(choixDu(saisie({ du: "2026-12-14", au: "2026-12-18" }), "2026-12-10")).toMatchObject({ du: "2026-12-10", au: "2026-12-18" });
+    expect(choixDu(saisie({ du: "2026-12-14", au: "2026-12-18" }), "2026-12-21")).toMatchObject({ du: "2026-12-21", au: "2026-12-21" });
+    expect(choixDu(saisie({ du: "", au: "" }), "2026-12-21")).toMatchObject({ du: "2026-12-21", au: "2026-12-21" });
+    // Plusieurs jours ramenés à un seul (« Du » après « Au ») : le dernier jour gardé, son matin aussi
+    expect(choixDu(saisie({ du: "2026-12-14", au: "2026-12-18", matinFin: true }), "2026-12-18").moment).toBe("matin");
+  });
+  test("mois d'une période", () => {
+    expect(moisDeLaPeriode("2026-12-28", "2027-02-01")).toEqual(["2026-12", "2027-01", "2027-02"]);
+    expect(moisDeLaPeriode("2026-12-14", "2026-12-18")).toEqual(["2026-12"]);
   });
 });
 
@@ -174,8 +224,23 @@ describe("validerAbsence", () => {
     const c = abs("conges", "2026-12-14", "2026-12-18");
     expect(err(saisie({ nature: "justifiee", payee: true, du: "2026-12-16", au: "2026-12-16" }), { actives: [c] }))
       .toBe("Déjà noté sur ces dates : « Congés · lun. 14/12 → ven. 18/12 ». Corrige-la ou annule-la d'abord.");
-    expect(err(saisie({ nature: "maladie", du: "2026-12-16", au: "2026-12-17" }), { actives: [c] }))
+    expect(err(saisie({ nature: "maladie", du: "2026-12-16", au: "2026-12-22" }), { actives: [c] }))
       .toBe("Arrêt maladie pendant des congés : raccourcis d'abord les congés avec « Corriger » (les jours couverts par l'arrêt ne sont pas décomptés des congés), puis note l'arrêt.");
+  });
+  test("arrêt maladie pendant des congés : raccourcir, couper, ou annuler les congés entièrement couverts", () => {
+    const c = abs("conges", "2026-12-21", "2026-12-23");
+    // Arrêt au milieu des congés : raccourcir, puis noter à part la fin
+    expect(err(saisie({ nature: "maladie", du: "2026-12-22", au: "2026-12-22" }), { actives: [c] }))
+      .toBe("Arrêt maladie pendant des congés : raccourcis d'abord les congés avec « Corriger » (les jours couverts par l'arrêt ne sont pas décomptés des congés), puis note l'arrêt. Les congés qui restent après l'arrêt se notent ensuite à part.");
+    // L'arrêt couvre tous les congés : « Corriger » ne peut rien laisser, il faut les annuler
+    expect(err(saisie({ nature: "maladie", du: "2026-12-18", au: "2026-12-31" }), { actives: [c] }))
+      .toBe("Arrêt maladie pendant des congés : l'arrêt couvre tous les congés « Congés · lun. 21/12 → mer. 23/12 ». Annule-les d'abord avec « Annuler » (ils ne sont pas décomptés), puis note l'arrêt.");
+    // Week-end et férié des congés non couverts : seuls les jours ouvrés comptent
+    const c2 = abs("conges", "2026-12-12", "2026-12-18");
+    expect(couvreEntierement({ du: "2026-12-14", au: "2026-12-18", debut: "matin", fin: "soir" }, c2)).toBe(true);
+    expect(couvreEntierement({ du: "2026-12-14", au: "2026-12-18", debut: "apres-midi", fin: "soir" }, c2)).toBe(false);
+    expect(couvreEntierement({ du: "2026-12-14", au: "2026-12-18", debut: "matin", fin: "midi" }, c2)).toBe(false);
+    expect(couvreEntierement({ du: "2026-12-14", au: "2026-12-18", debut: "matin", fin: "midi" }, abs("conges", "2026-12-14", "2026-12-18", "matin", "midi"))).toBe(true);
   });
   test("366 jours acceptés, 367 refusés ; limites de 400 jours", () => {
     expect(validerAbsence(saisie({ du: "2026-12-14", au: "2027-12-14" }), now).ok).toBe(true);

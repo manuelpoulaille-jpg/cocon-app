@@ -5,7 +5,7 @@
 // elle est affichée à côté des heures, à titre indicatif (le cabinet de paie décide).
 // Ce module n'importe jamais decompte.js (import circulaire) et n'est jamais lu par la carte du
 // salarié : il ne voit que sa journée en cours.
-import { ajouterJours, jourSemaine, jourMq, libelleJour, enMs, fmtDuree } from "./tempsMq";
+import { ajouterJours, ajouterMois, jourSemaine, jourMq, libelleJour, enMs, fmtDuree } from "./tempsMq";
 import { ferie, longueur } from "./calcul";
 
 export const NATURES_ABSENCE = {
@@ -175,6 +175,30 @@ export function saisieVersChamps(s) {
   return { du: s.du, au: s.au, debut: s.apresMidiDebut ? "apres-midi" : "matin", fin: s.matinFin ? "midi" : "soir" };
 }
 
+// Nouvelles dates du formulaire. Quand on passe d'un seul jour à plusieurs, ou l'inverse, les
+// demi-journées choisies sont gardées : « Après-midi seulement » devient « Le premier jour, absent
+// seulement l'après-midi » et « Matin seulement » « Le dernier jour, absent seulement le matin »
+// (debut et fin ne changent pas). Pour revenir à un seul jour : la demi-journée du 1er jour s'il
+// est gardé, sinon celle du dernier jour s'il est gardé, sinon la journée entière.
+export function avecDates(s, du, au) {
+  const unJourAvant = s.du === s.au;
+  const unJour = du === au;
+  if (unJourAvant === unJour) return { ...s, du, au };
+  const { debut, fin } = saisieVersChamps(s);
+  if (!unJour) return { ...s, du, au, apresMidiDebut: debut === "apres-midi", matinFin: fin === "midi" };
+  let moment = "journee";
+  if (du === s.du && debut === "apres-midi") moment = "apres-midi";
+  else if (au === s.au && fin === "midi") moment = "matin";
+  return { ...s, du, au, moment };
+}
+
+// Changement de « Du » : « Au » suit s'il est vide, plus tôt, ou si la saisie couvrait un seul jour
+// (une absence d'un jour ne devient pas une période sans qu'on touche à « Au »)
+export function choixDu(s, du) {
+  const au = !s.au || s.au < du || s.au === s.du ? du : s.au;
+  return avecDates(s, du, au);
+}
+
 export function saisieDepuisAbsence(a) {
   const unJour = a.du === a.au;
   let moment = "journee";
@@ -188,11 +212,29 @@ export function saisieDepuisAbsence(a) {
 }
 
 // « Prolonger » un arrêt maladie : le jour qui suit (journée entière), ou l'après-midi du même jour
-// si l'arrêt finit à midi
+// si l'arrêt finit à midi (apresMidiDebut : gardé si « Au » est ensuite repoussé)
 export function prolongation(a) {
   const midi = a.fin === "midi";
   const jour = midi ? a.au : ajouterJours(a.au, 1);
-  return { ...SAISIE_ABSENCE_VIDE, nature: a.nature, du: jour, au: jour, moment: midi ? "apres-midi" : "journee" };
+  return { ...SAISIE_ABSENCE_VIDE, nature: a.nature, du: jour, au: jour, moment: midi ? "apres-midi" : "journee", apresMidiDebut: midi };
+}
+
+// L'absence champs couvre-t-elle toutes les demi-journées ouvrées de a ?
+export function couvreEntierement(champs, a) {
+  for (let jour = a.du; jour <= a.au; jour = ajouterJours(jour, 1)) {
+    if (!jourOuvre(jour)) continue;
+    const x = parts(a, jour);
+    const y = parts(champs, jour);
+    if ((x.matin && !y.matin) || (x.apresMidi && !y.apresMidi)) return false;
+  }
+  return true;
+}
+
+// Mois AAAA-MM touchés par [du, au], dans l'ordre
+export function moisDeLaPeriode(du, au) {
+  const l = [];
+  for (let m = du.slice(0, 7); m <= au.slice(0, 7); m = ajouterMois(m, 1)) l.push(m);
+  return l;
 }
 
 // ── Validation ───────────────────────────────────────────────────────────────
@@ -242,9 +284,19 @@ export function validerAbsence(s, maintenantMs, { actives = [], ignorerId = null
   const c = chevauchement(actives, champs, ignorerId);
   if (c) {
     if (nature === "maladie" && c.nature === "conges") {
+      // Les jours couverts par l'arrêt ne sont pas décomptés des congés. « Corriger » ne peut pas
+      // laisser une période vide : des congés entièrement couverts s'annulent.
+      if (couvreEntierement(champs, c)) {
+        return {
+          ok: false,
+          erreur: `Arrêt maladie pendant des congés : l'arrêt couvre tous les congés « ${libelleAbsence(c)} ». Annule-les d'abord avec « Annuler » (ils ne sont pas décomptés), puis note l'arrêt.`,
+        };
+      }
+      const milieu = c.du < champs.du && c.au > champs.au;
       return {
         ok: false,
-        erreur: "Arrêt maladie pendant des congés : raccourcis d'abord les congés avec « Corriger » (les jours couverts par l'arrêt ne sont pas décomptés des congés), puis note l'arrêt.",
+        erreur: "Arrêt maladie pendant des congés : raccourcis d'abord les congés avec « Corriger » (les jours couverts par l'arrêt ne sont pas décomptés des congés), puis note l'arrêt."
+          + (milieu ? " Les congés qui restent après l'arrêt se notent ensuite à part." : ""),
       };
     }
     return { ok: false, erreur: `Déjà noté sur ces dates : « ${libelleAbsence(c)} ». Corrige-la ou annule-la d'abord.` };

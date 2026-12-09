@@ -8,12 +8,19 @@ const act = React.act || require("react-dom/test-utils").act;
 // Firestore simulé : le serveur ne renvoie rien, chaque envoi réussit et est noté dans mockEnvois
 // (fonctions simples : CRA remet les jest.fn à zéro avant chaque test)
 const mockEnvois = [];
-const mockChemins = [];   // chemins passés à collection() (confidentialité des absences)
+// Chemins lus ou écrits (collection, doc, collectionGroup), vidés à chaque test : confidentialité
+// des absences
+const mockChemins = [];
 let mockCompteur = 0;
 jest.mock("../firebase", () => ({ db: {} }));
 jest.mock("firebase/firestore", () => ({
-  collection: (_db, ...p) => { mockChemins.push(p.join("/")); return {}; },
-  doc: () => ({ id: `id${++mockCompteur}` }),
+  collection: (_db, ...p) => { const chemin = p.join("/"); mockChemins.push(chemin); return { chemin }; },
+  collectionGroup: (_db, id) => { mockChemins.push(`**/${id}`); return { chemin: `**/${id}` }; },
+  doc: (base, ...p) => {
+    const id = p.length ? p[p.length - 1] : `id${++mockCompteur}`;
+    mockChemins.push([base && base.chemin, ...(p.length ? p : [id])].filter(Boolean).join("/"));
+    return { id };
+  },
   query: () => ({}),
   where: () => ({}),
   getDocs: () => Promise.resolve({ docs: [] }),
@@ -65,6 +72,7 @@ beforeEach(async () => {
   aHeure("7:00");
   window.localStorage.clear();
   mockEnvois.length = 0;
+  mockChemins.length = 0;
   global.fetch = () => Promise.reject(new Error("hors connexion"));
   conteneur = document.createElement("div");
   document.body.appendChild(conteneur);
@@ -481,6 +489,8 @@ test("la carte ne lit jamais les absences", async () => {
   await cliquer("Dépôt Kerlys");
   await cliquer("Oui");
   expect(mockEnvois).toHaveLength(1);
-  expect(mockChemins.length).toBeGreaterThan(0);
+  // Ce test a bien lu et écrit le journal du salarié (collection et doc)
+  expect(mockChemins.some((c) => /^pointages\/t\d+\/journal$/.test(c))).toBe(true);
+  expect(mockChemins.some((c) => /^pointages\/t\d+\/journal\/.+/.test(c))).toBe(true);
   expect(mockChemins.filter((c) => c.includes("absences"))).toEqual([]);
 });

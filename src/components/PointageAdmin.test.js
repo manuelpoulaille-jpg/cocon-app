@@ -8,8 +8,11 @@ const act = React.act || require("react-dom/test-utils").act;
 // Firestore simulé : mockBase est la base, chaque écriture y est ajoutée et notée dans mockEcrits
 // (setDoc : { chemin, data } ; batch : { batch: [{ chemin, data } ou { chemin, supprime: true }…] }).
 // Rangement par chemin : pointages/<sid>/journal/<id>, pointages/<sid>/absences/<id>, indispos/<id>.
-// refuserAbsences : la lecture des absences est refusée (règles pas encore publiées).
-const mockBase = { users: [], journaux: {}, absences: {}, bons: [], indispos: [], refuserAbsences: false };
+// refuserAbsences : la lecture des absences est refusée (règles pas encore publiées) ; refuserBons :
+// la lecture des bons échoue ; retenir : le prochain batch attend mockBase.liberer() (réseau lent).
+const mockBase = {
+  users: [], journaux: {}, absences: {}, bons: [], indispos: [], refuserAbsences: false, refuserBons: false, retenir: false, liberer: null,
+};
 const mockEcrits = [];
 let mockN = 0;
 jest.mock("../firebase", () => ({ db: {} }));
@@ -26,6 +29,16 @@ jest.mock("firebase/firestore", () => {
     const rangement = sous === "absences" ? mockBase.absences : mockBase.journaux;
     (rangement[sid] = rangement[sid] || []).push({ id, data });
   };
+  // Contraintes where (>= et <=), orderBy (jour) et limit d'une requête
+  const filtrer = (docs, contraintes = []) => {
+    let l = docs.slice();
+    contraintes.forEach((c) => {
+      if (c.where) l = l.filter((d) => (c.where[1] === ">=" ? d.data[c.where[0]] >= c.where[2] : d.data[c.where[0]] <= c.where[2]));
+    });
+    if (contraintes.some((c) => c.orderBy)) l.sort((a, b) => a.data.jour.localeCompare(b.data.jour));
+    const n = contraintes.find((c) => c.limit);
+    return n ? l.slice(0, n.limit) : l;
+  };
   return {
     collection: (_db, ...p) => ({ chemin: p.join("/") }),
     doc: (base, ...p) => (p.length
@@ -35,20 +48,17 @@ jest.mock("firebase/firestore", () => {
     where: (champ, op, valeur) => ({ where: [champ, op, valeur] }),
     orderBy: (champ) => ({ orderBy: champ }),
     limit: (n) => ({ limit: n }),
-    getDocs: (q) => Promise.resolve(instantane({ users: mockBase.users, indispos: mockBase.indispos, bons: mockBase.bons }[q.chemin] || [])),
+    getDocs: (q) => {
+      if (q.chemin === "bons" && mockBase.refuserBons) return Promise.reject(Object.assign(new Error("réseau"), { code: "unavailable" }));
+      return Promise.resolve(instantane(filtrer({ users: mockBase.users, indispos: mockBase.indispos, bons: mockBase.bons }[q.chemin] || [], q.contraintes)));
+    },
     getDocsFromServer: (q) => {
       const [, sid, sous] = q.chemin.split("/");
       if (sous === "absences") {
         if (mockBase.refuserAbsences) return Promise.reject(Object.assign(new Error("refusé"), { code: "permission-denied" }));
         return Promise.resolve(instantane((mockBase.absences[sid] || []).slice()));
       }
-      let docs = (mockBase.journaux[sid] || []).slice();
-      (q.contraintes || []).forEach((c) => {
-        if (c.where) docs = docs.filter((d) => (c.where[1] === ">=" ? d.data[c.where[0]] >= c.where[2] : d.data[c.where[0]] <= c.where[2]));
-      });
-      if ((q.contraintes || []).some((c) => c.orderBy)) docs.sort((a, b) => a.data.jour.localeCompare(b.data.jour));
-      const l = (q.contraintes || []).find((c) => c.limit);
-      return Promise.resolve(instantane(l ? docs.slice(0, l.limit) : docs));
+      return Promise.resolve(instantane(filtrer(mockBase.journaux[sid] || [], q.contraintes)));
     },
     getDocFromServer: () => Promise.resolve({ exists: () => false, metadata: { hasPendingWrites: false } }),
     setDoc: (ref, data) => { const e = { chemin: ref.chemin, data }; mockEcrits.push(e); enBase(e); return Promise.resolve(); },
@@ -57,7 +67,11 @@ jest.mock("firebase/firestore", () => {
       return {
         set: (ref, data) => { ops.push({ chemin: ref.chemin, data }); },
         delete: (ref) => { ops.push({ chemin: ref.chemin, supprime: true }); },
-        commit: () => { mockEcrits.push({ batch: ops }); ops.forEach(enBase); return Promise.resolve(); },
+        commit: () => {
+          const ecrire = () => { mockEcrits.push({ batch: ops }); ops.forEach(enBase); };
+          if (!mockBase.retenir) { ecrire(); return Promise.resolve(); }
+          return new Promise((ok) => { mockBase.liberer = () => { ecrire(); ok(); }; });
+        },
       };
     },
     serverTimestamp: () => "serveur",
@@ -119,6 +133,9 @@ beforeEach(async () => {
   mockBase.indispos = [];
   mockBase.absences = {};
   mockBase.refuserAbsences = false;
+  mockBase.refuserBons = false;
+  mockBase.retenir = false;
+  mockBase.liberer = null;
   await monter();
 });
 // (Re)monte l'écran admin, après avoir préparé mockBase : un admin neuf, donc un cache neuf
@@ -476,4 +493,164 @@ test("absence à cheval sur deux mois : ses jours ouvrés, dont ceux du mois aff
   expect(l.className).toContain(" abs");
   expect(l.querySelector(".pa-b-conges").textContent).toBe("Congés");
   expect(texte()).toContain("Absences : Congés 4 j (jours ouvrés)");
+});
+
+// Téléchargements CSV interceptés : { noms, fichiers } ; fn : les clics à faire
+const exports = async (fn) => {
+  const r = { noms: [], fichiers: [] };
+  const BlobAvant = global.Blob;
+  global.Blob = class { constructor(parts) { r.fichiers.push(parts.join("")); } };
+  global.URL.createObjectURL = () => "blob:test";
+  global.URL.revokeObjectURL = () => {};
+  const clic = jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function () { r.noms.push(this.download); });
+  try { await fn(); } finally {
+    global.Blob = BlobAvant;
+    clic.mockRestore();
+  }
+  return r;
+};
+const valeur = (sel) => document.body.querySelector(sel).value;
+const presse = (t) => boutons().find((b) => b.textContent.trim() === t)?.getAttribute("aria-pressed");
+
+test("export CSV : absences illisibles, export annulé avec un message (un salarié ou tous) ; ensuite, il repart", async () => {
+  mockBase.absences = { s01: [absence("m1", { nature: "maladie", du: "2026-12-07", au: "2026-12-09" })] };
+  mockBase.refuserAbsences = true;
+  await monter();
+  const r = await exports(async () => {
+    await cliquer("Exporter le mois (CSV)");
+    expect(texte()).toContain("Absences illisibles pour Paul : export annulé. Réessaie avec ↻ (règles Firestore ?).");
+    await cliquer("Tous les salariés (CSV)");
+    expect(texte()).toContain("Absences illisibles pour Paul, Rémi : export annulé. Réessaie avec ↻ (règles Firestore ?).");
+    // Les absences redeviennent lisibles : « Tous les salariés » les relit, puis exporte
+    mockBase.refuserAbsences = false;
+    await cliquer("Tous les salariés (CSV)");
+  });
+  expect(r.noms).toEqual(["pointage-2026-12-tous.csv"]);
+  expect(r.fichiers[0]).toContain("Absence du 07/12/2026 au 09/12/2026;Paul;;;;;;;;;;Arrêt maladie · 3 j ouvrés en décembre 2026;;3");
+  expect(texte()).not.toContain("Absences illisibles pour");
+});
+
+test("écriture d'absence en cours : « Fermer ✕ », le voile, le salarié et le mois sont bloqués ; le message arrive", async () => {
+  mockBase.retenir = true;
+  await cliquerEl(jourGrille("ven. 11/12"));
+  await cliquer("Arrêt maladie");
+  await cliquer("Enregistrer l'absence");
+  expect(visible("Enregistrement…")).toBe(true);
+  const fermer = () => boutons().find((b) => b.textContent.trim() === "Fermer ✕");
+  expect(fermer().disabled).toBe(true);
+  await cliquerEl(document.body.querySelector(".pa-voile"));
+  expect(texte()).toContain("Détail du vendredi 11/12 · Paul");
+  expect(document.body.querySelector('select[aria-label="Salarié"]').disabled).toBe(true);
+  expect(document.body.querySelector('[aria-label="Mois précédent"]').disabled).toBe(true);
+  await act(async () => { mockBase.liberer(); });
+  await vider();
+  expect(texte()).toContain("Absence enregistrée : Arrêt maladie · ven. 11/12 (1 j ouvré). Planning : « Absent ».");
+  expect(fermer().disabled).toBe(false);
+  expect(document.body.querySelector('select[aria-label="Salarié"]').disabled).toBe(false);
+  await cliquerEl(document.body.querySelector(".pa-voile"));
+  expect(texte()).not.toContain("Détail du vendredi 11/12");
+});
+
+test("« Prolonger » un arrêt qui finit à midi, « Au » repoussé : un batch sans remplace, copie au planning de la nouvelle absence", async () => {
+  mockBase.absences = { s01: [absence("m1", { nature: "maladie", du: "2026-12-07", au: "2026-12-09", fin: "midi" })] };
+  mockBase.indispos = [{ id: "rh-m1", data: { techNom: "Paul", dateDebut: "2026-12-07", dateFin: "2026-12-09", motif: "Absent" } }];
+  await monter();
+  await cliquer("Prolonger");
+  expect(texte()).toContain("Prolonger l'arrêt maladie · Paul");
+  expect([valeur("#pa-abs-du"), valeur("#pa-abs-au")]).toEqual(["2026-12-09", "2026-12-09"]);
+  expect(presse("Après-midi seulement")).toBe("true");
+  await saisir("#pa-abs-au", "2026-12-11");
+  expect(document.body.querySelectorAll(".pa-case input")[0].checked).toBe(true);
+  await cliquer("Enregistrer la prolongation");
+  expect(mockEcrits).toHaveLength(1);
+  const [nouvelle, copie] = mockEcrits[0].batch;
+  expect(mockEcrits[0].batch).toHaveLength(2);
+  expect(nouvelle.data).toEqual({
+    type: "absence", nature: "maladie", du: "2026-12-09", au: "2026-12-11", debut: "apres-midi", fin: "soir", par: admin, creeLe: "serveur",
+  });
+  expect(copie).toEqual({
+    chemin: `indispos/rh-${nouvelle.chemin.split("/").pop()}`,
+    data: { techNom: "Paul", dateDebut: "2026-12-09", dateFin: "2026-12-11", motif: "Absent" },
+  });
+  expect(texte()).toContain("Prolongation enregistrée : Arrêt maladie · mer. 9/12 après-midi → ven. 11/12.");
+  expect(texte()).toContain("Absences (2)");
+});
+
+test("« Noter une autre absence ce jour-là » : la demi-journée libre est reprise ; demi-journée isolée, pas de copie au planning", async () => {
+  mockBase.absences = { s01: [absence("c1", { nature: "conges", du: "2026-12-11", au: "2026-12-11", fin: "midi" })] };
+  await monter();
+  await cliquerEl(jourGrille("ven. 11/12"));
+  expect(texte()).toContain("ven. 11/12 matin (matin) · ½ j ouvré");
+  expect(texte()).not.toContain("Absent ce jour-là ?");
+  await cliquer("Noter une autre absence ce jour-là");
+  await cliquer("Absence justifiée");
+  expect(presse("Après-midi seulement")).toBe("true");
+  expect(texte()).toContain("Demi-journée : le planning n'est pas bloqué.");
+  await cliquer("Oui, payée");
+  await cliquer("Enregistrer l'absence");
+  expect(mockEcrits).toHaveLength(1);
+  expect(mockEcrits[0].batch).toHaveLength(1);
+  expect(mockEcrits[0].batch[0].data).toEqual({
+    type: "absence", nature: "justifiee", du: "2026-12-11", au: "2026-12-11", debut: "apres-midi", fin: "soir", payee: true, par: admin, creeLe: "serveur",
+  });
+  expect(texte()).toContain("Absence enregistrée : Absence justifiée · ven. 11/12 après-midi (½ j ouvré).");
+});
+
+test("ancienne indispo du planning : « Congés » ou « Arrêt maladie » reprennent ses dates ; avertissement pour « Maladie »", async () => {
+  mockBase.indispos = [{ id: "i1", data: { techNom: "Paul", dateDebut: "2026-12-16", dateFin: "2026-12-18", motif: "Congé" } }];
+  await monter();
+  await cliquerEl(jourGrille("mer. 16/12"));
+  expect(texte()).toContain("Planning : « Congé » du mer. 16/12 au ven. 18/12 (pas noté dans les absences).");
+  await cliquer("Congés");
+  expect([valeur("#pa-abs-du"), valeur("#pa-abs-au")]).toEqual(["2026-12-16", "2026-12-18"]);
+  expect(texte()).not.toContain("L'ancienne ligne « Maladie »");
+  mockBase.indispos = [{ id: "i2", data: { techNom: "Paul", dateDebut: "2026-12-16", dateFin: "2026-12-17", motif: "Maladie" } }];
+  await monter();
+  await cliquerEl(jourGrille("mer. 16/12"));
+  await cliquer("Arrêt maladie");
+  expect([valeur("#pa-abs-du"), valeur("#pa-abs-au")]).toEqual(["2026-12-16", "2026-12-17"]);
+  expect(texte()).toContain("L'ancienne ligne « Maladie » du planning est visible par l'équipe : supprime-la dans Planning › Gérer les indisponibilités.");
+  // Un autre type : le jour seulement (formulaire fermé : les 4 types sont de nouveau proposés)
+  await cliquer("Fermer");
+  await cliquer("Congés");
+  expect([valeur("#pa-abs-du"), valeur("#pa-abs-au")]).toEqual(["2026-12-16", "2026-12-16"]);
+});
+
+test("« À vérifier » : un jour sans pointage ouvre le détail avec les 4 types ; un essai annulé ne compte pas comme 1er pointage", async () => {
+  const p = (id, type, nature, jour, hhmm, extra = {}) => ({
+    id, data: { type, nature, heure: ts(A(hhmm, jour)), heureTel: ts(A(hhmm, jour)), jour, source: "app", par: "u2", ...extra },
+  });
+  mockBase.journaux.s02 = [
+    p("e1", "entree", "debut", "2026-12-08", "8:00", { lieu: "depot-kerlys" }),
+    { id: "annul-e1", data: { type: "annulation", annule: "e1", jour: "2026-12-08", source: "admin", motif: "essai du compte", par: "adm0", creeLe: ts(A("9:00", "2026-12-08")) } },
+    p("r1", "entree", "debut", "2026-12-10", "8:00", { lieu: "depot-kerlys" }),
+    p("r2", "sortie", "fin", "2026-12-10", "12:00"),
+  ];
+  await monter();
+  expect(ligneDe("Rémi").textContent).toContain("À vérifier (1)");
+  await saisir('select[aria-label="Salarié"]', "s02");
+  expect(texte()).not.toContain("mar. 8/12Ni pointage");
+  expect(texte()).not.toContain("mer. 9/12Ni pointage");
+  const ligne = Array.from(document.body.querySelectorAll(".pa-ver")).find((b) => b.textContent.includes("ven. 11/12Ni pointage ni absence"));
+  await cliquerEl(ligne);
+  expect(texte()).toContain("Détail du vendredi 11/12 · Rémi");
+  expect(texte()).toContain("Absent ce jour-là ?");
+  TYPES.forEach((t) => expect(visible(t)).toBe(true));
+});
+
+test("congés posés à l'avance : les bons du mois suivant sont lus pour l'avertissement ; lecture impossible, signalée", async () => {
+  mockBase.bons = [{ id: "bj", data: { techNom: "Paul", datePrevue: "2027-01-05", statut: "planifié" } }];
+  await monter();
+  await cliquer("+ Noter une absence");
+  await cliquer("Congés");
+  // Une absence d'un jour reste d'un jour quand on change « Du »
+  await saisir("#pa-abs-du", "2026-12-03");
+  expect(valeur("#pa-abs-au")).toBe("2026-12-03");
+  await saisir("#pa-abs-du", "2027-01-04");
+  await saisir("#pa-abs-au", "2027-01-08");
+  expect(texte()).toContain("1 bon prévu pour Paul pendant cette absence (mar. 5/1) : pense à le déplacer dans le planning.");
+  // Février : bons illisibles, l'admin est prévenu
+  mockBase.refuserBons = true;
+  await saisir("#pa-abs-au", "2027-02-05");
+  expect(texte()).toContain("Bons de février 2027 non vérifiés : regarde le planning.");
 });

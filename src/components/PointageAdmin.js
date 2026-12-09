@@ -12,7 +12,7 @@ import {
   listeSalaries, plageMois, plageLecture, decompteMois, jourDuDecompte, etatDuJour, lignesDetail, libellePlages,
   libelleBons, nomPointage, joursTravailles, BADGES, ANOMALIES, MOTIF_ADMIN_MIN, MOTIF_MAX, motifAdminOk,
   validerAjoutAdmin, premierDebutDuJour, natureParDefaut, documentAjout, documentAnnulation, idAnnulation, csvMois,
-  nomFichierCsv,
+  nomFichierCsv, premierJourPointe,
 } from "../pointage/decompte";
 import {
   preparerAbsences, occupationDuJour, jourOuvre, documentAbsence, documentAnnulationAbsence, idPlanning, versPlanning,
@@ -72,11 +72,21 @@ async function couvrir(sid, du, au) {
 }
 // Relit [du, au] (↻, après une écriture)
 async function relire(sid, du, au) { garder(sid, du, au, await lireJournal(db, sid, du, au)); }
-// Jour du tout premier pointage (moyenne sur 12 semaines seulement si elles sont pointées)
+// Jour du 1er pointage non annulé (moyenne sur 12 semaines seulement si elles sont pointées ; jours
+// sans pointage signalés à partir de ce jour) : un essai annulé avant le début ne compte pas. Lu par
+// lots dans l'ordre des jours, tant que les premiers jours ne sont faits que de pointages annulés.
+const LOT_PREMIER = 20;
 async function lirePremier(sid) {
-  const s = await getDocsFromServer(query(collection(db, "pointages", sid, "journal"), orderBy("jour"), limit(1)));
-  const j = s.docs.length ? s.docs[0].data().jour : null;
-  cache.premiers.set(sid, typeof j === "string" ? j : null);
+  let depuis = null;
+  for (let tour = 0; tour < 5; tour++) {
+    const contraintes = depuis ? [where("jour", ">=", depuis), orderBy("jour"), limit(LOT_PREMIER)] : [orderBy("jour"), limit(LOT_PREMIER)];
+    const s = await getDocsFromServer(query(collection(db, "pointages", sid, "journal"), ...contraintes));
+    const r = premierJourPointe(s.docs.map((d) => ({ id: d.id, ...d.data() })), s.docs.length < LOT_PREMIER);
+    // Trouvé, journal fini, ou un seul jour plus long qu'un lot : on s'arrête (au pire un peu tôt)
+    if (r.jour || !r.suite || r.suite === depuis) { cache.premiers.set(sid, r.jour || r.suite); return; }
+    depuis = r.suite;
+  }
+  cache.premiers.set(sid, depuis);
 }
 // Bons des semaines du mois, un jour de marge (rapprochement indicatif : rien n'y est écrit).
 // La plage relue remplace tout ce que le cache avait dans cette plage : un bon modifié prend sa
@@ -108,7 +118,8 @@ function photo() {
   const absences = new Map();
   cache.absences.forEach((docs, sid) => absences.set(sid, preparerAbsences(docs)));
   return {
-    journaux, premiers: new Map(cache.premiers), bons: [...cache.bons.values()], absences, erreurAbsences: new Set(cache.erreurAbsences),
+    journaux, premiers: new Map(cache.premiers), bons: [...cache.bons.values()], moisBons: new Set(cache.moisBons),
+    absences, erreurAbsences: new Set(cache.erreurAbsences),
   };
 }
 const SANS_ABSENCE = { toutes: [], actives: [] };
@@ -120,7 +131,7 @@ function calculer(s, mois, src, maintenantMs, indispos) {
   return decompteMois({
     docs: c.docs, mois, maintenantMs, mineur: s.mineur, heuresHebdo: s.heuresHebdo, bons: src.bons, indispos,
     prenom: s.prenom, uid: s.uid, equipe: s.role === "technicien", historiqueDu: c.du, premierJour: src.premiers.has(s.sid) ? src.premiers.get(s.sid) : null,
-    absences: absencesDe(src, s.sid).actives,
+    dateSortie: s.dateSortie, absences: absencesDe(src, s.sid).actives,
   });
 }
 
@@ -142,6 +153,9 @@ const messageErreur = (e) => (e?.code === "permission-denied"
 const messageErreurAbsence = (e) => (e?.code === "permission-denied"
   ? "Refusé par les règles Firestore (absence déjà annulée, ou règles pas encore publiées ?). Actualise avec ↻ puis réessaie."
   : messageErreur(e));
+// Export refusé plutôt qu'un CSV sans les absences (le cabinet de paie ne le verrait pas)
+const messageAbsencesIllisibles = (liste) =>
+  `Absences illisibles pour ${liste.map((s) => s.prenom).join(", ")} : export annulé. Réessaie avec ↻ (règles Firestore ?).`;
 
 // ── Présentation ─────────────────────────────────────────────────────────────
 
@@ -239,6 +253,9 @@ export default function PointageAdmin({ user }) {
   const [exportEnCours, setExportEnCours] = useState(false);
   const [msgExport, setMsgExport] = useState("");
   const [detail, setDetail] = useState(null);   // { sid, jour, types } (types : les 4 boutons d'absence ouverts)
+  // Écriture d'absence en cours (batch et relecture) : rien ne se ferme, rien d'autre ne s'enregistre,
+  // ni salarié ni mois ne changent, sinon le message serait perdu ou la relecture en retard
+  const [envoiAbsence, setEnvoiAbsence] = useState(false);
 
   const maj = useCallback(() => { setDonnees(photo()); setMaintenant(Date.now()); }, []);
 
@@ -354,12 +371,22 @@ export default function PointageAdmin({ user }) {
   }, []);
   const colAbsences = (sid) => collection(db, "pointages", sid, "absences");
   const ecrireAbsence = async (s, remplir) => {
-    const b = writeBatch(db);
-    remplir(b);
-    await b.commit();
-    try { await Promise.all([lireAbsences(s.sid), relireIndispos()]); } catch (e) { console.warn("Absences : relecture impossible", e); }
-    maj();
+    setEnvoiAbsence(true);
+    try {
+      const b = writeBatch(db);
+      remplir(b);
+      await b.commit();
+      try { await Promise.all([lireAbsences(s.sid), relireIndispos()]); } catch (e) { console.warn("Absences : relecture impossible", e); }
+      maj();
+    } finally {
+      setEnvoiAbsence(false);
+    }
   };
+  // Bons des mois d'une absence pas encore lus (congés posés à l'avance : avertissement « bons prévus »)
+  const lireBonsMois = useCallback(async (liste) => {
+    await Promise.all(liste.filter((m) => !cache.moisBons.has(m)).map(lireBons));
+    maj();
+  }, [maj]);
   const actionsAbsence = {
     // Noter, et Prolonger
     noter: (s, v) => ecrireAbsence(s, (b) => {
@@ -384,8 +411,9 @@ export default function PointageAdmin({ user }) {
   const ctxAbsences = (s, analyse) => {
     const a = absencesDe(donnees, s.sid);
     return {
-      s, toutes: a.toutes, actives: a.actives, indispos: base.indispos, salaries: base.salaries, bons: donnees.bons, analyse,
-      actions: actionsAbsence, messageErreur: messageErreurAbsence, erreurLecture: donnees.erreurAbsences.has(s.sid),
+      s, toutes: a.toutes, actives: a.actives, indispos: base.indispos, salaries: base.salaries, bons: donnees.bons,
+      moisBons: donnees.moisBons, lireBons: lireBonsMois, analyse, actions: actionsAbsence, messageErreur: messageErreurAbsence,
+      erreurLecture: donnees.erreurAbsences.has(s.sid), envoi: envoiAbsence,
     };
   };
 
@@ -411,10 +439,13 @@ export default function PointageAdmin({ user }) {
     return b.commit();
   }, [p.jour, p.jourRetenu, v.champs.jour]);
 
+  // Jamais de CSV sans les absences : si celles d'un salarié sont illisibles, l'export est annulé
   const exporter = async (tous) => {
     setMsgExport("");
     if (!tous) {
-      if (decompte && salarie) telecharger(nomFichierCsv(mois, salarie.sid), csvMois([{ prenom: salarie.prenom, decompte }]));
+      if (!decompte || !salarie) return;
+      if (donnees.erreurAbsences.has(salarie.sid)) { setMsgExport(messageAbsencesIllisibles([salarie])); return; }
+      telecharger(nomFichierCsv(mois, salarie.sid), csvMois([{ prenom: salarie.prenom, decompte }]));
       return;
     }
     setExportEnCours(true);
@@ -424,11 +455,16 @@ export default function PointageAdmin({ user }) {
       await Promise.all([
         cache.moisBons.has(mois) ? null : lireBons(mois),
         ...valides.map(async (s) => { await couvrir(s.sid, p.du, p.au); if (!cache.premiers.has(s.sid)) await lirePremier(s.sid); }),
-        ...valides.filter((s) => !cache.absences.has(s.sid)).map((s) => lireAbsences(s.sid)),
+        // Absences pas encore lues, ou dont la dernière lecture a échoué : relues
+        ...valides.filter((s) => !cache.absences.has(s.sid) || cache.erreurAbsences.has(s.sid)).map((s) => lireAbsences(s.sid)),
       ]);
       const src = photo();
-      const now = Date.now();
-      telecharger(nomFichierCsv(mois), csvMois(valides.map((s) => ({ prenom: s.prenom, decompte: calculer(s, mois, src, now, base.indispos) }))));
+      const illisibles = valides.filter((s) => src.erreurAbsences.has(s.sid));
+      if (illisibles.length) setMsgExport(messageAbsencesIllisibles(illisibles));
+      else {
+        const now = Date.now();
+        telecharger(nomFichierCsv(mois), csvMois(valides.map((s) => ({ prenom: s.prenom, decompte: calculer(s, mois, src, now, base.indispos) }))));
+      }
     } catch (e) {
       console.warn("Pointage admin : export impossible", e);
       setMsgExport("Export impossible : lecture refusée ou pas de réseau. Réessaie.");
@@ -438,6 +474,7 @@ export default function PointageAdmin({ user }) {
   };
 
   const voirDecompte = (sid) => {
+    if (envoiAbsence) return;
     setChoix(sid);
     setMois(moisCourant);
     const el = document.getElementById("pa-decompte");
@@ -461,7 +498,7 @@ export default function PointageAdmin({ user }) {
           <p className="pa-sous">{libelleJourLong(auj)}</p>
           <div className="pa-droite">
             {etatJour === "chargement" && <span className="pa-gris pa-petit">Chargement…</span>}
-            <button type="button" className="pa-btn" title="Actualiser" onClick={() => setTour((t) => t + 1)}>↻</button>
+            <button type="button" className="pa-btn" title="Actualiser" disabled={envoiAbsence} onClick={() => setTour((t) => t + 1)}>↻</button>
           </div>
         </div>
         {etatJour === "erreur" && <div className="pa-corps pa-rouge">Lecture impossible : vérifie le réseau, puis ↻.</div>}
@@ -512,16 +549,16 @@ export default function PointageAdmin({ user }) {
       <div className="pa-panel" id="pa-decompte">
         <div className="pa-tete">
           <p className="pa-titre">Décompte</p>
-          <select className="pa-select" value={choix} onChange={(e) => setChoix(e.target.value)} aria-label="Salarié">
+          <select className="pa-select" value={choix} onChange={(e) => setChoix(e.target.value)} aria-label="Salarié" disabled={envoiAbsence}>
             {valides.length === 0 && <option value="">Aucun salarié</option>}
             {valides.map((s) => <option key={s.sid} value={s.sid}>{s.prenom}{s.nom ? ` ${s.nom}` : ""} ({s.sid})</option>)}
           </select>
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
-            <button type="button" className="pa-btn" onClick={() => setMois((m) => ajouterMois(m, -1))} aria-label="Mois précédent">◀</button>
+            <button type="button" className="pa-btn" disabled={envoiAbsence} onClick={() => setMois((m) => ajouterMois(m, -1))} aria-label="Mois précédent">◀</button>
             <b style={{ minWidth: 120, textAlign: "center" }}>{libelleMois(mois)}</b>
-            <button type="button" className="pa-btn" disabled={mois >= moisCourant} onClick={() => setMois((m) => ajouterMois(m, 1))} aria-label="Mois suivant">▶</button>
+            <button type="button" className="pa-btn" disabled={mois >= moisCourant || envoiAbsence} onClick={() => setMois((m) => ajouterMois(m, 1))} aria-label="Mois suivant">▶</button>
           </span>
-          <button type="button" className="pa-btn" title="Relire le mois" onClick={rafraichirDecompte} disabled={!sidChoisi}>↻</button>
+          <button type="button" className="pa-btn" title="Relire le mois" onClick={rafraichirDecompte} disabled={!sidChoisi || envoiAbsence}>↻</button>
           <div className="pa-droite">
             <button type="button" className="pa-btn vert" disabled={!decompte || etatDecompte !== "ok"} onClick={() => exporter(false)}>Exporter le mois (CSV)</button>
             <button type="button" className="pa-btn" disabled={exportEnCours || valides.length === 0} onClick={() => exporter(true)}>{exportEnCours ? "Export…" : "Tous les salariés (CSV)"}</button>
@@ -558,7 +595,8 @@ function Decompte({ s, d, chargement, onJour, ctx, auj }) {
         </div>
         <div className="pa-gris pa-petit">
           Heures au-delà du contrat, alertes et colonne « bons » : indicatif. Le cabinet de paie décide. Une semaine à cheval sur deux mois compte dans le mois de son dimanche.
-          {" "}Les absences ne sont pas du temps de travail : le seuil du contrat ne change pas.
+          {" "}Les absences ne sont pas du temps de travail. Exception : depuis Cass. soc. 10/09/2025, les congés payés comptent pour le seuil des heures sup ; le cabinet l'applique à partir des congés de la semaine (« Au-delà » ne les compte pas).
+          {" "}Moyenne sur 12 semaines : les semaines d'absence n'y comptent pas.
         </div>
       </div>
 
@@ -603,8 +641,13 @@ function Semaine({ sem, onJour }) {
           Au-delà de {sem.contratMinutes / 60} h : <b>{fmtDuree(sem.auDela)}</b>{" "}
           <span className="pa-gris">({sem.compteDansMois ? "indicatif" : `indicatif, compté en ${libelleMois(sem.compteEn)}`})</span>
         </span>
-        {sem.moyenne12 != null && <span className="pa-gris">Moyenne sur 12 semaines : {fmtDuree(sem.moyenne12)}</span>}
+        {sem.moyenne12 != null && (
+          <span className="pa-gris">Moyenne sur 12 semaines : {fmtDuree(sem.moyenne12)}{sem.moyenneSemaines < 12 ? " (absences mises à part)" : ""}</span>
+        )}
         {sem.absences.total > 0 && <span className="pa-gris">Absences : {libelleTotaux(sem.absences)}</span>}
+        {sem.supConges && (
+          <span className="pa-orange" style={{ fontSize: 12 }}>Congés payés cette semaine : heures sup possibles (Cass. soc. 10/09/2025), le cabinet calcule</span>
+        )}
         {sem.alertes.map((a) => <span key={a} className="pa-rouge" style={{ fontSize: 12, fontWeight: 600 }}>{a}</span>)}
       </div>
     </div>
@@ -795,11 +838,11 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
   const boutonAbsence = !mode && !absence && !couvert && (pointe || !jourOuvre(jour));
 
   return (
-    <div className="pa-voile" onClick={(e) => { if (e.target === e.currentTarget && !envoi) onFermer(); }} role="presentation">
+    <div className="pa-voile" onClick={(e) => { if (e.target === e.currentTarget && !envoi && !ctx.envoi) onFermer(); }} role="presentation">
       <div className="pa-fiche" role="dialog" aria-label={`Détail du ${libelleJourLong(jour)}`}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
           <b style={{ fontSize: 15 }}>Détail du {libelleJourLong(jour)} · {s.prenom}</b>
-          <button type="button" className="pa-btn" style={{ marginLeft: "auto" }} onClick={onFermer} disabled={envoi}>Fermer ✕</button>
+          <button type="button" className="pa-btn" style={{ marginLeft: "auto" }} onClick={onFermer} disabled={envoi || ctx.envoi}>Fermer ✕</button>
         </div>
 
         {j && (
