@@ -86,6 +86,18 @@ export function ajouterMois(mois, n) {
   return `${Math.floor(total / 12)}-${deux((total % 12) + 1)}`;
 }
 
+// Écart de l'horloge du téléphone en minutes (positif : le téléphone avance), d'après l'en-tête
+// Date d'une réponse du site, reçue entre t0 et t1 (heure du téléphone). Date est à la seconde
+// près, d'où + 500 ms. L'en-tête Age est ignoré : Vercel date la réponse au moment de l'envoi,
+// même quand elle sort de son cache (Age y vaut alors des heures). null si l'en-tête manque ou
+// si l'aller-retour a pris plus de 5 s (mesure trop imprécise).
+export const ALLER_RETOUR_MAX_MS = 5000;
+export function ecartHorlogeMin(t0, t1, enteteDate) {
+  const s = Date.parse(enteteDate || "");
+  if (!Number.isFinite(s) || !(t1 >= t0) || t1 - t0 > ALLER_RETOUR_MAX_MS) return null;
+  return Math.round(((t0 + t1) / 2 - (s + 500)) / MINUTE) || 0;
+}
+
 // Durée en minutes → « 4 h 35 », « 7 h », « 45 min » (arrondi à l'affichage seulement)
 export function fmtDuree(minutes) {
   const t = Math.max(0, Math.round(minutes || 0));

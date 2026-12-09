@@ -3,14 +3,15 @@ import { collection, getDocs } from "firebase/firestore";
 import { db } from "../firebase";
 import {
   MINUTE, JOUR, jourMq, heureMq, heureChamp, instantMq, ajouterJours, ajouterMois, lundiDe, jourSemaine,
-  libelleJour, libelleJourLong, libelleMois, fmtDuree,
+  libelleJour, libelleJourLong, libelleMois, fmtDuree, ecartHorlogeMin,
 } from "../pointage/tempsMq";
 import {
   LIEUX, MOTIFS_DEROGATION, TEXTE_MAX, longueur, validerLieu, libelleLieu, depuisFile, fusionner, analyser,
   prochaineAction, oublisRecents, totalMinutes, alerteSemaine, ventilerSemaine, ferie,
 } from "../pointage/calcul";
 import {
-  abonner, ajouterFile, envoyer, lireFile, lireJournal, lireRefus, nouvelId, retirerRefus, verifierFile,
+  abonner, ajouterFile, envoyer, garderJournal, lireCache, lireFile, lireJournal, lireRefus, nouvelId, retirerRefus,
+  verifierFile,
 } from "../pointage/file";
 
 // Carte « Mon pointage » (PR 1 « Ma journée ») : visible seulement si la fiche users porte un
@@ -139,11 +140,12 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const prenom = String(profil.prenom || user.displayName || "").split(" ")[0];
 
   const [maintenant, setMaintenant] = useState(() => Date.now());
-  const [serveur, setServeur] = useState([]);
+  // Dernier état connu (cache en mémoire de file.js) : la carte est démontée à l'ouverture d'un bon
+  const [serveur, setServeur] = useState(() => lireCache(sid, uid).serveur);   // null : jamais lu
   const [etat, setEtat] = useState("chargement");   // chargement | ok | erreur
   const [patience, setPatience] = useState(false);
   const [file, setFile] = useState(() => lireFile(sid));
-  const [confirmes, setConfirmes] = useState([]);   // confirmés, pas encore relus sur le serveur
+  const [confirmes, setConfirmes] = useState(() => lireCache(sid, uid).confirmes);   // confirmés, pas encore relus
   const [refus, setRefus] = useState(() => lireRefus(sid));
   const [action, setAction] = useState(null);       // { type, premiere } : confirmation en cours
   const [choix, setChoix] = useState(LIEU_VIDE);
@@ -151,22 +153,23 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const [info, setInfo] = useState("");
   const [declaration, setDeclaration] = useState(null);
   const [historique, setHistorique] = useState(false);
-  const [ecartHorloge, setEcartHorloge] = useState(null);
-  const [absent, setAbsent] = useState(null);
+  const [ecartHorloge, setEcartHorloge] = useState(null);   // minutes, positif : le téléphone avance
+  const [absent, setAbsent] = useState({ jour: null, valeur: null });   // absence dans indispos, pour ce jour-là
+  const [version, setVersion] = useState(0);   // ↻ : l'historique relit aussi le serveur
 
   const charger = useCallback(async () => {
     const auj = jourMq(Date.now());
     try {
       const docs = await lireJournal(db, sid, ajouterJours(auj, -9), ajouterJours(auj, 1));
-      const ids = new Set(docs.map((d) => d.id));
+      garderJournal(sid, uid, docs);
       setServeur(docs);
-      setConfirmes((c) => c.filter((x) => !ids.has(x.id)));
+      setConfirmes(lireCache(sid, uid).confirmes);
       setEtat("ok");
     } catch (e) {
       console.warn("Pointage : lecture du journal impossible", e);
       setEtat("erreur");
     }
-  }, [sid]);
+  }, [sid, uid]);
 
   // Démarrage et ↻ : la file est vérifiée, puis le journal relu
   useEffect(() => { verifierFile(db, sid, uid); charger(); }, [sid, uid, refreshTrigger, charger]);
@@ -176,7 +179,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       if (s !== sid) return;
       setFile(lireFile(sid));
       setRefus(lireRefus(sid));
-      if (evt === "confirme" && item) { setConfirmes((c) => [...c.filter((x) => x.id !== item.id), item]); charger(); }
+      if (evt === "confirme" && item) { setConfirmes(lireCache(sid, uid).confirmes); charger(); }
       if (evt === "refus" && item) setInfo("");
     });
     const enLigne = () => { verifierFile(db, sid, uid); charger(); };
@@ -195,21 +198,23 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   // Pas de réponse du serveur : on laisse pointer quand même au bout de 6 s
   useEffect(() => { const t = setTimeout(() => setPatience(true), 6000); return () => clearTimeout(t); }, []);
 
-  // Horloge du téléphone comparée à l'en-tête Date du site (même origine, aucune donnée envoyée)
+  // Horloge du téléphone comparée à l'en-tête Date du site (même origine, aucune donnée envoyée).
+  // Age n'entre pas en compte : sur Vercel, Date est l'heure de l'envoi, même depuis le cache.
   useEffect(() => {
     let fini = false;
     const t0 = Date.now();
     fetch(`/manifest.json?horloge=${t0}`, { method: "HEAD", cache: "no-store" })
       .then((r) => {
-        // Date est à la seconde près ; Age = temps passé dans un cache intermédiaire
-        const s = Date.parse(r.headers.get("Date") || "") + 500 + (Number(r.headers.get("Age")) || 0) * 1000;
-        if (!fini && Number.isFinite(s)) setEcartHorloge(Math.round(((t0 + Date.now()) / 2 - s) / MINUTE));
+        const e = ecartHorlogeMin(t0, Date.now(), r.headers.get("Date"));
+        if (!fini && e != null) setEcartHorloge(e);
       })
       .catch(() => {});
     return () => { fini = true; };
   }, []);
+  // Correction à retirer de l'heure du téléphone pour retrouver l'heure du serveur (oubli, refus)
+  const corrHorloge = ecartHorloge != null && Math.abs(ecartHorloge) > 2 ? ecartHorloge * MINUTE : 0;
 
-  const docs = useMemo(() => fusionner(serveur, [
+  const docs = useMemo(() => fusionner(serveur || [], [
     ...confirmes.map((c) => ({ ...depuisFile(c), enAttente: false })),
     ...file.map(depuisFile),
   ]), [serveur, confirmes, file]);
@@ -223,23 +228,25 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const oublis = oublisRecents(analyse, maintenant).slice(-3);
   const enAttente = file.filter((i) => maintenant - (i.ajouteLe || 0) > 10000).length;
   const alertes = [...(jourAuj ? jourAuj.alertes : []), alerteSemaine(minutesSemaine, mineur)].filter(Boolean);
-  const pret = etat !== "chargement" || patience;
+  const pret = etat !== "chargement" || patience || serveur != null;
 
-  // Carte orange : des bons aujourd'hui, pas encore pris son poste, pas absent dans indispos
+  // Carte orange : des bons aujourd'hui, pas encore pris son poste, pas absent dans indispos ce jour-là
   const doitCommencer = etat === "ok" && bonsAujourdhui > 0 && prochaine === "debut";
   useEffect(() => {
-    if (!doitCommencer || absent !== null) return;
+    if (!doitCommencer || absent.jour === auj) return;
+    let fini = false;
     getDocs(collection(db, "indispos"))
       .then((s) => {
-        const j = jourMq(Date.now());
-        setAbsent(s.docs.some((d) => {
+        if (fini) return;
+        setAbsent({ jour: auj, valeur: s.docs.some((d) => {
           const i = d.data();
-          return normNom(i.techNom) === normNom(prenom) && i.dateDebut <= j && (i.dateFin || i.dateDebut) >= j;
-        }));
+          return normNom(i.techNom) === normNom(prenom) && i.dateDebut <= auj && (i.dateFin || i.dateDebut) >= auj;
+        }) });
       })
-      .catch(() => setAbsent(false));
-  }, [doitCommencer, absent, prenom]);
-  const orange = doitCommencer && absent === false;
+      .catch(() => { if (!fini) setAbsent({ jour: auj, valeur: false }); });
+    return () => { fini = true; };
+  }, [doitCommencer, absent.jour, auj, prenom]);
+  const orange = doitCommencer && absent.jour === auj && absent.valeur === false;
 
   let statut = "Pas encore commencé aujourd'hui";
   if (analyse.enCours) {
@@ -254,7 +261,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       : `Aujourd'hui ${fmtDuree(jourAuj.minutes)}`;
   }
 
-  const actualiser = () => { setMaintenant(Date.now()); verifierFile(db, sid, uid); charger(); };
+  const actualiser = () => { setMaintenant(Date.now()); setVersion((v) => v + 1); verifierFile(db, sid, uid); charger(); };
 
   const ouvrir = () => {
     setMaintenant(Date.now());
@@ -297,10 +304,11 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const declarer = () => {
     const v = declaration;
     const t = Date.now();
+    const tServeur = t - corrHorloge;   // les règles comparent à l'heure du serveur
     const motif = (v.motif || "").trim();
     if (msDecl == null) { setErreur("Indique l'heure."); return; }
-    if (msDecl > t - MINUTE) { setErreur("Cette heure n'est pas encore passée."); return; }
-    if (msDecl < t - 7 * JOUR + 10 * MINUTE) { setErreur("Plus de 7 jours : demande à la direction de l'ajouter."); return; }
+    if (msDecl > tServeur - MINUTE) { setErreur("Cette heure n'est pas encore passée."); return; }
+    if (msDecl < tServeur - 7 * JOUR + 10 * MINUTE) { setErreur("Plus de 7 jours : demande à la direction de l'ajouter."); return; }
     if (longueur(motif) < 3 || longueur(motif) > 300) { setErreur("Explique en quelques mots pourquoi tu n'as pas pointé (3 à 300 caractères)."); return; }
     let champs = {};
     if (premiereDecl) {
@@ -378,10 +386,12 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
         </div>
       ))}
       {refus.map((r) => {
-        const t = r.heureMs ?? r.heureTelMs;
+        // Pointage direct : heure du téléphone ramenée à l'heure du serveur si l'horloge est fausse
+        const t = r.heureMs ?? (r.heureTelMs - corrHorloge);
         return (
           <div key={r.id} style={encart(ROUGE)}>
             Pointage refusé : {LIBELLE_TYPE[r.type]} du {libelleJour(jourMq(t))} à {heureMq(t)}.{" "}
+            {ecartHorloge >= 55 && `L'heure de ton téléphone avance de ${ecartHorloge} min : mets-la en automatique, puis déclare l'heure. `}
             <button type="button" style={petitLien} onClick={() => ouvrirDeclaration({
               type: r.type, jour: jourMq(t), heure: heureChamp(t), motif: r.motif || "Pointage refusé à l'envoi", depuisRefus: r.id,
               choix: { ...LIEU_VIDE, lieu: r.lieu || "", motifDerogation: r.motifDerogation || "", motifDerogationTexte: r.motifDerogationTexte || "" },
@@ -395,42 +405,44 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
 
       {declaration && (
         <Declaration valeur={declaration} onChange={(v) => { setDeclaration(v); setErreur(""); }} premiere={premiereDecl}
-          erreur={erreur} maintenant={maintenant} onValider={declarer} onAnnuler={() => { setDeclaration(null); setErreur(""); }} />
+          erreur={erreur} maintenant={maintenant - corrHorloge} onValider={declarer} onAnnuler={() => { setDeclaration(null); setErreur(""); }} />
       )}
 
       <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
         <button type="button" style={lien} onClick={() => setHistorique((h) => !h)}>{historique ? "Masquer l'historique" : "Mon historique ›"}</button>
         {!declaration && <button type="button" style={{ ...lien, color: C.gris }} onClick={() => ouvrirDeclaration()}>J'ai oublié de pointer</button>}
       </div>
-      {historique && <Historique sid={sid} file={file} maintenant={maintenant} mineur={mineur} heuresHebdo={heuresHebdo} />}
+      {historique && <Historique sid={sid} recents={docs} version={`${version}-${refreshTrigger}`} maintenant={maintenant}
+        mineur={mineur} heuresHebdo={heuresHebdo} />}
     </div>
   );
 }
 
 const BADGE = { retard: "envoyé en retard", declare: "déclaré", admin: "ajouté par l'admin" };
 
-// Mon historique : semaine par semaine, avec un sélecteur de mois
-function Historique({ sid, file, maintenant, mineur, heuresHebdo }) {
+// Mon historique : semaine par semaine, avec un sélecteur de mois. Le mois est lu sur le serveur à
+// l'ouverture, au changement de mois et sur ↻ ; les pointages récents de la carte (serveur,
+// confirmés, en attente) s'y ajoutent, pour qu'un pointage confirmé ne disparaisse pas.
+function Historique({ sid, recents, version, maintenant, mineur, heuresHebdo }) {
   const moisCourant = jourMq(maintenant).slice(0, 7);
   const [mois, setMois] = useState(moisCourant);
-  const [docs, setDocs] = useState(null);
-  const [erreur, setErreur] = useState(false);
+  const [lu, setLu] = useState(null);   // { cle: 1er jour du mois lu, docs, erreur }
   const premier = `${mois}-01`;
   const dernier = ajouterJours(`${ajouterMois(mois, 1)}-01`, -1);
 
   useEffect(() => {
     let fini = false;
-    setDocs(null);
-    setErreur(false);
     // Semaines complètes, avec un jour de marge de chaque côté (§ 4.4)
     lireJournal(db, sid, ajouterJours(lundiDe(premier), -1), ajouterJours(lundiDe(dernier), 7))
-      .then((d) => { if (!fini) setDocs(d); })
-      .catch(() => { if (!fini) { setErreur(true); setDocs([]); } });
+      .then((d) => { if (!fini) setLu({ cle: premier, docs: d, erreur: false }); })
+      .catch(() => { if (!fini) setLu((x) => ({ cle: premier, docs: x && x.cle === premier ? x.docs : [], erreur: true })); });
     return () => { fini = true; };
-  }, [sid, premier, dernier]);
+  }, [sid, premier, dernier, version]);
 
-  const analyse = useMemo(() => (docs ? analyser(fusionner(docs, file.map(depuisFile)), { maintenantMs: maintenant, mineur }) : null),
-    [docs, file, maintenant, mineur]);
+  const docs = lu && lu.cle === premier ? lu.docs : null;
+  const erreur = !!(lu && lu.cle === premier && lu.erreur);
+  const analyse = useMemo(() => (docs ? analyser(fusionner(docs, recents), { maintenantMs: maintenant, mineur }) : null),
+    [docs, recents, maintenant, mineur]);
   const semaines = [];
   for (let l = lundiDe(premier); l <= dernier; l = ajouterJours(l, 7)) semaines.push(l);
 
@@ -443,7 +455,7 @@ function Historique({ sid, file, maintenant, mineur, heuresHebdo }) {
           onClick={() => setMois((m) => ajouterMois(m, 1))}>▶</button>
       </div>
       {!analyse && <p style={{ fontSize: 12, color: C.gris }}>Chargement…</p>}
-      {erreur && <p style={encart(ORANGE)}>Historique indisponible sans réseau.</p>}
+      {erreur && <p style={encart(ORANGE)}>Pas de réseau : l'historique n'est peut-être pas complet.</p>}
       {analyse && semaines.map((l) => {
         const total = totalMinutes(analyse.jours, l, ajouterJours(l, 6));
         const v = ventilerSemaine(total, heuresHebdo);

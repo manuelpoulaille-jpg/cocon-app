@@ -30,12 +30,33 @@ export const lireFile = (sid) => lire(cleFile(sid));
 export const lireRefus = (sid) => lire(cleRefus(sid));
 const retirer = (cle, id) => ecrire(cle, lire(cle).filter((x) => x.id !== id));
 
+// Dernier journal lu sur le serveur et pointages confirmés depuis, gardés en mémoire tant que
+// l'app reste ouverte. La carte est démontée quand on ouvre un bon ou un autre onglet : à son
+// retour, même sans réseau, elle repart de là au lieu d'une journée vide.
+const journaux = new Map();   // sid → { uid, serveur (null si jamais lu), confirmes }
+export function lireCache(sid, uid) {
+  const c = journaux.get(sid);
+  return c && c.uid === uid ? c : { uid, serveur: null, confirmes: [] };
+}
+export function garderJournal(sid, uid, serveur) {
+  const ids = new Set(serveur.map((d) => d.id));
+  journaux.set(sid, { uid, serveur, confirmes: lireCache(sid, uid).confirmes.filter((x) => !ids.has(x.id)) });
+}
+function garderConfirme(sid, item) {
+  const c = lireCache(sid, item.par);
+  journaux.set(sid, { ...c, confirmes: [...c.confirmes.filter((x) => x.id !== item.id), item] });
+}
+
 export function ajouterFile(sid, item) {
   ecrire(cleFile(sid), [...lireFile(sid).filter((x) => x.id !== item.id), item]);
   prevenir("ajout", sid, item);
 }
 export function retirerRefus(sid, id) { retirer(cleRefus(sid), id); prevenir("refus", sid); }
-function confirmer(sid, item) { retirer(cleFile(sid), item.id); prevenir("confirme", sid, item); }
+function confirmer(sid, item) {
+  retirer(cleFile(sid), item.id);
+  garderConfirme(sid, item);
+  prevenir("confirme", sid, item);
+}
 function refuser(sid, item) {
   retirer(cleFile(sid), item.id);
   ecrire(cleRefus(sid), [...lireRefus(sid).filter((x) => x.id !== item.id), item]);

@@ -1,10 +1,13 @@
 // Calculs du pointage : fonctions pures (aucun accès à Firestore), testées dans calcul.test.js.
 // Les minutes restent exactes : l'arrondi ne se fait qu'à l'affichage.
-import { MINUTE, HEURE, enMs, jourMq, ajouterJours, fmtDuree } from "./tempsMq";
+import { MINUTE, HEURE, enMs, jourMq, debutJourMs, ajouterJours, fmtDuree } from "./tempsMq";
 
 export const ECART_RETARD_MS = 10 * MINUTE;   // au-delà : « envoyé en retard », heure du téléphone retenue
 export const DOUBLON_MS = 2 * MINUTE;         // même type à moins de 2 min : doublon ignoré
-export const EN_COURS_MAX_MS = 10 * HEURE;    // entrée d'un jour précédent encore « en poste » (nuit)
+// Entrée d'un jour précédent : appariée à une sortie à moins de 10 h (travail de nuit), et encore
+// « en poste » au plus 10 h et au plus tard jusqu'à 6 h le lendemain (fin de la nuit, § 4.4)
+export const EN_COURS_MAX_MS = 10 * HEURE;
+export const FIN_NUIT_MS = 6 * HEURE;
 
 // ── Lieu de la 1re prise de poste du jour (décision du 09/12/2026) ──────────────
 export const LIEUX = [
@@ -99,8 +102,9 @@ export function preparer(docs) {
 }
 
 // Périodes : chaque entrée est appariée à la sortie suivante. Une période qui passe minuit
-// reste rattachée au jour de son début. Anomalies : doublon, entrée en double, sortie sans
-// entrée, journée non close.
+// reste rattachée au jour de son début, si elle dure 10 h au plus : au-delà, l'entrée oubliée
+// d'un jour précédent ne ferme pas sur la sortie d'un autre jour (deux anomalies à corriger).
+// Anomalies : doublon, entrée en double, sortie sans entrée, journée non close.
 export function construirePeriodes(liste, maintenantMs = null) {
   const periodes = [];
   const anomalies = [];
@@ -118,6 +122,11 @@ export function construirePeriodes(liste, maintenantMs = null) {
     } else if (!ouverte) {
       signaler("sortie-sans-entree", p);
       continue;
+    } else if (ouverte.jourRetenu !== p.jourRetenu && p.ms - ouverte.ms > EN_COURS_MAX_MS) {
+      signaler("non-close", ouverte);
+      signaler("sortie-sans-entree", p);
+      ouverte = null;
+      continue;
     } else {
       periodes.push({ jour: ouverte.jourRetenu, debut: ouverte, fin: p, debutMs: ouverte.ms, finMs: p.ms, ms: p.ms - ouverte.ms, enCours: false });
       ouverte = null;
@@ -128,7 +137,8 @@ export function construirePeriodes(liste, maintenantMs = null) {
   let enCours = null;
   if (ouverte) {
     const now = maintenantMs;
-    if (now != null && (ouverte.jourRetenu === jourMq(now) || now - ouverte.ms < EN_COURS_MAX_MS)) {
+    const nuit = (t) => t - ouverte.ms < EN_COURS_MAX_MS && t < debutJourMs(ajouterJours(ouverte.jourRetenu, 1)) + FIN_NUIT_MS;
+    if (now != null && (ouverte.jourRetenu === jourMq(now) || nuit(now))) {
       enCours = { jour: ouverte.jourRetenu, debut: ouverte, fin: null, debutMs: ouverte.ms, finMs: Math.max(now, ouverte.ms), ms: Math.max(0, now - ouverte.ms), enCours: true };
       periodes.push(enCours);
     } else {

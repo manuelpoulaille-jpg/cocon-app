@@ -1,6 +1,6 @@
 import {
   enMs, jourMq, heureMq, instantMq, ajouterJours, ajouterMois, lundiDe, jourSemaine,
-  libelleJour, libelleJourLong, libelleMois, fmtDuree, MINUTE,
+  libelleJour, libelleJourLong, libelleMois, fmtDuree, ecartHorlogeMin, MINUTE,
 } from "./tempsMq";
 import {
   validerLieu, libelleLieu, heureRetenue, fusionner, depuisFile, analyser, prochaineAction,
@@ -44,6 +44,16 @@ describe("heure de Martinique (UTC-4)", () => {
     expect(fmtDuree(420)).toBe("7 h");
     expect(fmtDuree(45)).toBe("45 min");
     expect(fmtDuree(473.4)).toBe("7 h 53");
+  });
+  test("écart d'horloge : en-tête Date seul, Age ignoré, aller-retour lent écarté", () => {
+    const srv = Date.UTC(2026, 11, 9, 17, 20, 45);
+    const date = new Date(srv).toUTCString();
+    expect(ecartHorlogeMin(srv + 400, srv + 600, date)).toBe(0);
+    expect(ecartHorlogeMin(srv + 5 * MINUTE, srv + 5 * MINUTE + 300, date)).toBe(5);
+    expect(ecartHorlogeMin(srv - 15 * MINUTE, srv - 15 * MINUTE + 300, date)).toBe(-15);
+    expect(ecartHorlogeMin(srv, srv + 6000, date)).toBeNull();
+    expect(ecartHorlogeMin(srv, srv + 300, null)).toBeNull();
+    expect(ecartHorlogeMin(srv, srv + 300, "n'importe quoi")).toBeNull();
   });
   test("conversion des instants", () => {
     expect(enMs({ toMillis: () => 5 })).toBe(5);
@@ -153,6 +163,32 @@ describe("périodes et totaux", () => {
     expect(Math.round(a.jours.get(J).minutes)).toBe(300);
     const matin = analyser([app("entree", veille, "13:00")], { maintenantMs: A(J, "7:00") });
     expect(prochaineAction(matin, A(J, "7:00"))).toBe("debut");
+  });
+  test("travail de nuit : 22:00 → 5:00 le lendemain reste une seule période", () => {
+    const d = [app("entree", J, "22:00"), app("sortie", "2026-12-15", "5:00")];
+    const a = analyser(d, { maintenantMs: A("2026-12-15", "9:00") });
+    expect(a.anomalies).toEqual([]);
+    expect(Math.round(a.jours.get(J).minutes)).toBe(420);
+  });
+  test("fin oubliée lundi, fin déclarée mardi midi : pas de période de 29 h", () => {
+    const mardi = "2026-12-15";
+    const d = [app("entree", J, "7:00"), { id: "o1", type: "sortie", source: "oubli", heureMs: A(mardi, "12:00"), jour: mardi, motif: "oubli" }];
+    const a = analyser(d, { maintenantMs: A(mardi, "12:30") });
+    expect(a.anomalies.map((x) => [x.type, x.jour])).toEqual([["non-close", J], ["sortie-sans-entree", mardi]]);
+    expect(a.jours.get(J).minutes).toBe(0);
+    expect(a.jours.get(J).alertes).toEqual([]);
+    expect(oublisRecents(a, A(mardi, "12:30")).map((x) => [x.type, x.jour])).toEqual([["non-close", J]]);
+  });
+  test("entrée du soir oubliée : le lendemain à 7:00, on recommence", () => {
+    const mardi = "2026-12-15";
+    const d = [app("entree", J, "7:00"), app("sortie", J, "12:00"), app("entree", J, "21:30")];
+    const matin = analyser(d, { maintenantMs: A(mardi, "7:00") });
+    expect(matin.enCours).toBeNull();
+    expect(prochaineAction(matin, A(mardi, "7:00"))).toBe("debut");
+    expect(oublisRecents(matin, A(mardi, "7:00")).map((x) => [x.type, x.jour, heureMq(x.ms)])).toEqual([["non-close", J, "21:30"]]);
+    expect(Math.round(matin.jours.get(J).minutes)).toBe(300);
+    const nuit = analyser(d, { maintenantMs: A(mardi, "5:00") });
+    expect(prochaineAction(nuit, A(mardi, "5:00"))).toBe("sortie");
   });
   test("sortie sans entrée", () => {
     const a = analyser([app("sortie", J, "17:00")], { maintenantMs: A(J, "18:00") });
