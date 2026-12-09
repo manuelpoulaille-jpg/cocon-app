@@ -4,7 +4,7 @@ import {
   listeSalaries, auteur, plageMois, plageLecture, decompteMois, etatDuJour, bonsDuSalarie, bonsParJour, libelleBons,
   absenceDuJour, lignesDetail, validerAjoutAdmin, documentAjout, documentAnnulation, idAnnulation, annulable,
   premierDebutDuJour, natureParDefaut, motifAdminOk, csvMois, cellule, hmin, decimal, nomFichierCsv, ENTETE_CSV,
-  jourDuDecompte, horodatage, indispoDuJour, bonsPendantAbsence,
+  jourDuDecompte, horodatage, indispoDuJour, bonsPendantAbsence, premierJourPointe,
 } from "./decompte";
 import { preparerAbsences, occupationDuJour } from "./absences";
 
@@ -39,6 +39,9 @@ describe("salariés et plages", () => {
     expect(l.map((s) => [s.prenom, s.sid, s.heuresHebdo, s.mineur, s.valide])).toEqual([
       ["Alice", "s02", 35, true, true], ["Bruno", "s 03", 35, false, false], ["Paul", "s01", 35, false, true],
     ]);
+    expect(l.map((s) => s.dateSortie)).toEqual([null, null, null]);
+    expect(listeSalaries([{ id: "u4", prenom: "Lina", salarie: "s04", dateSortie: "2026-12-18" }])[0].dateSortie).toBe("2026-12-18");
+    expect(listeSalaries([{ id: "u4", prenom: "Lina", salarie: "s04", dateSortie: "18/12/2026" }])[0].dateSortie).toBeNull();
     expect(auteur("u1", l)).toBe("Paul");
     expect(auteur("u-admin", l)).toBe("admin");
   });
@@ -604,6 +607,70 @@ describe("absences RH dans le décompte", () => {
       expect(c.some((x) => x[0] === "2026-12-02")).toBe(false);
       expect(c.some((x) => x[0] === "2026-12-03")).toBe(false);
     });
+    test("demi-journée notée un jour d'ancienne indispo, sans pointage : l'autre demi-journée est signalée", () => {
+      const abs = actives([absDoc("m1", "conges", "2026-12-10", "2026-12-10", "matin", "midi"),
+        absDoc("m2", "conges", "2026-12-11", "2026-12-11", "matin", "midi")]);
+      const ind = [
+        { id: "i1", techNom: "Paul", dateDebut: "2026-12-10", dateFin: "2026-12-10", motif: "Congé" },
+        { id: "i2", techNom: "Paul", dateDebut: "2026-12-11", dateFin: "2026-12-11", motif: "Jour férié" },
+      ];
+      const v = decembre([], { absences: abs, indispos: ind, premierJour: "2026-12-01" }).aVerifier
+        .filter((a) => a.jour >= "2026-12-10" && a.jour <= "2026-12-11").map((a) => [a.jour, a.code, a.texte]);
+      // « Jour férié » au planning (fermeture) : rien à noter
+      expect(v).toEqual([["2026-12-10", "manque", "Demi-journée d'absence notée, aucun pointage"]]);
+    });
+    test("après la date de sortie : plus de jour sans pointage signalé", () => {
+      const jours = (extra) => decompteMois({ docs: [], mois: "2026-12", maintenantMs: A("2026-12-29", "10:00"), ...paul, premierJour: "2026-12-01", ...extra })
+        .aVerifier.filter((a) => a.code === "manque").map((a) => a.jour);
+      expect(jours({ dateSortie: "2026-12-04" })).toEqual(["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]);
+      expect(jours({})).toHaveLength(19);
+    });
+  });
+
+  test("1er pointage non annulé : un essai annulé ne compte pas ; dernier jour d'un lot incomplet pas jugé", () => {
+    const essai = pt("debut", "2026-12-09", "7:00", { id: "e1", lieu: "depot-kerlys" });
+    const annul = { id: "annul-e1", type: "annulation", annule: "e1", jour: "2026-12-09", source: "admin", motif: "essai" };
+    const vrai = pt("debut", "2026-12-14", "7:00", { id: "v1", lieu: "depot-kerlys" });
+    expect(premierJourPointe([essai, annul, vrai], true)).toEqual({ jour: "2026-12-14", suite: null });
+    expect(premierJourPointe([essai, annul], true)).toEqual({ jour: null, suite: null });
+    expect(premierJourPointe([], true)).toEqual({ jour: null, suite: null });
+    // Lot plein : le dernier jour lu peut manquer d'une annulation, on relit à partir de lui
+    expect(premierJourPointe([essai, annul, vrai], false)).toEqual({ jour: null, suite: "2026-12-14" });
+    expect(premierJourPointe([essai], false)).toEqual({ jour: null, suite: "2026-12-09" });
+    expect(premierJourPointe([essai, vrai], false)).toEqual({ jour: "2026-12-09", suite: null });
+  });
+
+  test("moyenne sur 12 semaines : les semaines d'absence sont neutres", () => {
+    const docs = [];
+    const conges = ["2026-11-30", "2026-12-07"];
+    // 10 semaines de 50 h (5 jours de 10 h) et 2 semaines de congés, jusqu'à celle du 14/12
+    for (let lundi = "2026-09-28"; lundi <= "2026-12-14"; lundi = ajouterJours(lundi, 7)) {
+      if (conges.includes(lundi)) continue;
+      for (let i = 0; i < 5; i++) docs.push(...journee(ajouterJours(lundi, i), "7:00", "12:00", "12:30", "17:30"));
+    }
+    const ctx = { historiqueDu: "2026-09-13", premierJour: "2026-09-28" };
+    // Sans les absences notées : 500 h / 12 = 41 h 40, pas d'alerte
+    expect(decembre(docs, ctx).semaines[2].moyenne12).toBeCloseTo(500 * 60 / 12);
+    const absences = actives([absDoc("c1", "conges", "2026-11-30", "2026-12-11")]);
+    const s = decembre(docs, { ...ctx, absences }).semaines[2];
+    expect(s.moyenne12).toBe(50 * 60);
+    expect(s.moyenneSemaines).toBe(10);
+    expect(s.alertes).toContain("Plus de 44 h de moyenne sur 12 semaines (50 h)");
+    // Absent presque tout le temps : pas de moyenne
+    const longue = actives([absDoc("m1", "maladie", "2026-09-28", "2026-12-18")]);
+    expect(decembre(docs, { ...ctx, absences: longue }).semaines[2].moyenne12).toBeNull();
+  });
+
+  test("congés payés et heures au-delà du contrat (Cass. soc. 10/09/2025) : signalés, pas comptés", () => {
+    const docs = ["2026-12-14", "2026-12-15", "2026-12-16"].flatMap((j) => journee(j, "7:00", "12:00", "12:30", "17:30"));
+    const conges = actives([absDoc("c1", "conges", "2026-12-17", "2026-12-18")]);
+    const s = decembre(docs, { absences: conges }).semaines[2];
+    expect([s.minutes, s.auDela, s.supConges]).toEqual([30 * 60, 0, true]);
+    // 30 h + 1 jour de congés (7 h) = 37 h > 35 h : signalé ; sans congés, ou autre absence : non
+    expect(decembre(docs, { absences: actives([absDoc("c1", "conges", "2026-12-17", "2026-12-17")]) }).semaines[2].supConges).toBe(true);
+    expect(decembre(docs).semaines[2].supConges).toBe(false);
+    expect(decembre(docs, { absences: actives([absDoc("m1", "maladie", "2026-12-17", "2026-12-18")]) }).semaines[2].supConges).toBe(false);
+    expect(decembre(docs.slice(0, 4), { absences: conges }).semaines[2].supConges).toBe(false);
   });
 
   test("état du jour : absent sans pointage, ou pointé avec « absence notée »", () => {
@@ -616,6 +683,29 @@ describe("absences RH dans le décompte", () => {
     const docs = [pt("debut", J, "7:00", { lieu: "depot-kerlys" })];
     expect(etatDuJour(analyser(docs, { maintenantMs: now }), now, occ)).toMatchObject({ etat: "en-poste", texte: "En poste depuis 7:00", absenceNotee: true });
     expect(etatDuJour(analyser([], { maintenantMs: now }), now)).toMatchObject({ etat: "pas-commence", absenceNotee: false });
+  });
+
+  test("état du jour, demi-journée : absent seulement pendant la demi-journée notée", () => {
+    const J = "2026-12-14";
+    const apresMidi = occupationDuJour(actives([absDoc("c1", "conges", J, J, "apres-midi", "soir")]), J);
+    const matin = occupationDuJour(actives([absDoc("c2", "conges", J, J, "matin", "midi")]), J);
+    const etat = (docs, hhmm, occ) => etatDuJour(analyser(docs, { maintenantMs: A(J, hhmm) }), A(J, hhmm), occ);
+    // Congés l'après-midi : le matin, il doit venir
+    expect(etat([], "10:00", apresMidi)).toMatchObject({ etat: "pas-commence", texte: "Pas encore commencé · absent l'après-midi" });
+    expect(etat([], "13:00", apresMidi)).toMatchObject({ etat: "absent", texte: "Absent l'après-midi" });
+    // Congés le matin : l'après-midi, il doit venir
+    expect(etat([], "11:59", matin)).toMatchObject({ etat: "absent", texte: "Absent le matin" });
+    expect(etat([], "14:00", matin)).toMatchObject({ etat: "pas-commence", texte: "Pas encore commencé · absent le matin" });
+    // Matin travaillé, après-midi en congés : normal, pas d'« absence notée »
+    const matinee = [pt("debut", J, "7:00", { lieu: "depot-kerlys" }), pt("fin", J, "12:05")];
+    expect(etat(matinee, "15:00", apresMidi)).toMatchObject({ etat: "terminee", absenceNotee: false });
+    expect(etat(matinee.slice(0, 1), "10:00", apresMidi)).toMatchObject({ etat: "en-poste", absenceNotee: false });
+    // Toujours au travail pendant les congés, ou revenu de pause l'après-midi : signalé
+    expect(etat(matinee.slice(0, 1), "13:00", apresMidi)).toMatchObject({ etat: "en-poste", absenceNotee: true });
+    const reprise = [pt("debut", J, "7:00", { lieu: "depot-kerlys" }), pt("pause", J, "11:00"), pt("reprise", J, "13:00"), pt("fin", J, "15:00")];
+    expect(etat(reprise, "16:00", apresMidi)).toMatchObject({ etat: "terminee", absenceNotee: true });
+    // Arrivé l'après-midi après des congés le matin : normal
+    expect(etat([pt("debut", J, "13:00", { lieu: "depot-kerlys" })], "14:00", matin)).toMatchObject({ etat: "en-poste", absenceNotee: false });
   });
 
   test("bons pendant une absence : « Equipe » et bons terminés exclus, bon de 2 jours compté", () => {
