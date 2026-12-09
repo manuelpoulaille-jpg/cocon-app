@@ -545,7 +545,8 @@ export const motifAdminOk = (m) => {
   const n = longueur((m || "").trim());
   return n >= MOTIF_ADMIN_MIN && n <= MOTIF_MAX;
 };
-// « Corriger » sans motif saisi : motif de l'annulation de l'original (cas 4, 5 caractères au moins)
+// « Corriger » sans motif saisi : motif de l'annulation de l'original (cas 4, 5 caractères au moins) ;
+// motif saisi trop court : préfixé par ce texte (motifAnnulationCorrection)
 export const MOTIF_CORRECTION = "Corrigé par l'administrateur";
 export const idAnnulation = (id) => `annul-${id}`;
 
@@ -595,11 +596,18 @@ export function documentAjout(v, uid, fb, remplace = null) {
 export function documentAnnulation(p, motif, uid, fb) {
   return { type: "annulation", annule: p.id, jour: p.jour, source: "admin", motif: String(motif || "").trim(), par: uid, creeLe: fb.serveur() };
 }
-//   Correction (cas 4 + cas 3, même batch) : l'annulation de l'original reprend le motif saisi,
-//   sinon « Corrigé par l'administrateur » ; le nouveau pointage porte remplace
+//   Correction (cas 4 + cas 3, même batch) : l'annulation de l'original reprend le motif saisi s'il
+//   passe le cas 4 (5 caractères au moins) ; un motif plus court (des initiales…) est préfixé :
+//   « Corrigé par l'administrateur : AB » ; sans motif, « Corrigé par l'administrateur ».
+//   Le nouveau pointage garde le motif saisi tel quel (cas 3 : 1 caractère suffit) et porte remplace.
+export const motifAnnulationCorrection = (motif) => {
+  const m = motifFacultatif(motif);   // sans espaces autour, 300 caractères au plus
+  if (motifAdminOk(m)) return m;
+  return m ? `${MOTIF_CORRECTION} : ${m}` : MOTIF_CORRECTION;
+};
 export function documentsCorrection(p, v, uid, fb) {
   return {
-    annulation: documentAnnulation(p, v.champs.motif || MOTIF_CORRECTION, uid, fb),
+    annulation: documentAnnulation(p, motifAnnulationCorrection(v.champs.motif), uid, fb),
     ajout: documentAjout(v, uid, fb, p.id),
   };
 }

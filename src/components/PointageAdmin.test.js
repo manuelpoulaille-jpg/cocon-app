@@ -295,6 +295,22 @@ test("corriger sans motif : l'annulation de l'original porte « Corrigé par l'a
   expect(texte()).not.toContain("Motif :");
 });
 
+test("corriger avec un motif court (initiales) : l'annulation reçoit « Corrigé par l'administrateur : AB »", async () => {
+  await cliquerEl(ligneDe("Paul"));
+  await cliquer("Corriger l'heure");
+  await saisir("#pa-heure", "06:30");
+  await saisir("#pa-motif", "AB");
+  await cliquer("Enregistrer la correction");
+  expect(mockEcrits).toHaveLength(1);
+  const [annul, ajout] = mockEcrits[0].batch;
+  expect(annul).toEqual({
+    chemin: "pointages/s01/journal/annul-p1",
+    data: { type: "annulation", annule: "p1", jour: J, source: "admin", motif: "Corrigé par l'administrateur : AB", par: admin, creeLe: "serveur" },
+  });
+  expect(ajout.data).toMatchObject({ motif: "AB", remplace: "p1", heure: { ms: A("6:30") } });
+  expect(texte()).toContain("Correction enregistrée : Début de journée 7:00 → Début de journée 6:30.");
+});
+
 test("bons relus : la lecture la plus récente l'emporte, même après un autre mois", async () => {
   mockBase.bons = [{ id: "b1", data: { techNom: "Paul", datePrevue: J } }];
   await cliquer("↻");

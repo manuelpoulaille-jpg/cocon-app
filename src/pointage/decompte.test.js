@@ -2,7 +2,7 @@ import { instantMq, ajouterJours, MINUTE, HEURE } from "./tempsMq";
 import { NATURES, analyser } from "./calcul";
 import {
   listeSalaries, auteur, plageMois, plageLecture, decompteMois, etatDuJour, bonsDuSalarie, bonsParJour, libelleBons,
-  absenceDuJour, lignesDetail, validerAjoutAdmin, documentAjout, documentAnnulation, documentsCorrection, idAnnulation, annulable,
+  absenceDuJour, lignesDetail, validerAjoutAdmin, documentAjout, documentAnnulation, documentsCorrection, motifAnnulationCorrection, idAnnulation, annulable,
   premierDebutDuJour, natureParDefaut, motifAdminOk, MOTIF_CORRECTION, csvMois, cellule, hmin, decimal, nomFichierCsv, ENTETE_CSV,
   jourDuDecompte, horodatage, indispoDuJour, bonsPendantAbsence, premierJourPointe,
 } from "./decompte";
@@ -487,6 +487,22 @@ describe("corrections de l'admin (cas 3 et 4 des règles)", () => {
     const avec = documentsCorrection(p, validerAjoutAdmin({ ...ok, motif: " parti à 16:00, AB " }, now), "adm", fb);
     expect(avec.annulation.motif).toBe("parti à 16:00, AB");
     expect(avec.ajout).toMatchObject({ motif: "parti à 16:00, AB", remplace: "x1" });
+  });
+  test("correction avec un motif de 1 à 4 caractères : l'annulation reste valide pour le cas 4, l'ajout garde le motif", () => {
+    const p = { ...pt("fin", "2026-12-14", "16:00", { id: "x1" }), jour: "2026-12-14" };
+    ["x", "AB", "RAS", "abcd", " tél "].forEach((m) => {
+      const v = validerAjoutAdmin({ ...ok, motif: m }, now);
+      expect(v.ok).toBe(true);
+      const c = documentsCorrection(p, v, "adm", fb);
+      expect(c.annulation.motif).toBe(`Corrigé par l'administrateur : ${m.trim()}`);
+      expect(motifAdminOk(c.annulation.motif)).toBe(true);   // motifOk(motif, 5) du cas 4
+      expect(c.ajout.motif).toBe(m.trim());                   // cas 3 : 1 caractère suffit
+    });
+    // 5 caractères ou plus : repris tel quel ; vide ou espaces : le texte seul
+    expect(motifAnnulationCorrection("vu ok")).toBe("vu ok");
+    expect(motifAnnulationCorrection("  ")).toBe(MOTIF_CORRECTION);
+    expect(motifAnnulationCorrection(undefined)).toBe(MOTIF_CORRECTION);
+    expect(motifAdminOk(motifAnnulationCorrection("a".repeat(300)))).toBe(true);
   });
   test("annulation : id annul-<id>, champ jour du pointage visé, exactement les champs du cas 4", () => {
     const p = { ...pt("fin", "2026-12-14", "16:00", { id: "x1" }), jour: "2026-12-14" };

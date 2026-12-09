@@ -433,7 +433,8 @@ export default function PointageAdmin({ user }) {
     () => setDoc(doc(db, "pointages", s.sid, "journal", idAnnulation(p.id)), documentAnnulation(p, motif, uid, FB)),
     [p.jour, p.jourRetenu]);
   // Corriger = annuler + ajouter avec remplace, dans un seul batch (la règle de l'ajout l'exige).
-  // Sans motif saisi, l'annulation porte « Corrigé par l'administrateur ».
+  // Sans motif saisi, l'annulation porte « Corrigé par l'administrateur » ; avec un motif de moins de
+  // 5 caractères (refusé par le cas 4), « Corrigé par l'administrateur : <motif> ».
   const corriger = (s, p, v) => ecrire(s, () => {
     const b = writeBatch(db);
     const { annulation, ajout } = documentsCorrection(p, v, uid, FB);
@@ -904,7 +905,7 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
               </div>
             )}
             {mode && mode.p && mode.p.id === l.id && mode.type === "corriger" &&
-              formulaire(`Corriger le pointage « ${nomPointage(l.p)} »`, "L'original est annulé et le nouveau pointage ajouté en une seule écriture. L'original reste visible, barré, avec le motif saisi ou, sans motif, « Corrigé par l'administrateur ».", "Enregistrer la correction")}
+              formulaire(`Corriger le pointage « ${nomPointage(l.p)} »`, "L'original est annulé et le nouveau pointage ajouté en une seule écriture. L'original reste visible, barré, avec le motif saisi ou, sans motif, « Corrigé par l'administrateur » (un motif de moins de 5 caractères est ajouté à la suite).", "Enregistrer la correction")}
           </div>
         ))}
 
