@@ -4,12 +4,12 @@
 // indicatives : le cabinet de paie applique sa convention.
 import {
   MINUTE, HEURE, JOUR, enMs, jourMq, heureMq, instantMq, debutJourMs, ajouterJours, ajouterMois, jourSemaine, lundiDe,
-  libelleJour, libelleMois, fmtDuree,
+  libelleJour, libelleJourLong, libelleMois, fmtDuree,
 } from "./tempsMq";
 import {
-  NATURES, LIEUX, MOTIFS_DEROGATION, analyser, etatPointage, estDebut, libelleLieu, libelleNature, natureDe,
+  NATURES, LIEUX, MOTIFS_DEROGATION, analyser, etatPointage, libelleLieu, libelleNature, natureDe, labelMotif, lieuRequis,
   segmentsJour, totalMinutes, alerteSemaine, validerLieu, longueur, ferie, pointagesJournee, journeeEnCours,
-  MOTIF_MAX, motifFacultatif,
+  MOTIF_MAX, motifFacultatif, dejaDansJournee,
 } from "./calcul";
 import {
   estCopiePlanning, jourOuvre, jourValide, occupationDuJour, libelleDuJour, fractionDuJour, totauxAbsences, joursOuvresAbsence,
@@ -274,9 +274,12 @@ function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos,
   const segments = segmentsJour(periodes);
   const pointages = pointagesJournee(analyse, jour);
   const premiere = j ? j.premiereEntree : null;
+  // Fin de journée (non annulée) de la journée : porte le lieu de fin. La dernière, si d'anciennes
+  // données en ont plusieurs.
+  const fin = pointages.filter((p) => !p.annule && natureDe(p) === "fin").pop() || null;
   const badges = new Set();
   pointages.forEach((p) => { if (p.annule) badges.add("annule"); else if (p.badge) badges.add(p.badge); });
-  if (premiere && premiere.lieu === "derogation") badges.add("derogation");
+  if ((premiere && premiere.lieu === "derogation") || (fin && fin.lieu === "derogation")) badges.add("derogation");
   if (periodes.some((p) => toucheNuit(p))) badges.add("nuit");
   const alertes = j ? [...j.alertes] : [];
   if (mineur && periodes.some((p) => toucheNuit(p, NUIT_DEBUT_MINEUR))) alertes.push(ALERTE_NUIT_MINEUR);
@@ -307,6 +310,10 @@ function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos,
     lieu: premiere ? libelleLieu(premiere) : "",
     derogation: !!premiere && premiere.lieu === "derogation",
     sansLieu: !!premiere && !lieuValide(premiere),
+    // Lieu de fin (décision du 09/12/2026) ; une fin sans lieu (ancienne version) n'est pas signalée
+    fin,
+    lieuFin: fin ? libelleLieu(fin) : "",
+    derogationFin: !!fin && fin.lieu === "derogation",
     badges: ORDRE_BADGES.filter((b) => badges.has(b)),
     alertes,
     anomalies: j ? j.anomalies : [],
@@ -335,6 +342,7 @@ function aVerifierJour(d, auj, premierJour = null, dateSortie = null) {
   const ajout = (code, texte) => l.push({ jour: d.jour, code, texte });
   if (d.derogation) ajout("lieu", d.lieu);
   if (d.sansLieu) ajout("lieu", "Début de journée sans lieu");
+  if (d.derogationFin) ajout("lieu", `Fin de journée en dérogation : ${motifDerogation(d.fin)}`);
   d.anomalies.filter((a) => a.type !== "doublon").forEach((a) => ajout("anomalie", `${nomPointage(a.pointage)} : ${ANOMALIES[a.type]}`));
   d.pointages.filter((p) => !p.annule).forEach((p) => {
     if (p.badge === "retard") ajout("retard", `${nomPointage(p)} : envoyé en retard (reçu à ${heureMq(p.heureMs)}${jourMq(p.heureMs) !== d.jour ? ` le ${libelleJour(jourMq(p.heureMs))}` : ""})`);
@@ -554,22 +562,16 @@ export const idAnnulation = (id) => `annul-${id}`;
 // Nature proposée pour corriger un pointage ancien sans nature (même choix que la file d'envoi)
 export const natureParDefaut = (p) => natureDe(p) || (p.type === "entree" ? (p.lieu ? "debut" : "reprise") : "pause");
 
-// Un « Début de journée » à l'instant ms est-il le 1er du jour ? (le lieu est alors obligatoire)
-// ignorerId : le pointage en cours de correction
-export function premierDebutDuJour(analyse, ms, ignorerId = null) {
-  const j = analyse.jours.get(jourMq(ms));
-  return !(j && j.pointages.some((p) => p.id !== ignorerId && estDebut(p) && p.ms < ms));
-}
-
 const ERREURS_LIEU = {
-  "Choisis ton dépôt.": "Choisis le lieu du début de journée.",
+  "Choisis ton dépôt.": "Choisis le lieu.",
   "Dis pourquoi tu n'es pas au dépôt.": "Choisis le motif de la dérogation.",
 };
 
-// Saisie de l'admin → champs du pointage, ou l'erreur à afficher.
+// Saisie de l'admin (ajout ou correction) → champs du pointage, ou l'erreur à afficher.
 // v : { nature, date (AAAA-MM-JJ), heure (HH:MM), motif, lieu, motifDerogation, motifDerogationTexte }
-// lieuRequis : 1er début de journée du jour. Sinon, le lieu reste facultatif (vérifié s'il est donné).
-export function validerAjoutAdmin(v, maintenantMs, { lieuRequis = false } = {}) {
+// Lieu obligatoire pour chaque début et chaque fin de journée (décision du 09/12/2026) : un dépôt, ou
+// la dérogation avec son motif. Jamais de lieu sur une pause ni une fin de pause.
+export function validerAjoutAdmin(v, maintenantMs) {
   const nature = v.nature;
   if (!NATURES[nature]) return { ok: false, erreur: "Choisis la nature du pointage." };
   const ms = /^\d{4}-\d{2}-\d{2}$/.test(v.date || "") ? instantMq(v.date, v.heure) : null;
@@ -578,7 +580,7 @@ export function validerAjoutAdmin(v, maintenantMs, { lieuRequis = false } = {}) 
   if (ms < maintenantMs - ADMIN_MAX_MS + HEURE) return { ok: false, erreur: "Plus de 400 jours : trop ancien pour être ajouté ici." };
   const motif = motifFacultatif(v.motif);   // facultatif : jamais d'erreur sur le motif
   let lieu = {};
-  if (nature === "debut" && (lieuRequis || v.lieu)) {
+  if (lieuRequis(nature)) {
     const r = validerLieu({ lieu: v.lieu, motifDerogation: v.motifDerogation, motifDerogationTexte: v.motifDerogationTexte });
     if (!r.ok) return { ok: false, erreur: ERREURS_LIEU[r.erreur] || r.erreur };
     lieu = r.champs;
@@ -586,9 +588,22 @@ export function validerAjoutAdmin(v, maintenantMs, { lieuRequis = false } = {}) 
   return { ok: true, ms, champs: { type: NATURES[nature].type, nature, jour: jourMq(ms), source: "admin", ...(motif ? { motif } : {}), ...lieu } };
 }
 
+// Un seul début et une seule fin par journée (décision du 09/12/2026) : l'ajout d'un 2e est refusé.
+// « Corriger » reste possible : l'original (corrige) est annulé dans le même batch et ne compte pas.
+// v : résultat de validerAjoutAdmin ; docs : journal du salarié. "" si rien ne s'y oppose.
+export function erreurUniciteAdmin(docs, v, { corrige = null, maintenantMs = null } = {}) {
+  if (!v || !v.ok || !lieuRequis(v.champs.nature)) return "";
+  const d = dejaDansJournee(docs, v.champs.nature, v.ms, { ignorerId: corrige ? corrige.id : null, maintenantMs, source: "admin" });
+  if (!d) return "";
+  const quoi = v.champs.nature === "debut" ? "un début de journée" : "une fin de journée";
+  return corrige
+    ? `Il y a déjà ${quoi} le ${libelleJourLong(d.jour)}, à ${heureMq(d.pointage.ms)} : corrige plutôt ce pointage.`
+    : `Il y a déjà ${quoi} le ${libelleJourLong(d.jour)} : utilise « Corriger ».`;
+}
+
 // Documents écrits (champs exacts des règles). fb : { depuisMs: Timestamp.fromMillis, serveur: serverTimestamp }
 //   Ajout (cas 3) : type, nature, heure, jour, source 'admin', par, creeLe, motif éventuel (jamais vide),
-//   lieu éventuel, remplace éventuel
+//   lieu (toujours sur un début ou une fin de journée, jamais sur les autres natures), remplace éventuel
 export function documentAjout(v, uid, fb, remplace = null) {
   return { ...v.champs, heure: fb.depuisMs(v.ms), par: uid, creeLe: fb.serveur(), ...(remplace ? { remplace } : {}) };
 }
@@ -628,16 +643,18 @@ export function cellule(v) {
   return /[";]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+// « Lieu de fin » (décision du 09/12/2026) : ajoutée à la fin, pour ne pas décaler les autres colonnes
 export const ENTETE_CSV = [
   "Date", "Salarié", "Début", "Fin", "Pauses", "Durée (h:min)", "Durée (décimal)", "Lieu du début", "Dérogation / motif",
-  "Badges", "Alertes", "Absence ou férié", "Au-delà du contrat (indicatif)", "Absence (jours ouvrés)",
+  "Badges", "Alertes", "Absence ou férié", "Au-delà du contrat (indicatif)", "Absence (jours ouvrés)", "Lieu de fin",
 ];
 
+// Motif d'une dérogation : « CFA », « Autre : rdv banque » ; pour une fin, « Fin sur un chantier »
 function motifDerogation(p) {
   if (!p || p.lieu !== "derogation") return "";
   const m = MOTIFS_DEROGATION.find((x) => x.code === p.motifDerogation);
   if (p.motifDerogation === "autre" && p.motifDerogationTexte) return `Autre : ${p.motifDerogationTexte}`;
-  return m ? m.label : "";
+  return m ? labelMotif(m, natureDe(p)) : "";
 }
 
 function ligneJour(j, prenom) {
@@ -654,6 +671,7 @@ function ligneJour(j, prenom) {
     [j.absence, j.ferie].filter(Boolean).join(" · "),
     "",
     j.joursAbsence > 0 ? nombreCsv(j.joursAbsence) : "",
+    j.lieuFin,
   ];
 }
 
@@ -669,7 +687,7 @@ function ligneAbsence(a, prenom, mois) {
   return [
     date, prenom, "", "", "", "", "", "", "", "", "",
     `${NATURES_ABSENCE[a.nature].label}${payee} · ${libelleJoursOuvres(a.joursMois, { csv: true })} en ${libelleMois(mois)}`,
-    "", nombreCsv(a.joursMois),
+    "", nombreCsv(a.joursMois), "",
   ];
 }
 
@@ -685,12 +703,12 @@ export function csvMois(liste) {
       lignes.push([
         `Total semaine du ${libelleJour(s.lundi)} au ${libelleJour(s.dimanche)}${entiere}`, prenom, "", "", "",
         hmin(s.minutes), decimal(s.minutes), "", "", "", s.alertes.join(" · "), libelleTotaux(s.absences, { csv: true }),
-        s.compteDansMois ? hmin(s.auDela) : `compté en ${libelleMois(s.compteEn)}`, csvTotal(s.absences),
+        s.compteDansMois ? hmin(s.auDela) : `compté en ${libelleMois(s.compteEn)}`, csvTotal(s.absences), "",
       ]);
     });
     lignes.push([
       `Total ${libelleMois(d.mois)}`, prenom, "", "", "", hmin(d.minutesMois), decimal(d.minutesMois), "", "", "",
-      joursTravailles(d.joursTravailles), libelleTotaux(d.absencesMois, { csv: true }), hmin(d.auDelaMois), csvTotal(d.absencesMois),
+      joursTravailles(d.joursTravailles), libelleTotaux(d.absencesMois, { csv: true }), hmin(d.auDelaMois), csvTotal(d.absencesMois), "",
     ]);
     (d.absencesDuMois || []).forEach((a) => lignes.push(ligneAbsence(a, prenom, d.mois)));
   });

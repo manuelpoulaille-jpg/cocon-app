@@ -2,6 +2,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import PointageAdmin from "./PointageAdmin";
 import { instantMq } from "../pointage/tempsMq";
+import { lieuOk } from "../pointage/reglesLieu.testutil";
 
 const act = React.act || require("react-dom/test-utils").act;
 
@@ -150,6 +151,9 @@ const monter = async () => {
   await vider();
 };
 afterEach(() => {
+  // Tout pointage écrit passe lieuOk() des règles (lieu sur un début ou une fin seulement)
+  mockEcrits.flatMap((e) => e.batch || [e]).filter((e) => e.chemin.includes("/journal/") && e.data)
+    .forEach((e) => expect(lieuOk(e.data)).toBe(true));
   act(() => racine.unmount());
   conteneur.remove();
   racine = null;
@@ -199,6 +203,16 @@ test("détail du jour, puis annulation avec motif : document d'annulation, origi
   expect(texte()).toContain("Annulé par admin");
   expect(texte()).toContain("« pointé par erreur, AB »");
   expect(ligneDe("Paul").textContent).toContain("Pas encore commencé");
+
+  // Le début annulé ne compte plus : un autre début peut être ajouté ce jour-là
+  await cliquer("+ Ajouter un pointage");
+  await saisir("#pa-nature", "debut");
+  await saisir("#pa-heure", "07:05");
+  await saisir("#pa-lieu", "depot-dillon3000");
+  await cliquer("Ajouter");
+  expect(mockEcrits).toHaveLength(2);
+  expect(mockEcrits[1].data).toMatchObject({ type: "entree", nature: "debut", lieu: "depot-dillon3000", heure: { ms: A("7:05") } });
+  expect(ligneDe("Paul").textContent).toContain("En poste depuis 7:05");
 });
 
 test("corriger une heure : annulation et ajout avec remplace dans un seul batch", async () => {
@@ -227,45 +241,91 @@ test("corriger une heure : annulation et ajout avec remplace dans un seul batch"
   expect(ligneDe("Paul").textContent).toContain("En poste depuis 6:30");
 });
 
-test("ajouter un pointage : document admin, badge, état mis à jour", async () => {
+const options = (sel) => Array.from(document.body.querySelectorAll(`${sel} option`)).map((o) => o.textContent);
+const ligneGrille = (debut) => Array.from(document.body.querySelectorAll(".pa-jour.pa-clic")).find((r) => r.textContent.startsWith(debut));
+
+test("ajouter une fin de journée : lieu obligatoire (libellés de fin), document admin, lieu de fin affiché ; une 2e fin refusée", async () => {
   await cliquerEl(ligneDe("Paul"));
   await cliquer("+ Ajouter un pointage");
   await saisir("#pa-nature", "fin");
+  expect(texte()).toContain("Lieu (obligatoire)");
+  expect(options("#pa-lieu")).toEqual(["— Choisir le lieu —", "Dépôt Kerlys", "Dépôt Dillon 3000", "Dérogation"]);
   await saisir("#pa-heure", "10:00");
   await saisir("#pa-motif", "oubli signalé, AB");
   await cliquer("Ajouter");
   expect(texte()).toContain("Cette heure n'est pas encore passée.");
   await saisir("#pa-heure", "09:00");
   await cliquer("Ajouter");
+  expect(texte()).toContain("Choisis le lieu.");
+  expect(mockEcrits).toHaveLength(0);
+  await saisir("#pa-lieu", "derogation");
+  expect(options("#pa-motif-derog")).toEqual(["— Choisir —", "Fin sur un chantier", "CFA", "Fournisseur", "Autre"]);
+  await cliquer("Ajouter");
+  expect(texte()).toContain("Choisis le motif de la dérogation.");
+  await saisir("#pa-motif-derog", "chantier");
+  await cliquer("Ajouter");
   expect(mockEcrits).toHaveLength(1);
   expect(mockEcrits[0].data).toEqual({
-    type: "sortie", nature: "fin", jour: J, source: "admin", motif: "oubli signalé, AB", heure: expect.objectContaining({ ms: A("9:00") }),
-    par: admin, creeLe: "serveur",
+    type: "sortie", nature: "fin", jour: J, source: "admin", motif: "oubli signalé, AB", lieu: "derogation", motifDerogation: "chantier",
+    heure: expect.objectContaining({ ms: A("9:00") }), par: admin, creeLe: "serveur",
   });
   expect(texte()).toContain("Ajout enregistré : Fin de journée 9:00.");
   expect(texte()).toContain("Fin de journée · 9:00 ajouté par l'admin");
+  expect(texte()).toContain("Lieu : Dérogation : Fin sur un chantier");
+  expect(texte()).toContain("Lieu de fin : Dérogation : Fin sur un chantier");
   expect(ligneDe("Paul").textContent).toContain("Journée terminée à 9:00");
+  expect(ligneGrille("lun. 14/12").textContent).toContain("Dérogation : Départ direct chantierFin : Dérogation : Fin sur un chantier");
+
+  // Une 2e fin le même jour : refusée, « Corriger » à la place
+  await cliquer("+ Ajouter un pointage");
+  await saisir("#pa-nature", "fin");
+  await saisir("#pa-heure", "09:15");
+  await saisir("#pa-lieu", "depot-kerlys");
+  await cliquer("Ajouter");
+  expect(texte()).toContain("Il y a déjà une fin de journée le lundi 14/12 : utilise « Corriger ».");
+  expect(mockEcrits).toHaveLength(1);
 });
 
 // Décision du 09/12/2026 : le motif n'est obligatoire qu'en dérogation (son motif à elle), pour tout le monde
-test("ajouter sans motif : au dépôt, accepté sans clé motif ; en dérogation, son motif reste obligatoire", async () => {
+test("ajouter sans motif : au dépôt, accepté sans clé motif ; en dérogation, son motif reste obligatoire ; pas de 2e début", async () => {
   await cliquerEl(ligneDe("Paul"));
   await cliquer("+ Ajouter un pointage");
   expect(texte()).toContain("Motif (facultatif)");
   expect(texte()).not.toContain("Motif (obligatoire");
   expect(document.body.querySelector("#pa-motif").placeholder).toContain("Facultatif");
   await saisir("#pa-nature", "debut");
+  expect(texte()).toContain("Lieu (obligatoire)");
+  expect(options("#pa-lieu")).not.toContain("Pas de lieu");
   await saisir("#pa-heure", "06:00");
   await cliquer("Ajouter");
-  expect(texte()).toContain("Choisis le lieu du début de journée.");
+  expect(texte()).toContain("Choisis le lieu.");
   await saisir("#pa-lieu", "derogation");
   expect(texte()).toContain("Motif de la dérogation (obligatoire)");
+  expect(options("#pa-motif-derog")).toEqual(["— Choisir —", "Départ direct chantier", "CFA", "Fournisseur", "Autre"]);
   await cliquer("Ajouter");
   expect(texte()).toContain("Choisis le motif de la dérogation.");
   expect(mockEcrits).toHaveLength(0);
   await saisir("#pa-lieu", "depot-kerlys");
   await cliquer("Ajouter");
+  // Paul a déjà un début ce jour-là : un 2e est refusé
+  expect(texte()).toContain("Il y a déjà un début de journée le lundi 14/12 : utilise « Corriger ».");
+  expect(mockEcrits).toHaveLength(0);
+  // Une pause ou une fin de pause n'a jamais de lieu : il est vidé en changeant de nature
+  await saisir("#pa-nature", "pause");
+  expect(document.body.querySelector("#pa-lieu")).toBeNull();
+  await saisir("#pa-nature", "debut");
+  expect(document.body.querySelector("#pa-lieu").value).toBe("");
+  await cliquer("Fermer ✕");
+
+  // Rémi n'a pas encore commencé : son début au dépôt, sans motif, est accepté
+  await cliquerEl(ligneDe("Rémi"));
+  await cliquer("+ Ajouter un pointage");
+  await saisir("#pa-nature", "debut");
+  await saisir("#pa-heure", "06:00");
+  await saisir("#pa-lieu", "depot-kerlys");
+  await cliquer("Ajouter");
   expect(mockEcrits).toHaveLength(1);
+  expect(mockEcrits[0].chemin).toMatch(/^pointages\/s02\/journal\/auto\d+$/);
   expect(mockEcrits[0].data).toEqual({
     type: "entree", nature: "debut", jour: J, source: "admin", lieu: "depot-kerlys", heure: expect.objectContaining({ ms: A("6:00") }),
     par: admin, creeLe: "serveur",

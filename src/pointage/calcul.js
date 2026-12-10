@@ -33,19 +33,27 @@ export function libelleNature(p) {
   return p && p.type === "entree" ? "début" : "arrêt";
 }
 
-// ── Lieu du 1er « Début de journée » du jour (décisions du 09/12/2026) ────────────
+// ── Lieu du « Début de journée » et de la « Fin de journée » (décisions du 09/12/2026) ──
+// Obligatoire sur chaque début et chaque fin de journée créés (pointage direct, oubli déclaré,
+// ajout et correction de l'admin) : un dépôt, ou la dérogation avec son motif. Jamais sur une pause
+// ni une fin de pause. Les anciens pointages sans lieu restent lisibles.
+export const NATURES_AVEC_LIEU = ["debut", "fin"];
+export const lieuRequis = (nature) => NATURES_AVEC_LIEU.includes(nature);
 export const LIEUX = [
   { code: "depot-kerlys", label: "Dépôt Kerlys" },
   { code: "depot-dillon3000", label: "Dépôt Dillon 3000" },
   { code: "derogation", label: "Dérogation" },
 ];
 export const DEPOTS = LIEUX.filter((l) => l.code !== "derogation");
+// labelFin : libellé pour une fin de journée (le code reste le même)
 export const MOTIFS_DEROGATION = [
-  { code: "chantier", label: "Départ direct chantier" },
+  { code: "chantier", label: "Départ direct chantier", labelFin: "Fin sur un chantier" },
   { code: "cfa", label: "CFA" },
   { code: "fournisseur", label: "Fournisseur" },
   { code: "autre", label: "Autre" },
 ];
+// « Départ direct chantier » au début, « Fin sur un chantier » à la fin
+export const labelMotif = (m, nature) => (nature === "fin" && m.labelFin ? m.labelFin : m.label);
 export const TEXTE_MIN = 3;
 export const TEXTE_MAX = 200;
 
@@ -74,14 +82,15 @@ export function validerLieu({ lieu, motifDerogation, motifDerogationTexte } = {}
   return { ok: true, champs: { lieu, motifDerogation, motifDerogationTexte: texte } };
 }
 
-// « Dépôt Kerlys », « Dérogation : CFA », « Dérogation : rdv chez le comptable »
+// « Dépôt Kerlys », « Dérogation : CFA », « Dérogation : rdv chez le comptable » ; pour une fin de
+// journée, « Dérogation : Fin sur un chantier »
 export function libelleLieu(p) {
   const l = LIEUX.find((x) => x.code === p?.lieu);
   if (!l) return "";
   if (p.lieu !== "derogation") return l.label;
   if (p.motifDerogation === "autre" && p.motifDerogationTexte) return `Dérogation : ${p.motifDerogationTexte}`;
   const m = MOTIFS_DEROGATION.find((x) => x.code === p.motifDerogation);
-  return m ? `Dérogation : ${m.label}` : "Dérogation";
+  return m ? `Dérogation : ${labelMotif(m, natureDe(p))}` : "Dérogation";
 }
 
 // ── Documents ──────────────────────────────────────────────────────────────────
@@ -384,6 +393,34 @@ export function journeeEnCours(analyse, ep, maintenantMs) {
   return nuit && pointagesJournee(analyse, auj).length === 0 ? veille : auj;
 }
 
+// ── Un seul début et une seule fin par journée (décision du 09/12/2026) ──────────
+// Journée au sens de journeeDe : une nuit commencée la veille reste la journée de la veille. Un
+// pointage annulé ne compte pas. Les anciennes données en double restent lisibles (le calcul ne
+// change pas) : seule la création d'un 2e début ou d'une 2e fin est refusée.
+
+// Début (ou fin) de journée non annulé d'une journée, sinon null (le 1er, si d'anciennes données
+// en ont plusieurs)
+export const dejaPointe = (analyse, jour, nature) =>
+  pointagesJournee(analyse, jour).find((p) => !p.annule && natureDe(p) === nature) || null;
+
+// Un début ou une fin de journée à l'instant ms tomberait-il dans une journée qui en a déjà un ?
+// Journée calculée comme à l'affichage, en ajoutant le pointage à l'essai. ignorerId : pointage
+// corrigé par l'admin (il sera annulé dans le même batch). { jour, pointage } ou null.
+// Les deux calculs (avec et sans l'essai) sont consultés : un pointage existant peut changer de
+// journée quand l'essai est ajouté (une fin d'après minuit devenue « sortie sans entrée »).
+export function dejaDansJournee(docs, nature, ms, { ignorerId = null, maintenantMs = null, source = "admin" } = {}) {
+  if (!lieuRequis(nature) || !Number.isFinite(ms)) return null;
+  const base = ignorerId ? [...docs, { id: `essai-annul-${ignorerId}`, type: "annulation", annule: ignorerId }] : docs;
+  const essai = { id: "essai-unicite", type: NATURES[nature].type, nature, source, heureMs: ms };
+  const sans = analyser(base, { maintenantMs });
+  const avec = analyser([...base, essai], { maintenantMs });
+  const p = avec.pointages.find((x) => x.id === essai.id);
+  const jour = p ? journeeDe(avec, p) : jourMq(ms);
+  const autre = (a) => pointagesJournee(a, jour).find((x) => x.id !== essai.id && !x.annule && natureDe(x) === nature);
+  const t = autre(sans) || autre(avec);
+  return t ? { jour, pointage: t } : null;
+}
+
 // Total en minutes des jours compris entre deux dates AAAA-MM-JJ (incluses)
 export function totalMinutes(jours, du, au) {
   let t = 0;
@@ -399,8 +436,9 @@ export const alerteSemaine = (minutes, mineur = false) => {
 // État du salarié maintenant, pour les trois boutons :
 //   en-poste   : « Pause » et « Fin de journée »
 //   en-pause   : « Fin de pause » et « Fin de journée » (la journée s'arrête alors au début de la pause)
-//   hors-poste : « Début de journée » (pas commencé aujourd'hui, ou journée terminée)
-// dejaCommence : un début existe déjà aujourd'hui, le lieu n'est donc plus demandé.
+//   hors-poste : « Début de journée » (pas commencé aujourd'hui, ou journée terminée : voir
+//                boutonsJournee, un seul début et une seule fin par journée)
+// dejaCommence : un début existe déjà aujourd'hui (la carte ne rappelle plus de pointer).
 // Une pause reste « en cours » le jour de sa période, ou la nuit qui suit (10 h au plus, jusqu'à
 // 6 h le lendemain) ; ensuite, elle est signalée (pause-non-close) et on recommence.
 export function etatPointage(analyse, maintenantMs) {
@@ -425,6 +463,18 @@ export function boutonsActifs(etat) {
     reprise: etat === "en-pause",
     fin: etat === "en-poste" || etat === "en-pause",
   };
+}
+
+// Boutons de la carte avec un seul début et une seule fin par journée (décision du 09/12/2026).
+// Un nouveau « Début de journée » ouvre toujours la journée de son jour : grisé si aujourd'hui a déjà
+// un début (journée terminée, ou cas rare d'un début sans fin hors poste : la carte renvoie au
+// bureau plutôt que de proposer autre chose). « Fin de journée » ferme la journée en cours : grisé
+// si elle a déjà une fin. debutPris, finPrise : le pointage qui bloque, pour le message.
+export function boutonsJournee(analyse, ep, maintenantMs) {
+  const b = boutonsActifs(ep.etat);
+  const debutPris = b.debut ? dejaPointe(analyse, jourMq(maintenantMs), "debut") : null;
+  const finPrise = b.fin ? dejaPointe(analyse, journeeEnCours(analyse, ep, maintenantMs), "fin") : null;
+  return { ...b, debut: b.debut && !debutPris, fin: b.fin && !finPrise, debutPris, finPrise };
 }
 
 // Oublis des 7 derniers jours à signaler à l'ouverture

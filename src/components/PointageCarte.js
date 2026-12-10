@@ -7,8 +7,8 @@ import {
 } from "../pointage/tempsMq";
 import {
   LIEUX, DEPOTS, MOTIFS_DEROGATION, TEXTE_MAX, MOTIF_MAX, NATURES, ORDRE_NATURES, longueur, motifFacultatif, validerLieu, libelleLieu,
-  natureDe, libelleNature, estDebut, depuisFile, fusionner, analyser, etatPointage, boutonsActifs, finRequalifiee,
-  oublisRecents, journeeDe, journeeEnCours, pointagesJournee, segmentsJour,
+  labelMotif, lieuRequis, natureDe, libelleNature, estDebut, depuisFile, fusionner, analyser, etatPointage, boutonsJournee, finRequalifiee,
+  oublisRecents, journeeDe, journeeEnCours, pointagesJournee, segmentsJour, dejaPointe, dejaDansJournee,
 } from "../pointage/calcul";
 import {
   abonner, ajouterFile, envoyer, garderJournal, lireCache, lireFile, lireJournal, lireRefus, nouvelId, retirerRefus,
@@ -17,9 +17,11 @@ import {
 
 // Carte « Mon pointage » (PR 1 « Ma journée ») : visible seulement si la fiche users porte un
 // champ salarie. Ni géolocalisation ni photo. Trois boutons toujours visibles : « Début de
-// journée », « Pause » (« Fin de pause » pendant une pause) et « Fin de journée ». Au 1er début
-// de journée du jour, le lieu est demandé (Dépôt Kerlys, Dépôt Dillon 3000, ou « Je ne suis pas
-// au dépôt » avec un motif). Rien n'est jamais bloqué.
+// journée », « Pause » (« Fin de pause » pendant une pause) et « Fin de journée ». Au début et à
+// la fin de journée, le lieu est demandé (Dépôt Kerlys, Dépôt Dillon 3000, ou « Je ne suis pas au
+// dépôt » avec un motif) ; jamais pour une pause ou une fin de pause.
+// Décision du 09/12/2026 : un seul début et une seule fin par journée. Une fois la fin pointée, la
+// journée est terminée : plus de « Début de journée » jusqu'au lendemain (une erreur : le bureau).
 // Décision du 09/12/2026 : le salarié ne voit que sa journée en cours (bloc « Aujourd'hui »), ni
 // historique ni total de la semaine, et ne déclare un oubli que pour cette journée. Les jours
 // passés se corrigent par l'admin : la carte dit seulement de prévenir le bureau.
@@ -82,10 +84,11 @@ function instantDeclare(heure, jour, nowMs, debutNuitMs) {
   return v >= debutNuitMs - HEURE ? v : ms;
 }
 
-// Précisions d'un pointage dans la liste du jour : lieu, journée arrêtée, badge, attente, annulation
+// Précisions d'un pointage dans la liste du jour : lieu (début et fin de journée), journée arrêtée,
+// badge, attente, annulation
 function precisions(p, arretee) {
   if (p.annule) return ` (annulé${p.motifAnnulation ? ` : ${p.motifAnnulation}` : ""})`;
-  const l = [estDebut(p) ? libelleLieu(p) : ""];
+  const l = [estDebut(p) || natureDe(p) === "fin" ? libelleLieu(p) : ""];
   if (arretee.has(p.id)) l.push(`journée arrêtée à ${heureMq(arretee.get(p.id))}`);
   if (p.badge) l.push(BADGE[p.badge]);
   if (p.enAttente) l.push("en attente de réseau");
@@ -153,9 +156,10 @@ function Option({ actif, onClick, titre }) {
   );
 }
 
-// Lieu du 1er début de journée : deux grands choix (les dépôts) et, en dessous, un lien discret
-// « Je ne suis pas au dépôt » qui ouvre la dérogation avec son motif
-function ChoixLieu({ valeur, onChange, question = "Où es-tu ?" }) {
+// Lieu d'un début ou d'une fin de journée : deux grands choix (les dépôts) et, en dessous, un lien
+// discret « Je ne suis pas au dépôt » qui ouvre la dérogation avec son motif (libellés de fin pour
+// une fin de journée : « Fin sur un chantier »)
+function ChoixLieu({ valeur, onChange, nature, question = "Où es-tu ?" }) {
   const maj = (k, v) => onChange({ ...valeur, [k]: v });
   const texte = valeur.motifDerogationTexte || "";
   const derogation = valeur.lieu === "derogation";
@@ -180,7 +184,7 @@ function ChoixLieu({ valeur, onChange, question = "Où es-tu ?" }) {
       {derogation && (
         <>
           <p style={etiquette}>Je ne suis pas au dépôt : pourquoi ?</p>
-          {MOTIFS_DEROGATION.map((m) => <Option key={m.code} actif={valeur.motifDerogation === m.code} onClick={() => maj("motifDerogation", m.code)} titre={m.label} />)}
+          {MOTIFS_DEROGATION.map((m) => <Option key={m.code} actif={valeur.motifDerogation === m.code} onClick={() => maj("motifDerogation", m.code)} titre={labelMotif(m, nature)} />)}
           {valeur.motifDerogation === "autre" && (
             <>
               <textarea value={texte} onChange={(e) => maj("motifDerogationTexte", e.target.value)} rows={2} maxLength={TEXTE_MAX * 2}
@@ -195,7 +199,7 @@ function ChoixLieu({ valeur, onChange, question = "Où es-tu ?" }) {
 }
 
 // « J'ai oublié de pointer » : journée en cours seulement, marqué « heure déclarée »
-function Declaration({ valeur, onChange, portee, noteJour, premiere, finPause, erreur, onValider, onAnnuler }) {
+function Declaration({ valeur, onChange, portee, noteJour, finPause, erreur, onValider, onAnnuler }) {
   const maj = (k, v) => onChange({ ...valeur, [k]: v });
   return (
     <div style={{ borderTop: `0.5px solid ${C.bord}`, marginTop: 8, paddingTop: 8 }}>
@@ -216,7 +220,10 @@ function Declaration({ valeur, onChange, portee, noteJour, premiere, finPause, e
       )}
       <input type="text" value={valeur.motif} onChange={(e) => maj("motif", e.target.value)} maxLength={MOTIF_MAX}
         placeholder="Pourquoi n'as-tu pas pointé ? (facultatif)" style={{ ...champ, marginTop: 6 }} />
-      {premiere && <ChoixLieu question="Où as-tu commencé ?" valeur={valeur.choix} onChange={(c) => maj("choix", c)} />}
+      {lieuRequis(valeur.nature) && (
+        <ChoixLieu nature={valeur.nature} question={valeur.nature === "fin" ? "Où as-tu fini ?" : "Où as-tu commencé ?"}
+          valeur={valeur.choix} onChange={(c) => maj("choix", c)} />
+      )}
       {erreur && <p style={encart(ROUGE)}>{erreur}</p>}
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
         <button type="button" style={second} onClick={onAnnuler}>Annuler</button>
@@ -313,7 +320,8 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
 
   const auj = jourMq(maintenant);
   const ep = etatPointage(analyse, maintenant);
-  const actifs = boutonsActifs(ep.etat);
+  // Un seul début et une seule fin par journée : boutons grisés sinon (debutPris, finPrise)
+  const actifs = boutonsJournee(analyse, ep, maintenant);
   // Journée en cours : la seule que le salarié voit (aujourd'hui, ou une nuit commencée la veille)
   const jc = journeeEnCours(analyse, ep, maintenant);
   // « C'est noté… » : affiché tant que son pointage appartient à la journée en cours (effacé après
@@ -356,12 +364,20 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   if (ep.etat === "en-poste") statut = `En poste depuis ${quand(analyse.enCours.debutMs)}`;
   else if (ep.etat === "en-pause") statut = `En pause depuis ${quand(ep.depuisMs)}`;
   else if (finJc) statut = jc === auj ? `Journée terminée à ${heureMq(finJc)}` : `Journée du ${libelleJour(jc)} terminée à ${heureMq(finJc)}`;
+  // Aujourd'hui a déjà son début : journée terminée (sa fin est pointée), sinon cas rare (début sans
+  // fin, hors poste) renvoyé au bureau. jc vaut alors aujourd'hui (il a des pointages).
+  if (actifs.debutPris) {
+    const finAuj = dejaPointe(analyse, auj, "fin");
+    statut = finAuj
+      ? `Journée terminée à ${heureMq(finJc || finAuj.ms)}. Une erreur ? Préviens le bureau.`
+      : `Début de journée déjà pointé à ${heureMq(actifs.debutPris.ms)}. Une erreur ? Préviens le bureau.`;
+  }
 
   const actualiser = () => { setMaintenant(Date.now()); verifierFile(db, sid, uid); charger(); };
 
   // Confirmation en cours, seulement si le bouton est encore actif dans l'état actuel
   const aConfirmer = action && actifs[action.nature] ? action : null;
-  const premiere = !!aConfirmer && aConfirmer.nature === "debut" && !ep.dejaCommence;   // lieu demandé
+  const lieuDemande = !!aConfirmer && lieuRequis(aConfirmer.nature);   // début et fin de journée
   // « Fin de journée » pendant une pause : la journée s'arrête au début de la pause
   const finPause = aConfirmer && aConfirmer.nature === "fin" && ep.etat === "en-pause" ? ep.depuisMs : null;
 
@@ -380,7 +396,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     const t = Date.now();
     const nature = aConfirmer.nature;
     let champs = {};
-    if (premiere) {
+    if (lieuDemande) {
       const v = validerLieu(choix);
       if (!v.ok) { setErreur(v.erreur); return; }
       champs = v.champs;
@@ -391,9 +407,10 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     envoyer(db, sid, uid, item);
     setAction(null);
     setMaintenant(t);
+    const lieu = champs.lieu ? ` (${libelleLieu({ ...champs, type: NATURES[nature].type, nature })})` : "";
     setInfo({ id: item.id, texte: finPause != null
-      ? `C'est noté : journée terminée à ${heureMq(finPause)}, au début de ta pause.`
-      : `C'est noté : ${NATURES[nature].label.toLowerCase()} à ${heureMq(t)}${champs.lieu ? ` (${libelleLieu(champs)})` : ""}.` });
+      ? `C'est noté : journée terminée à ${heureMq(finPause)}, au début de ta pause${lieu}.`
+      : `C'est noté : ${NATURES[nature].label.toLowerCase()} à ${heureMq(t)}${lieu}.` });
   };
 
   const ouvrirDeclaration = (init = {}) => {
@@ -415,11 +432,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   // commencée la veille (les mêmes heures que la déclaration accepte)
   const declarable = (ms) => Number.isFinite(ms) && ms >= nowServeur - DECLARATION_MAX_MS && (jourMq(ms) === aujServeur
     || (jourMq(ms) === jc && debutNuit != null && ms >= debutNuit - HEURE));
-  // Déclaration d'un début de journée : lieu demandé s'il n'y a pas de début plus tôt ce jour-là
   const msDecl = declaration ? instantDeclare(declaration.heure, jc, nowServeur, debutNuit) : null;
-  const jourDecl = declaration ? analyse.jours.get(jourMq(msDecl ?? nowServeur)) : null;
-  const premiereDecl = !!declaration && declaration.nature === "debut" &&
-    !(jourDecl && jourDecl.pointages.some((p) => estDebut(p) && (msDecl == null || p.ms < msDecl)));
   // Journée que compléterait le pointage déclaré (même calcul que l'affichage) : seulement la journée
   // en cours ou aujourd'hui. Une heure d'après minuit qui ferait la fin d'une pause ou d'une journée
   // de la veille est refusée : les jours passés, c'est le bureau qui corrige.
@@ -448,8 +461,14 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     }
     if (msDecl < tServeur - DECLARATION_MAX_MS) { setErreur("Trop ancien pour être déclaré ici : préviens le bureau."); return; }
     if (autreJournee) { setErreur(`Ce pointage compléterait ta journée du ${libelleJourLong(jourEssai)} : préviens le bureau.`); return; }
+    // Un seul début et une seule fin par journée (décision du 09/12/2026)
+    if (lieuRequis(v.nature) && dejaDansJournee(docs, v.nature, msDecl, { maintenantMs: maintenant, source: "oubli" })) {
+      setErreur(`Il y a déjà ${v.nature === "debut" ? "un début" : "une fin"} de journée ce jour-là : préviens le bureau.`);
+      return;
+    }
+    // Lieu obligatoire au début et à la fin de journée
     let champs = {};
-    if (premiereDecl) {
+    if (lieuRequis(v.nature)) {
       const r = validerLieu(v.choix);
       if (!r.ok) { setErreur(r.erreur); return; }
       champs = r.champs;
@@ -504,8 +523,11 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
         })}
       </div>
       {!pret && <p style={{ fontSize: 12, color: C.gris, margin: "2px 0 0" }}>Chargement…</p>}
-      {pret && !aConfirmer && ep.etat === "en-pause" && (
+      {pret && !aConfirmer && ep.etat === "en-pause" && !actifs.finPrise && (
         <p style={{ fontSize: 12, color: C.gris, margin: "2px 0 0" }}>«&nbsp;Fin de journée&nbsp;» arrête ta journée au début de ta pause ({heureMq(ep.depuisMs)}).</p>
+      )}
+      {pret && actifs.finPrise && (
+        <p style={{ fontSize: 12, color: "#b5562f", margin: "2px 0 0" }}>Fin de journée déjà pointée à {heureMq(actifs.finPrise.ms)}. Une erreur ? Préviens le bureau.</p>
       )}
 
       {aConfirmer && (
@@ -514,7 +536,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
           {finPause != null && (
             <p style={{ fontSize: 12, color: C.gris, margin: "4px 0 0" }}>Tu as repris le travail entre-temps ? Annule, puis «&nbsp;J'ai oublié de pointer&nbsp;»&nbsp;› «&nbsp;Fin de pause&nbsp;».</p>
           )}
-          {premiere && <ChoixLieu valeur={choix} onChange={(c) => { setChoix(c); setErreur(""); }} />}
+          {lieuDemande && <ChoixLieu nature={aConfirmer.nature} valeur={choix} onChange={(c) => { setChoix(c); setErreur(""); }} />}
           {erreur && <p style={encart(ROUGE)}>{erreur}</p>}
           <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
             <button type="button" style={second} onClick={() => { setAction(null); setErreur(""); }}>Annuler</button>
@@ -562,7 +584,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       {etat === "erreur" && <p style={{ fontSize: 12, color: C.gris, margin: "4px 0 0" }}>Pas de réseau : ta journée n'est peut-être pas à jour. Tu peux pointer quand même.</p>}
 
       {declaration && (
-        <Declaration valeur={declaration} onChange={(v) => { setDeclaration(v); setErreur(""); }} premiere={premiereDecl} finPause={finPauseDecl}
+        <Declaration valeur={declaration} onChange={(v) => { setDeclaration(v); setErreur(""); }} finPause={finPauseDecl}
           portee={jc === aujServeur ? "Pour aujourd'hui seulement." : `Pour ta journée en cours seulement (commencée ${libelleJourLong(jc)}).`}
           noteJour={msDecl != null && jourMq(msDecl) !== aujServeur ? `Heure du ${libelleJourLong(jourMq(msDecl))}.` : ""}
           erreur={erreur} onValider={declarer} onAnnuler={() => { setDeclaration(null); setErreur(""); }} />

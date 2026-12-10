@@ -2,12 +2,14 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import PointageCarte from "./PointageCarte";
 import { instantMq } from "../pointage/tempsMq";
+import { lieuOk } from "../pointage/reglesLieu.testutil";
 
 const act = React.act || require("react-dom/test-utils").act;
 
-// Firestore simulé : le serveur ne renvoie rien, chaque envoi réussit et est noté dans mockEnvois
-// (fonctions simples : CRA remet les jest.fn à zéro avant chaque test)
+// Firestore simulé : le serveur renvoie le journal mockServeur ({ id, data }, vide par défaut), chaque
+// envoi réussit et est noté dans mockEnvois (fonctions simples : CRA remet les jest.fn à zéro)
 const mockEnvois = [];
+const mockServeur = [];
 // Chemins lus ou écrits (collection, doc, collectionGroup), vidés à chaque test : confidentialité
 // des absences
 const mockChemins = [];
@@ -24,7 +26,7 @@ jest.mock("firebase/firestore", () => ({
   query: () => ({}),
   where: () => ({}),
   getDocs: () => Promise.resolve({ docs: [] }),
-  getDocsFromServer: () => Promise.resolve({ docs: [] }),
+  getDocsFromServer: () => Promise.resolve({ docs: mockServeur.map((d) => ({ id: d.id, data: () => d.data })) }),
   getDocFromServer: () => Promise.resolve({ exists: () => false, metadata: { hasPendingWrites: false } }),
   setDoc: (ref, data) => { mockEnvois.push(data); return Promise.resolve(); },
   serverTimestamp: () => "serveur",
@@ -72,6 +74,7 @@ beforeEach(async () => {
   aHeure("7:00");
   window.localStorage.clear();
   mockEnvois.length = 0;
+  mockServeur.length = 0;
   mockChemins.length = 0;
   global.fetch = () => Promise.reject(new Error("hors connexion"));
   conteneur = document.createElement("div");
@@ -83,6 +86,8 @@ beforeEach(async () => {
   await vider();
 });
 afterEach(() => {
+  // Tout document envoyé passe lieuOk() des règles (lieu sur un début ou une fin seulement)
+  mockEnvois.forEach((e) => expect(lieuOk(e)).toBe(true));
   act(() => racine.unmount());
   conteneur.remove();
   jest.useRealTimers();
@@ -96,7 +101,7 @@ test("sans champ salarie, rien ne s'affiche", async () => {
   act(() => r.unmount());
 });
 
-test("une journée avec les trois boutons : début, pause, fin de journée pendant la pause, nouveau début", async () => {
+test("une journée avec les trois boutons : début, pause, fin de journée pendant la pause, puis plus de début avant le lendemain", async () => {
   expect(etatBoutons()).toEqual(["Début de journée", "Pause (grisé)", "Fin de journée (grisé)"]);
   expect(texte()).toContain("Pas encore commencé aujourd'hui");
   expect(texte()).toContain("Aujourd'hui : 0 min");
@@ -134,30 +139,39 @@ test("une journée avec les trois boutons : début, pause, fin de journée penda
   aHeure("12:40");
   await cliquer("Fin de journée");
   expect(texte()).toContain("Terminer ta journée ? Elle s'arrête au début de ta pause, 12:05.");
+  // Fin de journée : lieu obligatoire, comme au début
+  expect(texte()).toContain("Où es-tu ?");
   await cliquer("Oui");
-  expect(mockEnvois[2]).toMatchObject({ type: "sortie", nature: "fin" });
-  expect(texte()).toContain("C'est noté : journée terminée à 12:05, au début de ta pause.");
-  expect(texte()).toContain("Journée terminée à 12:05");
+  expect(texte()).toContain("Choisis ton dépôt.");
+  expect(mockEnvois).toHaveLength(2);
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  expect(mockEnvois[2]).toMatchObject({ type: "sortie", nature: "fin", lieu: "depot-kerlys" });
+  expect(texte()).toContain("C'est noté : journée terminée à 12:05, au début de ta pause (Dépôt Kerlys).");
+  expect(texte()).toContain("Journée terminée à 12:05. Une erreur ? Préviens le bureau.");
   expect(texte()).toContain("Aujourd'hui : 5 h 05");
-  expect(texte()).toContain("Début de journée 7:00 (Dépôt Kerlys) · Pause 12:05 · Fin de journée 12:40 (journée arrêtée à 12:05)");
-  expect(etatBoutons()).toEqual(["Début de journée", "Pause (grisé)", "Fin de journée (grisé)"]);
+  expect(texte()).toContain("Début de journée 7:00 (Dépôt Kerlys) · Pause 12:05 · Fin de journée 12:40 (Dépôt Kerlys, journée arrêtée à 12:05)");
 
-  // Nouveau début le même jour : le lieu n'est plus demandé
+  // Un seul début par journée : la journée est terminée, plus de « Début de journée » aujourd'hui
+  expect(etatBoutons()).toEqual(["Début de journée (grisé)", "Pause (grisé)", "Fin de journée (grisé)"]);
   aHeure("14:00");
+  await cliquer("↻");
+  expect(etatBoutons()).toEqual(["Début de journée (grisé)", "Pause (grisé)", "Fin de journée (grisé)"]);
+  expect(texte()).toContain("Journée terminée à 12:05. Une erreur ? Préviens le bureau.");
   await cliquer("Début de journée");
-  expect(texte()).toContain("Début de journée à 14:00 ?");
-  expect(texte()).not.toContain("Où es-tu ?");
-  await cliquer("Oui");
-  expect(mockEnvois[3]).toMatchObject({ type: "entree", nature: "debut" });
-  expect(mockEnvois[3].lieu).toBeUndefined();
+  expect(texte()).not.toContain("Début de journée à 14:00 ?");
+  expect(mockEnvois).toHaveLength(3);
 
-  aHeure("15:00");
-  await cliquer("Fin de journée");
-  expect(texte()).toContain("Fin de journée à 15:00 ?");
+  // Le lendemain, on recommence normalement (lieu demandé)
+  aHeure("7:00", "2026-12-15");
+  await cliquer("↻");
+  expect(etatBoutons()).toEqual(["Début de journée", "Pause (grisé)", "Fin de journée (grisé)"]);
+  expect(texte()).toContain("Pas encore commencé aujourd'hui");
+  await cliquer("Début de journée");
+  expect(texte()).toContain("Où es-tu ?");
+  await cliquer("Dépôt Dillon 3000");
   await cliquer("Oui");
-  expect(texte()).toContain("Journée terminée à 15:00");
-  expect(texte()).toContain("Aujourd'hui : 6 h 05");
-  expect(texte()).toContain("Pause 12:05 · Fin de journée 12:40 (journée arrêtée à 12:05) · Début de journée 14:00 · Fin de journée 15:00");
+  expect(mockEnvois[3]).toMatchObject({ type: "entree", nature: "debut", lieu: "depot-dillon3000", jour: "2026-12-15" });
 
   // Décision du 09/12/2026 : ni historique, ni total de la semaine
   expect(bouton("Mon historique ›")).toBeUndefined();
@@ -171,21 +185,26 @@ test("pause puis fin de pause : la journée continue", async () => {
   await cliquer("Oui");
   aHeure("12:05");
   await cliquer("Pause");
+  expect(texte()).not.toContain("Où es-tu ?");   // jamais de lieu pour une pause
   await cliquer("Oui");
   aHeure("12:40");
   await cliquer("Fin de pause");
   expect(texte()).toContain("Fin de pause à 12:40 ?");
+  expect(texte()).not.toContain("Où es-tu ?");   // ni pour une fin de pause
   await cliquer("Annuler");
   expect(mockEnvois).toHaveLength(2);
   await cliquer("Fin de pause");
   await cliquer("Oui");
   expect(mockEnvois[2]).toMatchObject({ type: "entree", nature: "reprise" });
+  [1, 2].forEach((i) => ["lieu", "motifDerogation", "motifDerogationTexte"].forEach((k) => expect(k in mockEnvois[i]).toBe(false)));
   expect(etatBoutons()).toEqual(["Début de journée (grisé)", "Pause", "Fin de journée"]);
   aHeure("16:10");
   await cliquer("Fin de journée");
+  await cliquer("Dépôt Kerlys");
   await cliquer("Oui");
+  expect(texte()).toContain("C'est noté : fin de journée à 16:10 (Dépôt Kerlys).");
   expect(texte()).toContain("Aujourd'hui : 8 h 35");
-  expect(texte()).toContain("Début de journée 7:00 (Dépôt Dillon 3000) · Pause 12:05 · Fin de pause 12:40 · Fin de journée 16:10");
+  expect(texte()).toContain("Début de journée 7:00 (Dépôt Dillon 3000) · Pause 12:05 · Fin de pause 12:40 · Fin de journée 16:10 (Dépôt Kerlys)");
 });
 
 test("J'ai oublié de pointer : les quatre natures, aujourd'hui seulement", async () => {
@@ -235,6 +254,7 @@ test("J'ai oublié de pointer sans motif : au dépôt comme pour une pause, rien
   await cliquer("↻");
   await cliquer("J'ai oublié de pointer");
   await cliquer("○ Pause");
+  expect(texte()).not.toContain("Où as-tu");   // jamais de lieu pour une pause
   await saisir('input[type="time"]', "12:00");
   await saisir('input[type="text"]', "   ");
   await cliquer("Enregistrer");
@@ -294,8 +314,10 @@ test("fin de journée déclarée après une pause sans fin de pause : prévenu, 
   expect(texte()).not.toContain("Ta pause de 12:05");
   await cliquer("○ Fin de journée");
   await saisir('input[type="text"]', "oublié");
+  expect(texte()).toContain("Où as-tu fini ?");
+  await cliquer("Dépôt Kerlys");
   await cliquer("Enregistrer");
-  expect(mockEnvois[2]).toMatchObject({ type: "sortie", nature: "fin", source: "oubli" });
+  expect(mockEnvois[2]).toMatchObject({ type: "sortie", nature: "fin", source: "oubli", lieu: "depot-kerlys" });
   expect(texte()).toContain("Heure déclarée : journée arrêtée à 12:05, au début de ta pause.");
   expect(texte()).toContain("Journée terminée à 12:05");
   expect(texte()).toContain("Aujourd'hui : 5 h 05");
@@ -338,22 +360,22 @@ test("fin de journée oubliée la veille : message court, la déclaration ne vis
 });
 
 test("nuit finie après minuit : affichée jusqu'à 6 h, ensuite la journée repart de zéro", async () => {
+  aHeure("20:00");
   await cliquer("Début de journée");
   await cliquer("Dépôt Kerlys");
   await cliquer("Oui");
-  aHeure("12:00");
-  await cliquer("Fin de journée");
-  await cliquer("Oui");
-  aHeure("20:00");
-  await cliquer("Début de journée");
-  await cliquer("Oui");
   aHeure("4:10", "2026-12-15");
   await cliquer("Fin de journée");
+  await cliquer("Dépôt Dillon 3000");
   await cliquer("Oui");
   expect(texte()).toContain("Journée du lun. 14/12 terminée à 4:10");
+  expect(texte()).not.toContain("Une erreur ?");
+  // La nuit reste la journée de la veille : un début ouvrirait la journée d'aujourd'hui
+  expect(etatBoutons()).toEqual(["Début de journée", "Pause (grisé)", "Fin de journée (grisé)"]);
   aHeure("5:30", "2026-12-15");
   await cliquer("↻");
-  expect(texte()).toContain("Journée du lun. 14/12 : 13 h 10");
+  expect(texte()).toContain("Journée du lun. 14/12 : 8 h 10");
+  expect(texte()).toContain("Fin de journée 4:10 (Dépôt Dillon 3000)");
 
   // Après 6 h : rien de la veille à l'écran, et sa nuit ne se complète plus
   aHeure("15:00", "2026-12-15");
@@ -361,7 +383,7 @@ test("nuit finie après minuit : affichée jusqu'à 6 h, ensuite la journée rep
   expect(texte()).toContain("Pas encore commencé aujourd'hui");
   expect(texte()).toContain("Aujourd'hui : 0 min");
   expect(texte()).toContain("Aucun pointage.");
-  ["20:00", "4:10", "13 h 10", "Il manque"].forEach((t) => expect(texte()).not.toContain(t));
+  ["20:00", "4:10", "8 h 10", "Il manque"].forEach((t) => expect(texte()).not.toContain(t));
   await cliquer("J'ai oublié de pointer");
   expect(texte()).toContain("Pour aujourd'hui seulement.");
   await cliquer("○ Pause");
@@ -370,7 +392,7 @@ test("nuit finie après minuit : affichée jusqu'à 6 h, ensuite la journée rep
   expect(texte()).not.toContain("Heure du lundi 14/12.");
   await cliquer("Enregistrer");
   expect(texte()).toContain("Cette heure n'est pas encore passée aujourd'hui. Pour hier, préviens le bureau.");
-  expect(mockEnvois).toHaveLength(4);
+  expect(mockEnvois).toHaveLength(2);
 });
 
 test("nouveau début avant 6 h après une nuit : la journée d'aujourd'hui commence, son message reste", async () => {
@@ -380,8 +402,9 @@ test("nouveau début avant 6 h après une nuit : la journée d'aujourd'hui comme
   await cliquer("Oui");
   aHeure("2:00", "2026-12-15");
   await cliquer("Fin de journée");
+  await cliquer("Dépôt Kerlys");
   await cliquer("Oui");
-  expect(texte()).toContain("C'est noté : fin de journée à 2:00.");
+  expect(texte()).toContain("C'est noté : fin de journée à 2:00 (Dépôt Kerlys).");
   aHeure("5:00", "2026-12-15");
   await cliquer("Début de journée");
   await cliquer("Dépôt Dillon 3000");
@@ -493,10 +516,12 @@ test("nuit commencée la veille : c'est la journée en cours, affichée et décl
   await cliquer("Oui");
   aHeure("4:10", "2026-12-15");
   await cliquer("Fin de journée");
+  await cliquer("Je ne suis pas au dépôt");
+  await cliquer("○ Fin sur un chantier");
   await cliquer("Oui");
   expect(texte()).toContain("Journée du lun. 14/12 terminée à 4:10");
   expect(texte()).toContain("Journée du lun. 14/12 : 6 h");
-  expect(texte()).toContain("Pause 23:00 (heure déclarée) · Fin de pause 1:10 · Fin de journée 4:10");
+  expect(texte()).toContain("Pause 23:00 (heure déclarée) · Fin de pause 1:10 · Fin de journée 4:10 (Dérogation : Fin sur un chantier)");
 
   // Nouveau début le matin : la journée en cours devient aujourd'hui, la nuit disparaît
   aHeure("13:00", "2026-12-15");
@@ -542,4 +567,112 @@ test("la carte ne lit jamais les absences", async () => {
   expect(mockChemins.some((c) => /^pointages\/t\d+\/journal$/.test(c))).toBe(true);
   expect(mockChemins.some((c) => /^pointages\/t\d+\/journal\/.+/.test(c))).toBe(true);
   expect(mockChemins.filter((c) => c.includes("absences"))).toEqual([]);
+});
+
+// Décision du 09/12/2026 : lieu obligatoire à la fin de journée, avec ses libellés
+test("fin de journée en direct : lieu obligatoire, « Fin sur un chantier », confirmation avec le lieu", async () => {
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("16:00");
+  await cliquer("Fin de journée");
+  expect(texte()).toContain("Fin de journée à 16:00 ?");
+  expect(texte()).toContain("Où es-tu ?");
+  await cliquer("Je ne suis pas au dépôt");
+  expect(texte()).toContain("Je ne suis pas au dépôt : pourquoi ?");
+  expect(bouton("○ Fin sur un chantier")).toBeTruthy();
+  expect(bouton("○ Départ direct chantier")).toBeUndefined();
+  await cliquer("Oui");
+  expect(texte()).toContain("Dis pourquoi tu n'es pas au dépôt.");
+  expect(mockEnvois).toHaveLength(1);
+  await cliquer("○ Fin sur un chantier");
+  await cliquer("Oui");
+  expect(mockEnvois[1]).toEqual({ type: "sortie", nature: "fin", heure: "serveur", heureTel: { ms: instantMq(J, "16:00") }, jour: J,
+    source: "app", par: "u-test", lieu: "derogation", motifDerogation: "chantier" });
+  expect(texte()).toContain("C'est noté : fin de journée à 16:00 (Dérogation : Fin sur un chantier).");
+  expect(texte()).toContain("Fin de journée 16:00 (Dérogation : Fin sur un chantier)");
+  expect(texte()).toContain("Journée terminée à 16:00. Une erreur ? Préviens le bureau.");
+  expect(etatBoutons()).toEqual(["Début de journée (grisé)", "Pause (grisé)", "Fin de journée (grisé)"]);
+});
+
+// Décision du 09/12/2026 : un seul début et une seule fin par journée, déclaration comprise
+test("J'ai oublié de pointer : pas de 2e début ni de 2e fin ; fin déclarée avec son lieu (« Où as-tu fini ? »)", async () => {
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("9:00");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Début de journée");
+  expect(texte()).toContain("Où as-tu commencé ?");
+  await saisir('input[type="time"]', "06:30");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Il y a déjà un début de journée ce jour-là : préviens le bureau.");
+  expect(mockEnvois).toHaveLength(1);
+  await cliquer("Annuler");
+
+  // Fin oubliée : lieu obligatoire, libellés de fin
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Fin de journée");
+  expect(texte()).toContain("Où as-tu fini ?");
+  expect(texte()).not.toContain("Où as-tu commencé ?");
+  await saisir('input[type="time"]', "08:30");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Choisis ton dépôt.");
+  await cliquer("Je ne suis pas au dépôt");
+  expect(bouton("○ Fin sur un chantier")).toBeTruthy();
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Dis pourquoi tu n'es pas au dépôt.");
+  expect(mockEnvois).toHaveLength(1);
+  await cliquer("○ Fin sur un chantier");
+  await cliquer("Enregistrer");
+  expect(mockEnvois[1]).toMatchObject({ type: "sortie", nature: "fin", source: "oubli", jour: J, lieu: "derogation", motifDerogation: "chantier",
+    heure: { ms: instantMq(J, "8:30") } });
+  expect("motif" in mockEnvois[1]).toBe(false);
+  expect(texte()).toContain("Fin de journée 8:30 (Dérogation : Fin sur un chantier, heure déclarée)");
+  expect(texte()).toContain("Journée terminée à 8:30. Une erreur ? Préviens le bureau.");
+
+  // 2e fin : refusée
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Fin de journée");
+  await saisir('input[type="time"]', "08:45");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Il y a déjà une fin de journée ce jour-là : préviens le bureau.");
+  expect(mockEnvois).toHaveLength(2);
+});
+
+test("journée terminée puis « Fin de pause » déclarée : pas de 2e « Fin de journée », le bureau corrige", async () => {
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("12:00");
+  await cliquer("Fin de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("14:00");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Fin de pause");
+  await saisir('input[type="time"]', "13:00");
+  await cliquer("Enregistrer");
+  expect(mockEnvois[2]).toMatchObject({ type: "entree", nature: "reprise", source: "oubli" });
+  expect(etatBoutons()).toEqual(["Début de journée (grisé)", "Pause", "Fin de journée (grisé)"]);
+  expect(texte()).toContain("Fin de journée déjà pointée à 12:00. Une erreur ? Préviens le bureau.");
+});
+
+test("un début annulé par le bureau ne compte pas : on peut recommencer", async () => {
+  mockServeur.push(
+    { id: "d7", data: { type: "entree", nature: "debut", heure: instantMq(J, "7:00"), heureTel: instantMq(J, "7:00"), jour: J, source: "app",
+      par: "u-test", lieu: "depot-kerlys" } },
+    { id: "annul-d7", data: { type: "annulation", annule: "d7", jour: J, source: "admin", motif: "pointé par erreur", par: "adm" } },
+  );
+  aHeure("8:00");
+  await monter();
+  expect(texte()).toContain("Début de journée 7:00 (annulé : pointé par erreur)");
+  expect(etatBoutons()).toEqual(["Début de journée", "Pause (grisé)", "Fin de journée (grisé)"]);
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Dillon 3000");
+  await cliquer("Oui");
+  expect(mockEnvois[0]).toMatchObject({ type: "entree", nature: "debut", lieu: "depot-dillon3000" });
+  expect(texte()).toContain("En poste depuis 8:00");
 });

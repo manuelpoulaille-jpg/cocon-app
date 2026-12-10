@@ -5,13 +5,13 @@ import {
 import { db } from "../firebase";
 import { lireJournal } from "../pointage/file";
 import {
-  jourMq, heureMq, heureChamp, instantMq, ajouterJours, ajouterMois, libelleJour, libelleJourLong, libelleMois, fmtDuree,
+  jourMq, heureMq, heureChamp, ajouterJours, ajouterMois, libelleJour, libelleJourLong, libelleMois, fmtDuree,
 } from "../pointage/tempsMq";
-import { NATURES, ORDRE_NATURES, LIEUX, MOTIFS_DEROGATION, TEXTE_MAX } from "../pointage/calcul";
+import { NATURES, ORDRE_NATURES, LIEUX, MOTIFS_DEROGATION, TEXTE_MAX, labelMotif, lieuRequis } from "../pointage/calcul";
 import {
   listeSalaries, plageMois, plageLecture, decompteMois, jourDuDecompte, etatDuJour, lignesDetail, libellePlages,
   libelleBons, nomPointage, joursTravailles, BADGES, ANOMALIES, MOTIF_ADMIN_MIN, MOTIF_MAX, motifAdminOk,
-  validerAjoutAdmin, premierDebutDuJour, natureParDefaut, documentAjout, documentAnnulation, documentsCorrection, idAnnulation, csvMois,
+  validerAjoutAdmin, erreurUniciteAdmin, natureParDefaut, documentAjout, documentAnnulation, documentsCorrection, idAnnulation, csvMois,
   nomFichierCsv, premierJourPointe,
 } from "../pointage/decompte";
 import {
@@ -27,6 +27,8 @@ import { CSS_ABSENCES, BadgeAbsence, BlocAbsences, AbsencesDuJour } from "./Poin
 // Le journal est en ajout seul (règles) : rien n'est jamais modifié ni supprimé. Un pointage
 // annulé reste visible, barré, avec le motif de l'annulation. Le motif d'un ajout ou d'une
 // correction est facultatif (décision du 09/12/2026) ; celui d'une dérogation reste obligatoire.
+// Un seul début et une seule fin de journée par journée : « Ajouter » refuse un 2e, « Corriger »
+// remplace l'original. Le lieu est obligatoire sur chaque début et chaque fin ajoutés ou corrigés.
 // Absences (congés, arrêt maladie, absence justifiée ou injustifiée) : notées et lues par l'admin
 // seul (PointageAbsences.js), en ajout seul elles aussi ; le planning ne reçoit, pour un technicien,
 // qu'une copie au motif « Absent ».
@@ -238,6 +240,8 @@ function Lieu({ d }) {
   if (!d.lieu) return null;
   return <span className={d.derogation ? "pa-orange" : ""}>{d.lieu}</span>;
 }
+// Lieu de la fin de journée (grille et détail)
+const LieuFin = ({ d }) => (d.lieuFin ? <span className={d.derogationFin ? "pa-orange" : ""}>{d.lieuFin}</span> : null);
 
 // ── Écran ────────────────────────────────────────────────────────────────────
 
@@ -362,7 +366,7 @@ export default function PointageAdmin({ user }) {
     const c = donnees.journaux.get(detail.sid);
     const d = s ? calculer(s, detail.jour.slice(0, 7), donnees, maintenant, base.indispos) : null;
     if (!d) return null;
-    return { s, d, j: jourDuDecompte(d, detail.jour), lignes: lignesDetail(c.docs, d.analyse, detail.jour, base.salaries) };
+    return { s, d, docs: c.docs, j: jourDuDecompte(d, detail.jour), lignes: lignesDetail(c.docs, d.analyse, detail.jour, base.salaries) };
   }, [detail, base, donnees, maintenant]);
 
   // ── Absences : écritures en un seul batch (absence, copie au planning), puis relecture ──
@@ -635,7 +639,7 @@ function Semaine({ sem, onJour }) {
       </div>
       <div className="pa-ligne pa-jour pa-ent">
         <span className="j-date">Jour</span><span className="j-h">Heures</span><span className="j-plage">Début–fin</span>
-        <span className="j-pauses">Pauses</span><span className="j-lieu">Lieu du début</span><span className="j-badges">Badges</span>
+        <span className="j-pauses">Pauses</span><span className="j-lieu">Lieu début / fin</span><span className="j-badges">Badges</span>
         <span className="j-bons">Bons (indicatif)</span>
       </div>
       {sem.jours.map((j) => <LigneJour key={j.jour} j={j} onJour={onJour} />)}
@@ -680,7 +684,10 @@ function LigneJour({ j, onJour }) {
       <span className="j-h">{j.minutes > 0 || j.enCours ? fmtDuree(j.minutes) : <span className="pa-gris">—</span>}</span>
       <span className="j-plage">{libellePlages(j.segments)}</span>
       <span className="j-pauses">{j.pauses.length ? `Pause ${j.pauses.map((p) => `${heureMq(p.debutMs)}–${heureMq(p.finMs)}`).join(", ")}` : ""}</span>
-      <span className="j-lieu">{(j.lieu || j.sansLieu) ? <Lieu d={j} /> : ""}</span>
+      <span className="j-lieu">
+        {(j.lieu || j.sansLieu) ? <Lieu d={j} /> : ""}
+        {j.lieuFin && <span style={{ display: "block" }}>Fin : <LieuFin d={j} /></span>}
+      </span>
       <span className="j-badges">{j.badges.length ? j.badges.map((b) => <Badge key={b} code={b} />) : ""}</span>
       <span className="j-bons">{libelleBons(j.bons)}</span>
       <span className="j-al">{alertes.length ? alertes.map((a) => <span key={a} className="pa-rouge" style={{ marginRight: 10 }}>{a}</span>) : ""}</span>
@@ -692,12 +699,16 @@ function LigneJour({ j, onJour }) {
 
 const SAISIE_VIDE = { nature: "", date: "", heure: "", motif: "", lieu: "", motifDerogation: "", motifDerogationTexte: "" };
 
-function FormPointage({ valeur, onChange, lieuRequis }) {
+// Lieu obligatoire pour un début ou une fin de journée (plus d'option « Pas de lieu ») ; en passant à
+// une pause ou une fin de pause, le lieu est vidé
+const SANS_LIEU = { lieu: "", motifDerogation: "", motifDerogationTexte: "" };
+function FormPointage({ valeur, onChange }) {
   const maj = (k, v) => onChange({ ...valeur, [k]: v });
   return (
     <>
       <label className="pa-etiq" htmlFor="pa-nature">Nature</label>
-      <select id="pa-nature" className="pa-champ" value={valeur.nature} onChange={(e) => maj("nature", e.target.value)}>
+      <select id="pa-nature" className="pa-champ" value={valeur.nature}
+        onChange={(e) => onChange({ ...valeur, nature: e.target.value, ...(lieuRequis(e.target.value) ? {} : SANS_LIEU) })}>
         <option value="">— Choisir —</option>
         {ORDRE_NATURES.map((n) => <option key={n} value={n}>{NATURES[n].label}</option>)}
       </select>
@@ -711,12 +722,12 @@ function FormPointage({ valeur, onChange, lieuRequis }) {
           <input id="pa-heure" type="time" className="pa-champ" value={valeur.heure} onChange={(e) => maj("heure", e.target.value)} />
         </div>
       </div>
-      {valeur.nature === "debut" && (
+      {lieuRequis(valeur.nature) && (
         <>
-          <label className="pa-etiq" htmlFor="pa-lieu">Lieu du début{lieuRequis ? " (obligatoire : 1er début du jour)" : " (facultatif)"}</label>
+          <label className="pa-etiq" htmlFor="pa-lieu">Lieu (obligatoire)</label>
           <select id="pa-lieu" className="pa-champ" value={valeur.lieu}
             onChange={(e) => onChange({ ...valeur, lieu: e.target.value, motifDerogation: "", motifDerogationTexte: "" })}>
-            <option value="">{lieuRequis ? "— Choisir le lieu —" : "Pas de lieu"}</option>
+            <option value="">— Choisir le lieu —</option>
             {LIEUX.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
           </select>
           {valeur.lieu === "derogation" && (
@@ -725,7 +736,7 @@ function FormPointage({ valeur, onChange, lieuRequis }) {
               <select id="pa-motif-derog" className="pa-champ" value={valeur.motifDerogation}
                 onChange={(e) => onChange({ ...valeur, motifDerogation: e.target.value, motifDerogationTexte: "" })}>
                 <option value="">— Choisir —</option>
-                {MOTIFS_DEROGATION.map((m) => <option key={m.code} value={m.code}>{m.label}</option>)}
+                {MOTIFS_DEROGATION.map((m) => <option key={m.code} value={m.code}>{labelMotif(m, valeur.nature)}</option>)}
               </select>
               {valeur.motifDerogation === "autre" && (
                 <input type="text" className="pa-champ" style={{ marginTop: 6 }} maxLength={TEXTE_MAX * 2} value={valeur.motifDerogationTexte}
@@ -743,7 +754,7 @@ function FormPointage({ valeur, onChange, lieuRequis }) {
 }
 
 function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnuler, onCorriger }) {
-  const { s, d, j, lignes } = vue;   // d : décompte du mois du jour
+  const { s, docs, j, lignes } = vue;   // docs : journal du salarié
   const [mode, setMode] = useState(null);   // { type: 'ajout' | 'corriger' | 'annuler', p }
   // Absences : null, { type: 'types' } (les 4 boutons) ou { type: 'form', ouvert } (un formulaire)
   const [absence, setAbsence] = useState(() => (typesOuverts ? { type: "types" } : null));
@@ -792,11 +803,12 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
   };
 
   const enregistrer = () => {
-    const ignorer = mode.type === "corriger" ? mode.p.id : null;
-    const ms = instantMq(saisie.date, saisie.heure);
-    const lieuRequis = saisie.nature === "debut" && ms != null && premierDebutDuJour(d.analyse, ms, ignorer);
-    const v = validerAjoutAdmin(saisie, Date.now(), { lieuRequis });
+    const maintenantMs = Date.now();
+    const v = validerAjoutAdmin(saisie, maintenantMs);
     if (!v.ok) { setErreur(v.erreur); return; }
+    // Un seul début et une seule fin par journée ; « Corriger » remplace l'original
+    const doublon = erreurUniciteAdmin(docs, v, { corrige: mode.type === "corriger" ? mode.p : null, maintenantMs });
+    if (doublon) { setErreur(doublon); return; }
     const nouveau = `${NATURES[v.champs.nature].label} ${heureMq(v.ms)}${v.champs.jour !== jour ? ` (${libelleJour(v.champs.jour)})` : ""}`;
     if (mode.type === "corriger") executer(() => onCorriger(mode.p, v), `Correction enregistrée : ${nomPointage(mode.p)} → ${nouveau}.`);
     else executer(() => onAjouter(v), `Ajout enregistré : ${nouveau}.`);
@@ -805,12 +817,6 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
     if (!motifAdminOk(motifAnnul)) { setErreur(`Motif obligatoire : ${MOTIF_ADMIN_MIN} à ${MOTIF_MAX} caractères.`); return; }
     executer(() => onAnnuler(mode.p, motifAnnul), `Annulation enregistrée : ${nomPointage(mode.p)}. Le pointage reste visible, barré.`);
   };
-
-  const lieuRequisSaisie = (() => {
-    if (!mode || mode.type === "annuler" || saisie.nature !== "debut") return false;
-    const ms = instantMq(saisie.date, saisie.heure);
-    return ms != null && premierDebutDuJour(d.analyse, ms, mode.type === "corriger" ? mode.p.id : null);
-  })();
 
   const boutons = (texte) => (
     <>
@@ -828,7 +834,7 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
     <div className="pa-form">
       <b>{titre}</b>
       {note && <div className="pa-gris pa-petit">{note}</div>}
-      <FormPointage valeur={saisie} onChange={(v) => { setSaisie(v); setErreur(""); }} lieuRequis={lieuRequisSaisie} />
+      <FormPointage valeur={saisie} onChange={(v) => { setSaisie(v); setErreur(""); }} />
       {boutons(texte)}
     </div>
   );
@@ -857,6 +863,7 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
               {j.pauses.length > 0 && <> · pause {j.pauses.map((p) => `${heureMq(p.debutMs)}–${heureMq(p.finMs)}`).join(", ")}</>}
             </div>
             {(j.lieu || j.sansLieu) && <div>Lieu du début : <Lieu d={j} /></div>}
+            {j.lieuFin && <div>Lieu de fin : <LieuFin d={j} /></div>}
             {((j.absence && !j.absenceRh) || j.ferie) && (
               <div className="pa-gris">{[j.ferie, j.absence && !j.absenceRh && `Absence : ${j.absence}`].filter(Boolean).join(" · ")}</div>
             )}
