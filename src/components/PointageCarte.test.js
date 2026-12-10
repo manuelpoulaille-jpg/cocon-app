@@ -642,7 +642,7 @@ test("J'ai oublié de pointer : pas de 2e début ni de 2e fin ; fin déclarée a
   expect(mockEnvois).toHaveLength(2);
 });
 
-test("journée terminée puis « Fin de pause » déclarée : pas de 2e « Fin de journée », le bureau corrige", async () => {
+test("journée terminée : « Fin de pause » ou « Pause » déclarée après la fin, refusée (elle rouvrirait la journée)", async () => {
   await cliquer("Début de journée");
   await cliquer("Dépôt Kerlys");
   await cliquer("Oui");
@@ -655,9 +655,100 @@ test("journée terminée puis « Fin de pause » déclarée : pas de 2e « Fin d
   await cliquer("○ Fin de pause");
   await saisir('input[type="time"]', "13:00");
   await cliquer("Enregistrer");
-  expect(mockEnvois[2]).toMatchObject({ type: "entree", nature: "reprise", source: "oubli" });
-  expect(etatBoutons()).toEqual(["Début de journée (grisé)", "Pause", "Fin de journée (grisé)"]);
-  expect(texte()).toContain("Fin de journée déjà pointée à 12:00. Une erreur ? Préviens le bureau.");
+  expect(texte()).toContain("Ta journée est déjà terminée : préviens le bureau.");
+  await cliquer("○ Pause");
+  await saisir('input[type="time"]', "12:30");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Ta journée est déjà terminée : préviens le bureau.");
+  expect(mockEnvois).toHaveLength(2);
+  expect(texte()).toContain("Journée terminée à 12:00. Une erreur ? Préviens le bureau.");
+  expect(etatBoutons()).toEqual(["Début de journée (grisé)", "Pause (grisé)", "Fin de journée (grisé)"]);
+});
+
+test("fin de journée pointée pendant une pause : la fin de pause oubliée, avant la fin, reste déclarable", async () => {
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("12:00");
+  await cliquer("Pause");
+  await cliquer("Oui");
+  aHeure("16:00");
+  await cliquer("Fin de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  expect(texte()).toContain("Journée terminée à 12:00");
+  aHeure("16:30");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Fin de pause");
+  await saisir('input[type="time"]', "13:00");
+  await cliquer("Enregistrer");
+  expect(mockEnvois[3]).toMatchObject({ type: "entree", nature: "reprise", source: "oubli", heure: { ms: instantMq(J, "13:00") } });
+  expect(mockEnvois[3].lieu).toBeUndefined();
+  expect(texte()).toContain("Journée terminée à 16:00. Une erreur ? Préviens le bureau.");
+  expect(texte()).toContain("Aujourd'hui : 8 h");
+});
+
+test("après une nuit finie à 2:00 : pas de 2e fin d'après minuit ; un début du matin reste déclarable", async () => {
+  aHeure("22:00");
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("2:00", "2026-12-15");
+  await cliquer("Fin de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("5:30", "2026-12-15");
+  await cliquer("↻");
+  expect(texte()).toContain("Journée du lun. 14/12 terminée à 2:00");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Fin de journée");
+  await saisir('input[type="time"]', "03:00");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Il y a déjà une fin de journée ce jour-là : préviens le bureau.");
+  // Ni pause ni fin de pause après la fin de la nuit
+  await cliquer("○ Fin de pause");
+  await saisir('input[type="time"]', "03:00");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Ta journée est déjà terminée : préviens le bureau.");
+  expect(mockEnvois).toHaveLength(2);
+  // Début du nouveau jour à 5:00 : accepté, le lendemain se pointe normalement
+  await cliquer("○ Début de journée");
+  await saisir('input[type="time"]', "05:00");
+  await cliquer("Dépôt Dillon 3000");
+  await cliquer("Enregistrer");
+  expect(mockEnvois[2]).toMatchObject({ type: "entree", nature: "debut", source: "oubli", jour: "2026-12-15", lieu: "depot-dillon3000",
+    heure: { ms: instantMq("2026-12-15", "5:00") } });
+  expect(texte()).toContain("En poste depuis 5:00");
+  expect(etatBoutons()).toEqual(["Début de journée (grisé)", "Pause", "Fin de journée"]);
+});
+
+test("nuit en cours (poste ou pause) : pas de « Début de journée » déclaré après minuit", async () => {
+  aHeure("22:00");
+  await cliquer("Début de journée");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Oui");
+  aHeure("1:00", "2026-12-15");
+  await cliquer("↻");
+  expect(texte()).toContain("En poste depuis lun. 14/12 22:00");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Début de journée");
+  await saisir('input[type="time"]', "00:30");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Il y a déjà un début de journée ce jour-là : préviens le bureau.");
+  await cliquer("Annuler");
+  await cliquer("Pause");
+  await cliquer("Oui");
+  aHeure("2:00", "2026-12-15");
+  await cliquer("J'ai oublié de pointer");
+  await cliquer("○ Début de journée");
+  await saisir('input[type="time"]', "01:30");
+  await cliquer("Dépôt Kerlys");
+  await cliquer("Enregistrer");
+  expect(texte()).toContain("Il y a déjà un début de journée ce jour-là : préviens le bureau.");
+  expect(mockEnvois).toHaveLength(2);
+  expect(texte()).toContain("En pause depuis 1:00");
 });
 
 test("un début annulé par le bureau ne compte pas : on peut recommencer", async () => {

@@ -596,9 +596,13 @@ export function erreurUniciteAdmin(docs, v, { corrige = null, maintenantMs = nul
   const d = dejaDansJournee(docs, v.champs.nature, v.ms, { ignorerId: corrige ? corrige.id : null, maintenantMs, source: "admin" });
   if (!d) return "";
   const quoi = v.champs.nature === "debut" ? "un début de journée" : "une fin de journée";
-  return corrige
-    ? `Il y a déjà ${quoi} le ${libelleJourLong(d.jour)}, à ${heureMq(d.pointage.ms)} : corrige plutôt ce pointage.`
-    : `Il y a déjà ${quoi} le ${libelleJourLong(d.jour)} : utilise « Corriger ».`;
+  if (!corrige) return `Il y a déjà ${quoi} le ${libelleJourLong(d.jour)} : utilise « Corriger ».`;
+  const deja = `Il y a déjà ${quoi} le ${libelleJourLong(d.jour)}, à ${heureMq(d.pointage.ms)}`;
+  // Un début corrigé en début (une fin en fin) : l'autre serait refusé à son tour pour la même raison
+  // (deux pointages en double), seule son annulation débloque
+  return natureDe(corrige) === v.champs.nature
+    ? `${deja} : annule d'abord ce pointage, puis recommence la correction.`
+    : `${deja} : corrige plutôt ce pointage.`;
 }
 
 // Documents écrits (champs exacts des règles). fb : { depuisMs: Timestamp.fromMillis, serveur: serverTimestamp }

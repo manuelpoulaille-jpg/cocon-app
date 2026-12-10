@@ -528,6 +528,19 @@ describe("corrections de l'admin (cas 3 et 4 des règles)", () => {
     const v = validerAjoutAdmin({ nature: "debut", date: J, heure: "6:00", lieu: "depot-kerlys" }, now);
     expect(erreurUniciteAdmin(doubles, v, { maintenantMs: now })).toBe("Il y a déjà un début de journée le lundi 14/12 : utilise « Corriger ».");
   });
+  test("deux fins en double : corriger l'une renvoie à l'annulation de l'autre (pas de « Corriger » en boucle)", () => {
+    const J = "2026-12-14";
+    const f1 = pt("fin", J, "16:00", { id: "f1", lieu: "depot-kerlys" });
+    const f2 = pt("fin", J, "16:01", { id: "f2", lieu: "depot-kerlys" });
+    const docs = [pt("debut", J, "7:00", { id: "d7", lieu: "depot-kerlys" }), f1, f2];
+    const v = validerAjoutAdmin({ nature: "fin", date: J, heure: "16:30", lieu: "depot-kerlys" }, now);
+    const err = (corrige) => erreurUniciteAdmin(docs, v, { corrige, maintenantMs: now });
+    expect(err(f1)).toBe("Il y a déjà une fin de journée le lundi 14/12, à 16:01 : annule d'abord ce pointage, puis recommence la correction.");
+    expect(err(f2)).toBe("Il y a déjà une fin de journée le lundi 14/12, à 16:00 : annule d'abord ce pointage, puis recommence la correction.");
+    // Une fois l'une annulée, l'autre se corrige
+    const annul = { id: "annul-f2", type: "annulation", annule: "f2", jour: J, source: "admin", motif: "doublon, AB", par: "adm" };
+    expect(erreurUniciteAdmin([...docs, annul], v, { corrige: f1, maintenantMs: now })).toBe("");
+  });
   test("ajout : exactement les champs permis par le cas 3", () => {
     const v = validerAjoutAdmin({ ...ok, nature: "debut", heure: "7:00", lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "rdv banque" }, now);
     const d = documentAjout(v, "adm", fb);

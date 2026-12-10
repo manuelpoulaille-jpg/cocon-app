@@ -286,6 +286,39 @@ test("ajouter une fin de journée : lieu obligatoire (libellés de fin), documen
   expect(mockEcrits).toHaveLength(1);
 });
 
+test("un seul début, une seule fin : vérifié sur le journal relu avant d'écrire (écran qui date, jour hors de la période lue)", async () => {
+  // Paul pointe sa fin sur son téléphone après l'ouverture de l'écran : l'écran ne la montre pas encore
+  mockBase.journaux.s01.push({ id: "f9", data: { type: "sortie", nature: "fin", heure: ts(A("9:00")), heureTel: ts(A("9:00")), jour: J,
+    source: "app", par: "u1", lieu: "depot-kerlys" } });
+  await cliquerEl(ligneDe("Paul"));
+  expect(texte()).not.toContain("Fin de journée · 9:00");
+  await cliquer("+ Ajouter un pointage");
+  await saisir("#pa-nature", "fin");
+  await saisir("#pa-heure", "09:10");
+  await saisir("#pa-lieu", "depot-dillon3000");
+  await cliquer("Ajouter");
+  expect(texte()).toContain("Il y a déjà une fin de journée le lundi 14/12 : utilise « Corriger ».");
+  expect(mockEcrits).toHaveLength(0);
+  // L'écran est mis à jour avec la fin relue
+  expect(texte()).toContain("Fin de journée · 9:00");
+
+  // Un jour d'août, hors de la période lue, qui a déjà son début : refusé aussi
+  mockBase.journaux.s01.push({ id: "d-aout", data: { type: "entree", nature: "debut", heure: ts(A("7:00", "2026-08-03")),
+    heureTel: ts(A("7:00", "2026-08-03")), jour: "2026-08-03", source: "app", par: "u1", lieu: "depot-kerlys" } });
+  await saisir("#pa-nature", "debut");
+  await saisir("#pa-date", "2026-08-03");
+  await saisir("#pa-heure", "07:30");
+  await saisir("#pa-lieu", "depot-kerlys");
+  await cliquer("Ajouter");
+  expect(texte()).toContain("Il y a déjà un début de journée le lundi 3/8 : utilise « Corriger ».");
+  expect(mockEcrits).toHaveLength(0);
+  // Le lendemain, libre : accepté
+  await saisir("#pa-date", "2026-08-04");
+  await cliquer("Ajouter");
+  expect(mockEcrits).toHaveLength(1);
+  expect(mockEcrits[0].data).toMatchObject({ type: "entree", nature: "debut", jour: "2026-08-04", lieu: "depot-kerlys" });
+});
+
 // Décision du 09/12/2026 : le motif n'est obligatoire qu'en dérogation (son motif à elle), pour tout le monde
 test("ajouter sans motif : au dépôt, accepté sans clé motif ; en dérogation, son motif reste obligatoire ; pas de 2e début", async () => {
   await cliquerEl(ligneDe("Paul"));

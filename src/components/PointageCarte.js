@@ -461,9 +461,20 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     }
     if (msDecl < tServeur - DECLARATION_MAX_MS) { setErreur("Trop ancien pour être déclaré ici : préviens le bureau."); return; }
     if (autreJournee) { setErreur(`Ce pointage compléterait ta journée du ${libelleJourLong(jourEssai)} : préviens le bureau.`); return; }
-    // Un seul début et une seule fin par journée (décision du 09/12/2026)
-    if (lieuRequis(v.nature) && dejaDansJournee(docs, v.nature, msDecl, { maintenantMs: maintenant, source: "oubli" })) {
+    // Un seul début et une seule fin par journée (décision du 09/12/2026). Après une nuit, une heure
+    // d'après minuit tomberait dans aujourd'hui : pas de 2e fin quand la journée en cours a déjà la
+    // sienne, ni de début pendant un poste ou une pause qui continue la journée en cours.
+    const finJc = dejaPointe(analyse, jc, "fin");
+    if (lieuRequis(v.nature) && (dejaDansJournee(docs, v.nature, msDecl, { maintenantMs: maintenant, source: "oubli" })
+      || (v.nature === "fin" && finJc)
+      || (v.nature === "debut" && ep.etat !== "hors-poste" && jourEssai !== jc))) {
       setErreur(`Il y a déjà ${v.nature === "debut" ? "un début" : "une fin"} de journée ce jour-là : préviens le bureau.`);
+      return;
+    }
+    // Journée terminée : pas de pause ni de fin de pause après sa fin (elles la rouvriraient). Avant
+    // la fin (fin pointée pendant une pause), une fin de pause oubliée reste déclarable.
+    if ((v.nature === "pause" || v.nature === "reprise") && finJc && msDecl > finJc.ms) {
+      setErreur("Ta journée est déjà terminée : préviens le bureau.");
       return;
     }
     // Lieu obligatoire au début et à la fin de journée

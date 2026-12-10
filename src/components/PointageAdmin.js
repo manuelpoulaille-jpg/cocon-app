@@ -431,21 +431,42 @@ export default function PointageAdmin({ user }) {
     } catch (e) { console.warn("Pointage admin : relecture impossible", e); }
     maj();
   };
+  // Un seul début et une seule fin par journée, vérifié juste avant d'écrire sur le journal relu autour
+  // des jours touchés : l'écran peut dater (le salarié a pointé depuis), ou la date saisie être hors
+  // de la période lue. Refus : son message (rien n'est écrit, l'écran est mis à jour), sinon "".
+  const uniciteRelue = async (s, v, corrige, jours) => {
+    if (!lieuRequis(v.champs.nature)) return "";
+    const tri = jours.filter(Boolean).sort();
+    await relire(s.sid, ajouterJours(tri[0], -1), ajouterJours(tri[tri.length - 1], 1));
+    const c = cache.journaux.get(s.sid);
+    const refus = erreurUniciteAdmin(c ? [...c.docs.values()] : [], v, { corrige, maintenantMs: Date.now() });
+    if (refus) maj();
+    return refus;
+  };
   const journal = (sid) => collection(db, "pointages", sid, "journal");
-  const ajouter = (s, v) => ecrire(s, () => setDoc(doc(journal(s.sid)), documentAjout(v, uid, FB)), [v.champs.jour]);
+  const ajouter = async (s, v) => {
+    const refus = await uniciteRelue(s, v, null, [v.champs.jour]);
+    if (refus) return refus;
+    return ecrire(s, () => setDoc(doc(journal(s.sid)), documentAjout(v, uid, FB)), [v.champs.jour]);
+  };
   const annuler = (s, p, motif) => ecrire(s,
     () => setDoc(doc(db, "pointages", s.sid, "journal", idAnnulation(p.id)), documentAnnulation(p, motif, uid, FB)),
     [p.jour, p.jourRetenu]);
   // Corriger = annuler + ajouter avec remplace, dans un seul batch (la règle de l'ajout l'exige).
   // Sans motif saisi, l'annulation porte « Corrigé par l'administrateur » ; avec un motif de moins de
   // 5 caractères (refusé par le cas 4), « Corrigé par l'administrateur : <motif> ».
-  const corriger = (s, p, v) => ecrire(s, () => {
-    const b = writeBatch(db);
-    const { annulation, ajout } = documentsCorrection(p, v, uid, FB);
-    b.set(doc(db, "pointages", s.sid, "journal", idAnnulation(p.id)), annulation);
-    b.set(doc(journal(s.sid)), ajout);
-    return b.commit();
-  }, [p.jour, p.jourRetenu, v.champs.jour]);
+  const corriger = async (s, p, v) => {
+    const jours = [p.jour, p.jourRetenu, v.champs.jour];
+    const refus = await uniciteRelue(s, v, p, jours);
+    if (refus) return refus;
+    return ecrire(s, () => {
+      const b = writeBatch(db);
+      const { annulation, ajout } = documentsCorrection(p, v, uid, FB);
+      b.set(doc(db, "pointages", s.sid, "journal", idAnnulation(p.id)), annulation);
+      b.set(doc(journal(s.sid)), ajout);
+      return b.commit();
+    }, jours);
+  };
 
   // Jamais de CSV sans les absences : si celles d'un salarié sont illisibles, l'export est annulé
   const exporter = async (tous) => {
@@ -788,13 +809,17 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
     setMode({ type, p });
   };
 
+  // op renvoie un message si l'écriture est refusée avant d'écrire (journal relu : 2e début ou 2e fin)
   const executer = async (op, ok) => {
     setEnvoi(true);
     setErreur("");
     try {
-      await op();
-      setMode(null);
-      setInfo(ok);
+      const refus = await op();
+      if (refus) setErreur(refus);
+      else {
+        setMode(null);
+        setInfo(ok);
+      }
     } catch (e) {
       console.warn("Pointage admin : écriture refusée", e);
       setErreur(messageErreur(e));
@@ -806,7 +831,9 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
     const maintenantMs = Date.now();
     const v = validerAjoutAdmin(saisie, maintenantMs);
     if (!v.ok) { setErreur(v.erreur); return; }
-    // Un seul début et une seule fin par journée ; « Corriger » remplace l'original
+    // Un seul début et une seule fin par journée ; « Corriger » remplace l'original. Vérifié ici sur
+    // l'écran (réponse immédiate), puis de nouveau sur le journal relu juste avant d'écrire (onAjouter,
+    // onCorriger)
     const doublon = erreurUniciteAdmin(docs, v, { corrige: mode.type === "corriger" ? mode.p : null, maintenantMs });
     if (doublon) { setErreur(doublon); return; }
     const nouveau = `${NATURES[v.champs.nature].label} ${heureMq(v.ms)}${v.champs.jour !== jour ? ` (${libelleJour(v.champs.jour)})` : ""}`;
