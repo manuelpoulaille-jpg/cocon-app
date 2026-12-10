@@ -5,7 +5,8 @@ import {
 import {
   validerLieu, libelleLieu, heureRetenue, fusionner, depuisFile, analyser, etatPointage, boutonsActifs,
   oublisRecents, totalMinutes, alerteSemaine, ventilerSemaine, paques, ferie, plusLongBloc,
-  NATURES, natureDe, libelleNature, segmentsJour, libelleSegments, finRequalifiee,
+  NATURES, natureDe, libelleNature, segmentsJour, libelleSegments, finRequalifiee, motifFacultatif, MOTIF_MAX,
+  lieuRequis, labelMotif, MOTIFS_DEROGATION, dejaPointe, dejaDansJournee, boutonsJournee,
 } from "./calcul";
 
 let n = 0;
@@ -67,7 +68,7 @@ describe("heure de Martinique (UTC-4)", () => {
   });
 });
 
-describe("lieu du 1er début de journée", () => {
+describe("lieu du début et de la fin de journée", () => {
   test("un lieu est obligatoire, codes des deux dépôts", () => {
     expect(validerLieu({}).ok).toBe(false);
     expect(validerLieu({ lieu: "chantier" }).ok).toBe(false);
@@ -90,12 +91,30 @@ describe("lieu du 1er début de journée", () => {
     expect(validerLieu({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: " rdv banque " }).champs)
       .toEqual({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "rdv banque" });
   });
+  test("motif libre (oubli, ajout de l'admin) : facultatif, sans espaces autour, 300 caractères au plus", () => {
+    expect(motifFacultatif(undefined)).toBe("");
+    expect(motifFacultatif("   ")).toBe("");
+    expect(motifFacultatif(" batterie vide ")).toBe("batterie vide");
+    expect(MOTIF_MAX).toBe(300);
+    expect(motifFacultatif("a".repeat(400))).toBe("a".repeat(300));
+    // en caractères, comme size() des règles : un emoji compte pour un
+    expect(motifFacultatif("😀".repeat(301))).toBe("😀".repeat(300));
+  });
   test("libellés", () => {
     expect(libelleLieu({ lieu: "depot-kerlys" })).toBe("Dépôt Kerlys");
     expect(libelleLieu({ lieu: "depot-dillon3000" })).toBe("Dépôt Dillon 3000");
     expect(libelleLieu({ lieu: "derogation", motifDerogation: "chantier" })).toBe("Dérogation : Départ direct chantier");
     expect(libelleLieu({ lieu: "derogation", motifDerogation: "autre", motifDerogationTexte: "médecin" })).toBe("Dérogation : médecin");
     expect(libelleLieu({})).toBe("");
+    // Fin de journée : libellés de fin, mêmes codes
+    expect(libelleLieu({ type: "sortie", nature: "fin", lieu: "derogation", motifDerogation: "chantier" })).toBe("Dérogation : Fin sur un chantier");
+    expect(libelleLieu({ type: "sortie", nature: "fin", lieu: "derogation", motifDerogation: "cfa" })).toBe("Dérogation : CFA");
+    expect(libelleLieu({ type: "entree", nature: "debut", lieu: "derogation", motifDerogation: "chantier" })).toBe("Dérogation : Départ direct chantier");
+    expect(MOTIFS_DEROGATION.map((m) => labelMotif(m, "fin"))).toEqual(["Fin sur un chantier", "CFA", "Fournisseur", "Autre"]);
+    expect(MOTIFS_DEROGATION.map((m) => m.code)).toEqual(["chantier", "cfa", "fournisseur", "autre"]);
+  });
+  test("lieu demandé au début et à la fin de journée, jamais pour une pause ni une fin de pause", () => {
+    expect(["debut", "pause", "reprise", "fin", "", undefined].map(lieuRequis)).toEqual([true, false, false, true, false, false]);
   });
 });
 
@@ -236,7 +255,8 @@ describe("périodes et totaux", () => {
     expect(finRequalifiee([pt("debut", J, "7:00")], A(J, "16:10"), A(J, "17:00"))).toBeNull();
     expect(finRequalifiee(d, A("2026-12-15", "12:00"), A("2026-12-15", "13:00"))).toBeNull();   // trop loin : anomalie, pas requalifiée
   });
-  test("nouveau « Début de journée » après une fin de journée, le même jour, sans lieu", () => {
+  // Anciennes données (avant l'unicité du 09/12/2026) : deux débuts le même jour restent lisibles
+  test("données anciennes : nouveau « Début de journée » après une fin de journée, le même jour, sans lieu", () => {
     const d = [pt("debut", J, "7:00", { lieu: "depot-kerlys" }), pt("fin", J, "12:00")];
     expect(etat(d, J, "13:00")).toEqual({ etat: "hors-poste", dejaCommence: true });
     d.push(pt("debut", J, "14:00"));
@@ -428,5 +448,62 @@ describe("jours fériés", () => {
   test("22 mai en Martinique, jour ordinaire", () => {
     expect(ferie("2027-05-22")).toBe("Abolition de l'esclavage");
     expect(ferie("2026-12-09")).toBe("");
+  });
+});
+
+// Décision du 09/12/2026 : un seul début et une seule fin de journée par journée
+describe("un seul début et une seule fin par journée", () => {
+  const mardi = "2026-12-15";
+  const boutons = (docs, jour, hhmm) => {
+    const now = A(jour, hhmm);
+    const a = analyser(docs, { maintenantMs: now });
+    const b = boutonsJournee(a, etatPointage(a, now), now);
+    return { debut: b.debut, pause: b.pause, reprise: b.reprise, fin: b.fin, debutPris: b.debutPris && heureMq(b.debutPris.ms),
+      finPrise: b.finPrise && heureMq(b.finPrise.ms) };
+  };
+  test("journée terminée : plus de début jusqu'au lendemain", () => {
+    const d = [pt("debut", J, "7:00", { lieu: "depot-kerlys" }), pt("fin", J, "16:00", { lieu: "depot-kerlys" })];
+    expect(boutons([], J, "7:00")).toMatchObject({ debut: true, debutPris: null });
+    expect(boutons(d.slice(0, 1), J, "9:00")).toMatchObject({ debut: false, pause: true, fin: true, finPrise: null });
+    expect(boutons(d, J, "17:00")).toEqual({ debut: false, pause: false, reprise: false, fin: false, debutPris: "7:00", finPrise: null });
+    expect(boutons(d, mardi, "7:00")).toMatchObject({ debut: true, debutPris: null });
+    // Fin de journée pendant la pause (requalifiée) : journée terminée aussi
+    expect(boutons([d[0], pt("pause", J, "12:00"), pt("fin", J, "12:30")], J, "14:00")).toMatchObject({ debut: false, debutPris: "7:00" });
+  });
+  test("un début annulé ne compte pas", () => {
+    const d = [pt("debut", J, "7:00", { id: "d7", lieu: "depot-kerlys" }),
+      { id: "annul-d7", type: "annulation", annule: "d7", jour: J, motif: "pointé par erreur" }];
+    expect(boutons(d, J, "8:00")).toMatchObject({ debut: true, debutPris: null });
+    expect(dejaPointe(analyser(d, { maintenantMs: A(J, "8:00") }), J, "debut")).toBeNull();
+  });
+  test("nuit : la fin d'après minuit ferme la veille, un nouveau début ouvre aujourd'hui", () => {
+    const d = [pt("debut", J, "20:00", { lieu: "depot-kerlys" }), pt("fin", mardi, "4:10", { lieu: "depot-kerlys" })];
+    const a = analyser(d, { maintenantMs: A(mardi, "5:00") });
+    expect(dejaPointe(a, J, "fin").ms).toBe(A(mardi, "4:10"));
+    expect(dejaPointe(a, mardi, "fin")).toBeNull();
+    expect(boutons(d, mardi, "5:00")).toMatchObject({ debut: true, debutPris: null });
+    // Nuit en cours : la fin est permise (pas encore de fin dans la journée de la veille)
+    expect(boutons(d.slice(0, 1), mardi, "2:00")).toMatchObject({ debut: false, fin: true, finPrise: null });
+  });
+  test("journée rouverte par une fin de pause après sa fin : pas de 2e « Fin de journée »", () => {
+    const d = [pt("debut", J, "7:00", { lieu: "depot-kerlys" }), pt("fin", J, "12:00", { lieu: "depot-kerlys" }), pt("reprise", J, "13:00")];
+    expect(boutons(d, J, "15:00")).toMatchObject({ pause: true, fin: false, finPrise: "12:00", debut: false });
+  });
+  test("cas rare : début sans fin, hors poste (pause expirée…) : pas de 2e début, le bureau corrige", () => {
+    const a = analyser([pt("debut", J, "7:00", { lieu: "depot-kerlys" })], { maintenantMs: A(J, "15:00") });
+    const b = boutonsJournee(a, { etat: "hors-poste", dejaCommence: true }, A(J, "15:00"));
+    expect(b).toMatchObject({ debut: false, pause: false, reprise: false, fin: false });
+    expect(heureMq(b.debutPris.ms)).toBe("7:00");
+  });
+  test("déclaration ou ajout : la journée où tomberait le pointage a-t-elle déjà le sien ?", () => {
+    const d = [pt("debut", J, "7:00", { id: "d7", lieu: "depot-kerlys" }), pt("pause", J, "12:00"), pt("fin", J, "16:00", { id: "f16" })];
+    const opt = { maintenantMs: A(J, "18:00") };
+    expect(dejaDansJournee(d, "debut", A(J, "6:00"), opt)).toMatchObject({ jour: J, pointage: { id: "d7" } });
+    expect(dejaDansJournee(d, "fin", A(J, "17:00"), opt)).toMatchObject({ jour: J, pointage: { id: "f16" } });
+    expect(dejaDansJournee(d, "fin", A(J, "17:00"), { ...opt, ignorerId: "f16" })).toBeNull();
+    expect(dejaDansJournee(d, "pause", A(J, "13:00"), opt)).toBeNull();
+    expect(dejaDansJournee(d, "reprise", A(J, "13:00"), opt)).toBeNull();
+    expect(dejaDansJournee(d, "debut", A(mardi, "7:00"), { maintenantMs: A(mardi, "8:00") })).toBeNull();
+    expect(dejaDansJournee(d, "debut", NaN, opt)).toBeNull();
   });
 });

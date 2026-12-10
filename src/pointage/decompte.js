@@ -4,12 +4,17 @@
 // indicatives : le cabinet de paie applique sa convention.
 import {
   MINUTE, HEURE, JOUR, enMs, jourMq, heureMq, instantMq, debutJourMs, ajouterJours, ajouterMois, jourSemaine, lundiDe,
-  libelleJour, libelleMois, fmtDuree,
+  libelleJour, libelleJourLong, libelleMois, fmtDuree,
 } from "./tempsMq";
 import {
-  NATURES, LIEUX, MOTIFS_DEROGATION, analyser, etatPointage, estDebut, libelleLieu, libelleNature, natureDe,
+  NATURES, LIEUX, MOTIFS_DEROGATION, analyser, etatPointage, libelleLieu, libelleNature, natureDe, labelMotif, lieuRequis,
   segmentsJour, totalMinutes, alerteSemaine, validerLieu, longueur, ferie, pointagesJournee, journeeEnCours,
+  MOTIF_MAX, motifFacultatif, dejaDansJournee,
 } from "./calcul";
+import {
+  estCopiePlanning, jourOuvre, jourValide, occupationDuJour, libelleDuJour, fractionDuJour, totauxAbsences, joursOuvresAbsence,
+  etatAbsent, nombreCsv, libelleTotaux, libelleJoursOuvres, NATURES_ABSENCE,
+} from "./absences";
 
 export const SALARIE_OK = /^[A-Za-z0-9_-]{1,40}$/;
 export const CONTRAT_DEFAUT_H = 35;
@@ -25,7 +30,9 @@ const prenomPlanning = (prenom) => normNom(String(prenom || "").split(" ")[0]);
 // ── Salariés ─────────────────────────────────────────────────────────────────
 
 // Fiches users qui portent un champ salarie, triées par prénom. valide : identifiant utilisable
-// dans un chemin Firestore (sinon la fiche est signalée « incomplète »).
+// dans un chemin Firestore (sinon la fiche est signalée « incomplète »). dateSortie (facultatif,
+// AAAA-MM-JJ, posé par l'admin dans la console) : dernier jour du contrat ; après, aucun jour
+// « sans pointage » n'est signalé.
 export function listeSalaries(users) {
   return users
     .filter((u) => u && u.salarie != null && u.salarie !== "")
@@ -37,6 +44,7 @@ export function listeSalaries(users) {
       heuresHebdo: Number(u.heuresHebdo) > 0 ? Number(u.heuresHebdo) : CONTRAT_DEFAUT_H,
       mineur: u.mineur === true,
       role: String(u.role || ""),
+      dateSortie: jourValide(u.dateSortie) ? u.dateSortie : null,
       valide: typeof u.salarie === "string" && SALARIE_OK.test(u.salarie),
     }))
     .sort((a, b) => a.prenom.localeCompare(b.prenom, "fr") || a.sid.localeCompare(b.sid));
@@ -72,8 +80,18 @@ export function plageLecture(mois, historique = false) {
 
 export const lieuValide = (p) => !!p && LIEUX.some((l) => l.code === p.lieu);
 
-// Ligne « Aujourd'hui » d'un salarié : état en une phrase, lieu du 1er début, heures de la journée
-export function etatDuJour(analyse, maintenantMs) {
+// Demi-journée d'un instant, en heure de Martinique : "matin" avant midi, sinon "apresMidi"
+export const MIDI = 12 * HEURE;
+export const demiJournee = (ms) => (ms - debutJourMs(jourMq(ms)) < MIDI ? "matin" : "apresMidi");
+
+// Ligne « Aujourd'hui » d'un salarié : état en une phrase, lieu du 1er début, heures de la journée.
+// occupation : absences d'aujourd'hui (occupationDuJour). Jamais le type d'absence.
+//   Pas encore commencé, la demi-journée en cours couverte : état « absent ».
+//   Pas encore commencé, l'autre demi-journée seulement couverte : « Pas encore commencé · absent
+//   l'après-midi » (il devait venir le matin).
+//   absenceNotee : arrivé (début, fin de pause) pendant une demi-journée d'absence, ou encore au
+//   travail pendant l'une d'elles. L'état reste normal : rien n'est bloqué.
+export function etatDuJour(analyse, maintenantMs, occupation = null) {
   const ep = etatPointage(analyse, maintenantMs);
   const jour = journeeEnCours(analyse, ep, maintenantMs);
   const auj = jourMq(maintenantMs);
@@ -88,9 +106,19 @@ export function etatDuJour(analyse, maintenantMs) {
     etat = "terminee";
     texte = jour === auj ? `Journée terminée à ${heureMq(fin)}` : `Journée du ${libelleJour(jour)} terminée à ${heureMq(fin)}`;
   }
+  const occ = occupation && (occupation.matin || occupation.apresMidi) ? occupation : null;
+  const couverte = (ms) => !!occ && jourMq(ms) === auj && !!occ[demiJournee(ms)];
+  if (etat === "pas-commence" && occ) {
+    if (couverte(maintenantMs)) { etat = "absent"; texte = etatAbsent(occ, auj); }
+    else { const a = etatAbsent(occ, auj); texte = `${texte} · ${a.charAt(0).toLowerCase()}${a.slice(1)}`; }
+  }
+  const absenceNotee = !!occ && (
+    pointagesJournee(analyse, auj).some((p) => !p.annule && p.type === "entree" && couverte(p.ms))
+    || ((ep.etat === "en-poste" || ep.etat === "en-pause") && couverte(maintenantMs)));
   const premiere = j ? j.premiereEntree : null;
   return {
     etat, texte, jour, minutes: j ? j.minutes : 0,
+    absenceNotee,
     lieu: premiere ? libelleLieu(premiere) : "",
     derogation: !!premiere && premiere.lieu === "derogation",
     sansLieu: !!premiere && !lieuValide(premiere),
@@ -134,12 +162,30 @@ export function libelleBons(b) {
   return b.nb > 1 ? `${plage} · ${b.nb} bons` : plage;
 }
 
+// Indisponibilité du planning pour ce prénom ce jour-là, sinon null. Les copies « rh-<id> » des
+// absences RH sont ignorées : l'absence elle-même est lue dans pointages/{sid}/absences.
+export function indispoDuJour(indispos, prenom, jour) {
+  const n = prenomPlanning(prenom);
+  if (!n) return null;
+  return (indispos || []).find((x) => !estCopiePlanning(x) && normNom(x.techNom) === n
+    && x.dateDebut <= jour && (x.dateFin || x.dateDebut) >= jour) || null;
+}
+
 // Absence notée dans indispos pour ce prénom ce jour-là : son motif (« Congé »…), sinon ""
 export function absenceDuJour(indispos, prenom, jour) {
-  const n = prenomPlanning(prenom);
-  if (!n) return "";
-  const i = (indispos || []).find((x) => normNom(x.techNom) === n && x.dateDebut <= jour && (x.dateFin || x.dateDebut) >= jour);
+  const i = indispoDuJour(indispos, prenom, jour);
   return i ? String(i.motif || "Absent") : "";
+}
+
+// Bons d'un technicien pendant une absence (à déplacer dans le planning) : à son prénom (pas
+// « Equipe »), pas terminés, qui croisent [du, au]. { nb, jours } : jours triés, sans doublon.
+export function bonsPendantAbsence(bons, prenom, champs) {
+  const n = prenomPlanning(prenom);
+  if (!n) return { nb: 0, jours: [] };
+  const liste = (bons || []).filter((b) => normNom(b.techNom) === n && b.statut !== "terminé"
+    && typeof b.datePrevue === "string" && b.datePrevue <= champs.au && (b.dateFinPrevue || b.datePrevue) >= champs.du);
+  const jours = [...new Set(liste.map((b) => (b.datePrevue < champs.du ? champs.du : b.datePrevue)))].sort();
+  return { nb: liste.length, jours };
 }
 
 // ── Libellés ─────────────────────────────────────────────────────────────────
@@ -222,15 +268,18 @@ export function alertesRepos(periodes, lundi, joursTravailles, mineur = false) {
 // ── Décompte d'un mois ───────────────────────────────────────────────────────
 
 // Une journée de la grille
-function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos, prenom, mineur }) {
+function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos, prenom, mineur, absences }) {
   const j = analyse.jours.get(jour) || null;
   const periodes = j ? j.periodes.slice().sort((a, b) => a.debutMs - b.debutMs) : [];
   const segments = segmentsJour(periodes);
   const pointages = pointagesJournee(analyse, jour);
   const premiere = j ? j.premiereEntree : null;
+  // Fin de journée (non annulée) de la journée : porte le lieu de fin. La dernière, si d'anciennes
+  // données en ont plusieurs.
+  const fin = pointages.filter((p) => !p.annule && natureDe(p) === "fin").pop() || null;
   const badges = new Set();
   pointages.forEach((p) => { if (p.annule) badges.add("annule"); else if (p.badge) badges.add(p.badge); });
-  if (premiere && premiere.lieu === "derogation") badges.add("derogation");
+  if ((premiere && premiere.lieu === "derogation") || (fin && fin.lieu === "derogation")) badges.add("derogation");
   if (periodes.some((p) => toucheNuit(p))) badges.add("nuit");
   const alertes = j ? [...j.alertes] : [];
   if (mineur && periodes.some((p) => toucheNuit(p, NUIT_DEBUT_MINEUR))) alertes.push(ALERTE_NUIT_MINEUR);
@@ -240,6 +289,12 @@ function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos,
   for (let i = 1; i < periodes.length; i++) {
     if (periodes[i].debutMs > periodes[i - 1].finMs) interruptions.push({ debutMs: periodes[i - 1].finMs, finMs: periodes[i].debutMs });
   }
+  // Absences RH (admin) et, à défaut, indisponibilité du planning
+  const occupation = occupationDuJour(absences, jour);
+  const couvert = occupation.matin && occupation.apresMidi ? "journee" : (occupation.matin || occupation.apresMidi ? "partiel" : "");
+  const absenceRh = libelleDuJour(occupation.entrees);
+  const indispo = indispoDuJour(indispos, prenom, jour);
+  const absencePlanning = indispo ? String(indispo.motif || "Absent") : "";
   return {
     jour,
     dansMois: jour >= premier && jour <= dernier,
@@ -255,23 +310,39 @@ function infoJour(jour, { analyse, premier, dernier, auj, parJourBons, indispos,
     lieu: premiere ? libelleLieu(premiere) : "",
     derogation: !!premiere && premiere.lieu === "derogation",
     sansLieu: !!premiere && !lieuValide(premiere),
+    // Lieu de fin (décision du 09/12/2026) ; une fin sans lieu (ancienne version) n'est pas signalée
+    fin,
+    lieuFin: fin ? libelleLieu(fin) : "",
+    derogationFin: !!fin && fin.lieu === "derogation",
     badges: ORDRE_BADGES.filter((b) => badges.has(b)),
     alertes,
     anomalies: j ? j.anomalies : [],
     pointages,
     bons: parJourBons.get(jour) || null,
-    absence: absenceDuJour(indispos, prenom, jour),
+    ouvre: jourOuvre(jour),
+    occupation,
+    absencesRh: occupation.entrees,
+    couvert,
+    absenceRh,
+    indispo,
+    absencePlanning,
+    // Libellé RH, sinon « Congé (planning) » : affiché dans la grille et l'export
+    absence: absenceRh || (absencePlanning ? `${absencePlanning} (planning)` : ""),
+    joursAbsence: fractionDuJour(occupation, jour),
     ferie: ferie(jour),
     dimanche: jourSemaine(jour) === 6,
   };
 }
 
-// « À vérifier » d'une journée du mois (jours passés et aujourd'hui seulement)
-function aVerifierJour(d, auj) {
+// « À vérifier » d'une journée du mois (jours passés et aujourd'hui seulement).
+// premierJour : jour du 1er pointage du salarié ; avant, rien n'est signalé. dateSortie : dernier
+// jour du contrat ; après, rien n'est signalé non plus.
+function aVerifierJour(d, auj, premierJour = null, dateSortie = null) {
   const l = [];
   const ajout = (code, texte) => l.push({ jour: d.jour, code, texte });
   if (d.derogation) ajout("lieu", d.lieu);
   if (d.sansLieu) ajout("lieu", "Début de journée sans lieu");
+  if (d.derogationFin) ajout("lieu", `Fin de journée en dérogation : ${motifDerogation(d.fin)}`);
   d.anomalies.filter((a) => a.type !== "doublon").forEach((a) => ajout("anomalie", `${nomPointage(a.pointage)} : ${ANOMALIES[a.type]}`));
   d.pointages.filter((p) => !p.annule).forEach((p) => {
     if (p.badge === "retard") ajout("retard", `${nomPointage(p)} : envoyé en retard (reçu à ${heureMq(p.heureMs)}${jourMq(p.heureMs) !== d.jour ? ` le ${libelleJour(jourMq(p.heureMs))}` : ""})`);
@@ -279,7 +350,24 @@ function aVerifierJour(d, auj) {
   });
   d.alertes.forEach((a) => ajout("alerte", a));
   const pointe = d.pointages.some((p) => !p.annule);
-  if (d.bons && !pointe && !d.absence && (d.jour < auj || (d.jour === auj && d.bons.arriveeMs != null))) {
+  // Le pointage n'est jamais bloqué : pointé pendant une absence d'une journée entière, on le signale
+  if (d.couvert === "journee" && pointe) ajout("absence", `Heures pointées pendant une absence (${d.absenceRh})`);
+  if (d.occupation.double) ajout("absence", "Deux absences le même jour : annule celle en trop");
+  // Jour ouvré passé, du 1er pointage à la sortie, sans pointage : absence à noter ?
+  const aNoter = !pointe && d.ouvre && d.jour < auj && !!premierJour && d.jour >= premierJour && (!dateSortie || d.jour <= dateSortie);
+  // « Jour férié » au planning : fermeture de l'entreprise, rien à noter
+  const ferme = d.absencePlanning === "Jour férié";
+  let signale = false;
+  if (aNoter && !d.couvert && d.absencePlanning && !ferme) {
+    ajout("planning", `Au planning : « ${d.absencePlanning} », ni pointage ni absence notée`);
+    signale = true;
+  } else if (aNoter && ((d.couvert === "partiel" && !ferme) || (!d.couvert && !d.indispo))) {
+    // Demi-journée notée : l'autre n'est ni pointée ni notée, même si le planning dit autre chose
+    const bons = d.bons ? ` · ${pluriel(d.bons.nb, "bon")} prévu${d.bons.nb > 1 ? "s" : ""}` : "";
+    ajout("manque", `${d.couvert === "partiel" ? "Demi-journée d'absence notée, aucun pointage" : "Ni pointage ni absence"}${bons}`);
+    signale = true;
+  }
+  if (!signale && d.bons && !pointe && !d.absence && (d.jour < auj || (d.jour === auj && d.bons.arriveeMs != null))) {
     ajout("bons", `${pluriel(d.bons.nb, "bon")}, aucun pointage`);
   }
   return l;
@@ -288,22 +376,40 @@ function aVerifierJour(d, auj) {
 // Décompte du mois d'un salarié : grille par semaine, totaux, alertes, « À vérifier ».
 //   docs         : journal normalisé (calcul.normaliser), au moins plageLecture(mois)
 //   historiqueDu : 1er jour lu (la moyenne sur 12 semaines n'est calculée que si elle est couverte)
-//   premierJour  : jour du tout premier pointage du salarié (null : inconnu, pas de moyenne)
+//   premierJour  : jour du 1er pointage non annulé du salarié (null : inconnu, pas de moyenne)
+//   dateSortie   : dernier jour du contrat (facultatif)
+//   absences     : absences actives du salarié (preparerAbsences(…).actives), toutes dates. Elles
+//                  ne sont pas du temps de travail : les heures et le seuil du contrat ne changent
+//                  pas. Deux exceptions, indicatives : elles sont neutres dans la moyenne sur 12
+//                  semaines, et des congés payés signalent des heures sup possibles (supConges).
 export function decompteMois({
   docs, mois, maintenantMs = null, mineur = false, heuresHebdo = CONTRAT_DEFAUT_H, bons = [], indispos = [],
-  prenom = "", uid = "", equipe = false, historiqueDu = null, premierJour = null,
+  prenom = "", uid = "", equipe = false, historiqueDu = null, premierJour = null, dateSortie = null, absences = [],
 }) {
   const analyse = analyser(docs, { maintenantMs, mineur });
   const { premier, dernier, du, au } = plageMois(mois);
   const auj = maintenantMs != null ? jourMq(maintenantMs) : null;
-  const ctx = { analyse, premier, dernier, auj, parJourBons: bonsParJour(bonsDuSalarie(bons, { prenom, uid, equipe })), indispos, prenom, mineur };
+  const ctx = {
+    analyse, premier, dernier, auj, parJourBons: bonsParJour(bonsDuSalarie(bons, { prenom, uid, equipe })), indispos, prenom, mineur,
+    absences: (absences || []).filter((a) => a.du <= au && a.au >= du),
+  };
   const contrat = (Number(heuresHebdo) > 0 ? Number(heuresHebdo) : CONTRAT_DEFAUT_H) * 60;
 
-  // Moyenne des 12 semaines qui finissent avec celle-ci, si elles sont lues et pointées
+  // Moyenne des 12 semaines qui finissent avec celle-ci, si elles sont lues et pointées.
+  // Les absences notées sont neutres (directive 2003/88, art. 16 b, pour les congés et la maladie ;
+  // les deux autres types aussi, par prudence) : chaque semaine compte pour la part de ses jours
+  // ouvrés sans absence. Moins d'une semaine sans absence en tout : pas de moyenne.
   const moyenne12 = (lundi) => {
     const debut = ajouterJours(lundi, -7 * SEMAINES_HISTORIQUE);
     if (!historiqueDu || historiqueDu > debut || !premierJour || premierJour > debut) return null;
-    return totalMinutes(analyse.jours, debut, ajouterJours(lundi, 6)) / 12;
+    let semaines = 0;
+    for (let l = debut; l <= lundi; l = ajouterJours(l, 7)) {
+      const ouvres = [0, 1, 2, 3, 4].filter((i) => jourOuvre(ajouterJours(l, i))).length;
+      const abs = totauxAbsences(absences, l, ajouterJours(l, 6)).total;
+      semaines += ouvres > 0 ? Math.max(0, 1 - abs / ouvres) : 1;
+    }
+    if (semaines < 1) return null;
+    return { minutes: totalMinutes(analyse.jours, debut, ajouterJours(lundi, 6)) / semaines, semaines };
   };
 
   const semaines = [];
@@ -314,7 +420,8 @@ export function decompteMois({
     const alertes = [];
     const a48 = alerteSemaine(minutes, mineur);
     if (a48) alertes.push(a48);
-    const moyenne = moyenne12(lundi);
+    const m12 = moyenne12(lundi);
+    const moyenne = m12 ? m12.minutes : null;
     if (!mineur && moyenne != null && moyenne > MOYENNE_MAX_H * 60) {
       alertes.push(`Plus de ${MOYENNE_MAX_H} h de moyenne sur 12 semaines (${fmtDuree(moyenne)})`);
     }
@@ -323,7 +430,7 @@ export function decompteMois({
     if (auj != null && dimanche < auj) {
       alertes.push(...alertesRepos(analyse.periodes, lundi, jours.filter((j) => j.minutes > 0).length, mineur));
     }
-    jours.filter((j) => j.dansMois && auj != null && j.jour <= auj).forEach((j) => aVerifier.push(...aVerifierJour(j, auj)));
+    jours.filter((j) => j.dansMois && auj != null && j.jour <= auj).forEach((j) => aVerifier.push(...aVerifierJour(j, auj, premierJour, dateSortie)));
     if (alertes.length) {
       // Alerte de la semaine : rangée au dernier jour travaillé du mois dans cette semaine
       const dansMois = jours.filter((j) => j.dansMois);
@@ -333,12 +440,20 @@ export function decompteMois({
     // Au-delà du contrat : compté dans un seul mois, celui où la semaine finit (son dimanche), pour
     // qu'une semaine à cheval sur deux mois ne soit pas comptée deux fois (à confirmer avec le cabinet)
     const compteEn = dimanche.slice(0, 7);
+    const absencesSemaine = totauxAbsences(ctx.absences, lundi, dimanche);
+    // Congés payés (Cass. soc. 10/09/2025, n° 23-14.455) : ils comptent pour le seuil des heures
+    // sup. Signalé quand les heures et les congés (contrat / 5 par jour) dépassent le contrat ; le
+    // cabinet calcule.
+    const conges = absencesSemaine.parNature.conges;
     semaines.push({
       lundi, dimanche, jours, minutes, contratMinutes: contrat, auDela: Math.max(0, minutes - contrat), alertes, moyenne12: moyenne,
+      moyenneSemaines: m12 ? m12.semaines : null,
       compteEn, compteDansMois: compteEn === mois,
+      absences: absencesSemaine,
+      supConges: conges > 0 && minutes + conges * contrat / 5 > contrat,
     });
   }
-  const ordre = ["lieu", "anomalie", "retard", "oubli", "alerte", "bons"];
+  const ordre = ["lieu", "anomalie", "retard", "oubli", "absence", "alerte", "planning", "manque", "bons"];
   aVerifier.sort((a, b) => a.jour.localeCompare(b.jour) || ordre.indexOf(a.code) - ordre.indexOf(b.code));
 
   const joursMois = semaines.flatMap((s) => s.jours).filter((j) => j.dansMois);
@@ -347,6 +462,10 @@ export function decompteMois({
     minutesMois: totalMinutes(analyse.jours, premier, dernier),
     joursTravailles: joursMois.filter((j) => j.minutes > 0).length,
     auDelaMois: semaines.filter((s) => s.compteDansMois).reduce((t, s) => t + s.auDela, 0),
+    absencesMois: totauxAbsences(ctx.absences, premier, dernier),
+    // Absences actives qui touchent le mois, avec leurs jours ouvrés dans le mois
+    absencesDuMois: ctx.absences.filter((a) => a.du <= dernier && a.au >= premier)
+      .map((a) => ({ ...a, joursMois: joursOuvresAbsence(a, premier, dernier) })),
   };
 }
 
@@ -357,6 +476,21 @@ export function jourDuDecompte(decompte, jour) {
     if (j) return j;
   }
   return null;
+}
+
+// Jour du 1er pointage non annulé (début du décompte des jours sans pointage, moyenne sur 12
+// semaines). docs : premiers documents du journal, triés par jour ; une annulation porte le jour
+// du pointage visé (règles, cas 4). complet : tout le journal est lu ; sinon, le dernier jour lu
+// peut être incomplet et n'est pas jugé. { jour, suite } : suite = jour d'où reprendre la lecture.
+export function premierJourPointe(docs, complet) {
+  const annules = new Set(docs.filter((d) => d.type === "annulation" && typeof d.annule === "string").map((d) => d.annule));
+  const jours = [...new Set(docs.map((d) => d.jour).filter((j) => typeof j === "string"))].sort();
+  const dernier = jours.length ? jours[jours.length - 1] : null;
+  for (const jour of jours) {
+    if (!complet && jour === dernier) break;
+    if (docs.some((d) => d.jour === jour && (d.type === "entree" || d.type === "sortie") && !annules.has(d.id))) return { jour, suite: null };
+  }
+  return { jour: null, suite: complet ? null : dernier };
 }
 
 // ── Détail du jour ───────────────────────────────────────────────────────────
@@ -408,61 +542,93 @@ export function lignesDetail(docs, analyse, jour, salaries) {
 }
 
 // ── Corrections de l'admin (cas 3 et 4 du bloc de règles « pointages ») ─────
-// Les règles exigent motifOk(motif, 5) : 5 à 300 caractères (size(), en caractères).
+// Annulation seule (cas 4) : motifOk(motif, 5) des règles, 5 à 300 caractères (size(), en caractères).
+// Ajout ou correction (cas 3) : motif facultatif (motifFacultatif, décision du 09/12/2026, pour tous
+// les rôles), clé absente si vide. Le motif de la dérogation (« Je ne suis pas au dépôt ») reste,
+// lui, obligatoire.
 export const MOTIF_ADMIN_MIN = 5;
-export const MOTIF_MAX = 300;
+export { MOTIF_MAX };
 export const ADMIN_MAX_MS = 400 * JOUR;   // règle : heure + 400 jours > maintenant
 export const motifAdminOk = (m) => {
   const n = longueur((m || "").trim());
   return n >= MOTIF_ADMIN_MIN && n <= MOTIF_MAX;
 };
+// « Corriger » sans motif saisi : motif de l'annulation de l'original (cas 4, 5 caractères au moins) ;
+// motif saisi trop court : préfixé par ce texte (motifAnnulationCorrection)
+export const MOTIF_CORRECTION = "Corrigé par l'administrateur";
 export const idAnnulation = (id) => `annul-${id}`;
 
 
 // Nature proposée pour corriger un pointage ancien sans nature (même choix que la file d'envoi)
 export const natureParDefaut = (p) => natureDe(p) || (p.type === "entree" ? (p.lieu ? "debut" : "reprise") : "pause");
 
-// Un « Début de journée » à l'instant ms est-il le 1er du jour ? (le lieu est alors obligatoire)
-// ignorerId : le pointage en cours de correction
-export function premierDebutDuJour(analyse, ms, ignorerId = null) {
-  const j = analyse.jours.get(jourMq(ms));
-  return !(j && j.pointages.some((p) => p.id !== ignorerId && estDebut(p) && p.ms < ms));
-}
-
 const ERREURS_LIEU = {
-  "Choisis ton dépôt.": "Choisis le lieu du début de journée.",
+  "Choisis ton dépôt.": "Choisis le lieu.",
   "Dis pourquoi tu n'es pas au dépôt.": "Choisis le motif de la dérogation.",
 };
 
-// Saisie de l'admin → champs du pointage, ou l'erreur à afficher.
+// Saisie de l'admin (ajout ou correction) → champs du pointage, ou l'erreur à afficher.
 // v : { nature, date (AAAA-MM-JJ), heure (HH:MM), motif, lieu, motifDerogation, motifDerogationTexte }
-// lieuRequis : 1er début de journée du jour. Sinon, le lieu reste facultatif (vérifié s'il est donné).
-export function validerAjoutAdmin(v, maintenantMs, { lieuRequis = false } = {}) {
+// Lieu obligatoire pour chaque début et chaque fin de journée (décision du 09/12/2026) : un dépôt, ou
+// la dérogation avec son motif. Jamais de lieu sur une pause ni une fin de pause.
+export function validerAjoutAdmin(v, maintenantMs) {
   const nature = v.nature;
   if (!NATURES[nature]) return { ok: false, erreur: "Choisis la nature du pointage." };
   const ms = /^\d{4}-\d{2}-\d{2}$/.test(v.date || "") ? instantMq(v.date, v.heure) : null;
   if (ms == null) return { ok: false, erreur: "Indique la date et l'heure." };
   if (ms > maintenantMs - MINUTE) return { ok: false, erreur: "Cette heure n'est pas encore passée." };
   if (ms < maintenantMs - ADMIN_MAX_MS + HEURE) return { ok: false, erreur: "Plus de 400 jours : trop ancien pour être ajouté ici." };
-  const motif = (v.motif || "").trim();
-  if (!motifAdminOk(motif)) return { ok: false, erreur: `Motif obligatoire : ${MOTIF_ADMIN_MIN} à ${MOTIF_MAX} caractères.` };
+  const motif = motifFacultatif(v.motif);   // facultatif : jamais d'erreur sur le motif
   let lieu = {};
-  if (nature === "debut" && (lieuRequis || v.lieu)) {
+  if (lieuRequis(nature)) {
     const r = validerLieu({ lieu: v.lieu, motifDerogation: v.motifDerogation, motifDerogationTexte: v.motifDerogationTexte });
     if (!r.ok) return { ok: false, erreur: ERREURS_LIEU[r.erreur] || r.erreur };
     lieu = r.champs;
   }
-  return { ok: true, ms, champs: { type: NATURES[nature].type, nature, jour: jourMq(ms), source: "admin", motif, ...lieu } };
+  return { ok: true, ms, champs: { type: NATURES[nature].type, nature, jour: jourMq(ms), source: "admin", ...(motif ? { motif } : {}), ...lieu } };
+}
+
+// Un seul début et une seule fin par journée (décision du 09/12/2026) : l'ajout d'un 2e est refusé.
+// « Corriger » reste possible : l'original (corrige) est annulé dans le même batch et ne compte pas.
+// v : résultat de validerAjoutAdmin ; docs : journal du salarié. "" si rien ne s'y oppose.
+export function erreurUniciteAdmin(docs, v, { corrige = null, maintenantMs = null } = {}) {
+  if (!v || !v.ok || !lieuRequis(v.champs.nature)) return "";
+  const d = dejaDansJournee(docs, v.champs.nature, v.ms, { ignorerId: corrige ? corrige.id : null, maintenantMs, source: "admin" });
+  if (!d) return "";
+  const quoi = v.champs.nature === "debut" ? "un début de journée" : "une fin de journée";
+  if (!corrige) return `Il y a déjà ${quoi} le ${libelleJourLong(d.jour)} : utilise « Corriger ».`;
+  const deja = `Il y a déjà ${quoi} le ${libelleJourLong(d.jour)}, à ${heureMq(d.pointage.ms)}`;
+  // Un début corrigé en début (une fin en fin) : l'autre serait refusé à son tour pour la même raison
+  // (deux pointages en double), seule son annulation débloque
+  return natureDe(corrige) === v.champs.nature
+    ? `${deja} : annule d'abord ce pointage, puis recommence la correction.`
+    : `${deja} : corrige plutôt ce pointage.`;
 }
 
 // Documents écrits (champs exacts des règles). fb : { depuisMs: Timestamp.fromMillis, serveur: serverTimestamp }
-//   Ajout (cas 3) : type, nature, heure, jour, source 'admin', motif, par, creeLe, lieu éventuel, remplace éventuel
+//   Ajout (cas 3) : type, nature, heure, jour, source 'admin', par, creeLe, motif éventuel (jamais vide),
+//   lieu (toujours sur un début ou une fin de journée, jamais sur les autres natures), remplace éventuel
 export function documentAjout(v, uid, fb, remplace = null) {
   return { ...v.champs, heure: fb.depuisMs(v.ms), par: uid, creeLe: fb.serveur(), ...(remplace ? { remplace } : {}) };
 }
-//   Annulation (cas 4) : id « annul-<id visé> » ; jour = champ jour du pointage visé
+//   Annulation (cas 4) : id « annul-<id visé> » ; jour = champ jour du pointage visé ; motif obligatoire
 export function documentAnnulation(p, motif, uid, fb) {
   return { type: "annulation", annule: p.id, jour: p.jour, source: "admin", motif: String(motif || "").trim(), par: uid, creeLe: fb.serveur() };
+}
+//   Correction (cas 4 + cas 3, même batch) : l'annulation de l'original reprend le motif saisi s'il
+//   passe le cas 4 (5 caractères au moins) ; un motif plus court (des initiales…) est préfixé :
+//   « Corrigé par l'administrateur : AB » ; sans motif, « Corrigé par l'administrateur ».
+//   Le nouveau pointage garde le motif saisi tel quel (cas 3 : 1 caractère suffit) et porte remplace.
+export const motifAnnulationCorrection = (motif) => {
+  const m = motifFacultatif(motif);   // sans espaces autour, 300 caractères au plus
+  if (motifAdminOk(m)) return m;
+  return m ? `${MOTIF_CORRECTION} : ${m}` : MOTIF_CORRECTION;
+};
+export function documentsCorrection(p, v, uid, fb) {
+  return {
+    annulation: documentAnnulation(p, motifAnnulationCorrection(v.champs.motif), uid, fb),
+    ajout: documentAjout(v, uid, fb, p.id),
+  };
 }
 
 // ── Export CSV (séparateur « ; », UTF-8 avec BOM, une ligne par jour du mois) ─
@@ -481,16 +647,18 @@ export function cellule(v) {
   return /[";]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+// « Lieu de fin » (décision du 09/12/2026) : ajoutée à la fin, pour ne pas décaler les autres colonnes
 export const ENTETE_CSV = [
   "Date", "Salarié", "Début", "Fin", "Pauses", "Durée (h:min)", "Durée (décimal)", "Lieu du début", "Dérogation / motif",
-  "Badges", "Alertes", "Absence ou férié", "Au-delà du contrat (indicatif)",
+  "Badges", "Alertes", "Absence ou férié", "Au-delà du contrat (indicatif)", "Absence (jours ouvrés)", "Lieu de fin",
 ];
 
+// Motif d'une dérogation : « CFA », « Autre : rdv banque » ; pour une fin, « Fin sur un chantier »
 function motifDerogation(p) {
   if (!p || p.lieu !== "derogation") return "";
   const m = MOTIFS_DEROGATION.find((x) => x.code === p.motifDerogation);
   if (p.motifDerogation === "autre" && p.motifDerogationTexte) return `Autre : ${p.motifDerogationTexte}`;
-  return m ? m.label : "";
+  return m ? labelMotif(m, natureDe(p)) : "";
 }
 
 function ligneJour(j, prenom) {
@@ -506,6 +674,24 @@ function ligneJour(j, prenom) {
     [...j.alertes, ...j.anomalies.filter((a) => a.type !== "doublon").map((a) => `${nomPointage(a.pointage)} : ${ANOMALIES[a.type]}`)].join(" · "),
     [j.absence, j.ferie].filter(Boolean).join(" · "),
     "",
+    j.joursAbsence > 0 ? nombreCsv(j.joursAbsence) : "",
+    j.lieuFin,
+  ];
+}
+
+const csvTotal = (t) => (t && t.total > 0 ? nombreCsv(t.total) : "");
+
+// Ligne d'une absence du mois (dates saisies, jours calendaires : utiles au cabinet et à la CPAM).
+// Jamais la note.
+function ligneAbsence(a, prenom, mois) {
+  const date = a.du === a.au
+    ? `Absence le ${dateFr(a.du)}${a.debut === "apres-midi" ? " (après-midi)" : a.fin === "midi" ? " (matin)" : ""}`
+    : `Absence du ${dateFr(a.du)}${a.debut === "apres-midi" ? " après-midi" : ""} au ${dateFr(a.au)}${a.fin === "midi" ? " matin" : ""}`;
+  const payee = a.nature === "justifiee" && typeof a.payee === "boolean" ? (a.payee ? " (payée)" : " (non payée)") : "";
+  return [
+    date, prenom, "", "", "", "", "", "", "", "", "",
+    `${NATURES_ABSENCE[a.nature].label}${payee} · ${libelleJoursOuvres(a.joursMois, { csv: true })} en ${libelleMois(mois)}`,
+    "", nombreCsv(a.joursMois), "",
   ];
 }
 
@@ -520,14 +706,15 @@ export function csvMois(liste) {
       const entiere = jours.length < 7 ? " (semaine entière)" : "";
       lignes.push([
         `Total semaine du ${libelleJour(s.lundi)} au ${libelleJour(s.dimanche)}${entiere}`, prenom, "", "", "",
-        hmin(s.minutes), decimal(s.minutes), "", "", "", s.alertes.join(" · "), "",
-        s.compteDansMois ? hmin(s.auDela) : `compté en ${libelleMois(s.compteEn)}`,
+        hmin(s.minutes), decimal(s.minutes), "", "", "", s.alertes.join(" · "), libelleTotaux(s.absences, { csv: true }),
+        s.compteDansMois ? hmin(s.auDela) : `compté en ${libelleMois(s.compteEn)}`, csvTotal(s.absences), "",
       ]);
     });
     lignes.push([
       `Total ${libelleMois(d.mois)}`, prenom, "", "", "", hmin(d.minutesMois), decimal(d.minutesMois), "", "", "",
-      joursTravailles(d.joursTravailles), "", hmin(d.auDelaMois),
+      joursTravailles(d.joursTravailles), libelleTotaux(d.absencesMois, { csv: true }), hmin(d.auDelaMois), csvTotal(d.absencesMois), "",
     ]);
+    (d.absencesDuMois || []).forEach((a) => lignes.push(ligneAbsence(a, prenom, d.mois)));
   });
   return `﻿${lignes.map((l) => l.map(cellule).join(";")).join("\r\n")}\r\n`;
 }
