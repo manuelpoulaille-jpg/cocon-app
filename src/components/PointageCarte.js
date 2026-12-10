@@ -14,17 +14,25 @@ import {
   abonner, ajouterFile, envoyer, garderJournal, lireCache, lireFile, lireJournal, lireRefus, nouvelId, retirerRefus,
   verifierFile,
 } from "../pointage/file";
+import { AIDE_IPHONE, MENTION_ZONE, TEXTE_VERIFICATION, controleActif, doitVerifier, texteResultat, zoneDe } from "../pointage/zone";
+import { verifierPosition } from "../pointage/position";
+import { ajouterFileZone, envoyerZones, lireFileZone, lireReglage, reglageConnu } from "../pointage/fileZone";
 
 // Carte « Mon pointage » (PR 1 « Ma journée ») : visible seulement si la fiche users porte un
-// champ salarie. Ni géolocalisation ni photo. Trois boutons toujours visibles : « Début de
-// journée », « Pause » (« Fin de pause » pendant une pause) et « Fin de journée ». Au début et à
-// la fin de journée, le lieu est demandé (Dépôt Kerlys, Dépôt Dillon 3000, ou « Je ne suis pas au
-// dépôt » avec un motif) ; jamais pour une pause ou une fin de pause.
+// champ salarie. Pas de photo ; pas de géolocalisation, sauf contrôle de zone activé (voir plus
+// bas). Trois boutons toujours visibles : « Début de journée », « Pause » (« Fin de pause »
+// pendant une pause) et « Fin de journée ». Au début et à la fin de journée, le lieu est demandé
+// (Dépôt Kerlys, Dépôt Dillon 3000, ou « Je ne suis pas au dépôt » avec un motif) ; jamais pour
+// une pause ou une fin de pause.
 // Décision du 09/12/2026 : un seul début et une seule fin par journée. Une fois la fin pointée, la
 // journée est terminée : plus de « Début de journée » jusqu'au lendemain (une erreur : le bureau).
 // Décision du 09/12/2026 : le salarié ne voit que sa journée en cours (bloc « Aujourd'hui »), ni
 // historique ni total de la semaine, et ne déclare un oubli que pour cette journée. Les jours
 // passés se corrigent par l'admin : la carte dit seulement de prévenir le bureau.
+// Contrôle de zone (décisions du 10/12/2026, désactivé par défaut) : seulement pour un compte au rôle
+// « technicien », au pointage direct d'un début ou d'une fin de journée déclaré à un dépôt dont la
+// zone est réglée. Le pointage est enregistré d'abord, comme sans contrôle ; ensuite un seul relevé
+// de position, dont seul le statut est gardé (pointage/zone.js). Sinon, rien ne change.
 
 const C = { vert: "#35B499", vertFonce: "#0e6b50", orange: "#E8845C", texte: "#1a1a1a", gris: "#777", bord: "#e0ddd8" };
 const ORANGE = { background: "#f5e8d8", border: "0.5px solid #e8c9b8", color: "#6b4a31" };
@@ -233,9 +241,22 @@ function Declaration({ valeur, onChange, portee, noteJour, finPause, erreur, onV
   );
 }
 
+// Ligne discrète du contrôle de zone, sous « C'est noté… »
+function LigneZone({ statut, lieu }) {
+  const hors = statut === "hors";
+  return (
+    <div style={{ fontSize: 12, margin: "0 0 4px", color: hors ? "#b5562f" : C.gris, lineHeight: 1.45 }}>
+      {statut === "verif" ? TEXTE_VERIFICATION : texteResultat(statut, lieu)}
+      {statut === "refus" && <div style={{ fontSize: 11 }}>{AIDE_IPHONE}</div>}
+    </div>
+  );
+}
+
 function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const uid = user.uid;
   const mineur = profil.mineur === true;
+  // Contrôle de zone : techniciens seulement (rôle lu dans la fiche users, comme les règles)
+  const technicien = profil.role === "technicien";
   const prenom = String(profil.prenom || user.displayName || "").split(" ")[0];
 
   const [maintenant, setMaintenant] = useState(() => Date.now());
@@ -253,6 +274,8 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const [declaration, setDeclaration] = useState(null);
   const [ecartHorloge, setEcartHorloge] = useState(null);   // minutes, positif : le téléphone avance
   const [absent, setAbsent] = useState({ jour: null, valeur: null });   // absence dans indispos, pour ce jour-là
+  const [reglage, setReglage] = useState(() => (technicien ? reglageConnu() : null));   // config/pointageZone
+  const [zone, setZone] = useState(null);   // { id, lieu, statut } : relevé du dernier pointage ('verif' en cours)
 
   // 10 jours relus : anomalies des 7 derniers jours (sans les heures) et repos depuis la veille
   const charger = useCallback(async () => {
@@ -272,15 +295,24 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   // Démarrage et ↻ : la file est vérifiée, puis le journal relu
   useEffect(() => { verifierFile(db, sid, uid); charger(); }, [sid, uid, refreshTrigger, charger]);
 
+  // Contrôle de zone : réglage relu au démarrage et sur ↻ (technicien seulement), résultats en attente renvoyés
+  useEffect(() => {
+    if (!technicien) return undefined;
+    let fini = false;
+    lireReglage(db).then((r) => { if (!fini) setReglage(r); });
+    envoyerZones(db, sid, uid);
+    return () => { fini = true; };
+  }, [technicien, sid, uid, refreshTrigger]);
+
   useEffect(() => {
     const off = abonner((evt, s, item) => {
       if (s !== sid) return;
       setFile(lireFile(sid));
       setRefus(lireRefus(sid));
-      if (evt === "confirme" && item) { setConfirmes(lireCache(sid, uid).confirmes); charger(); }
-      if (evt === "refus" && item) setInfo(null);
+      if (evt === "confirme" && item) { setConfirmes(lireCache(sid, uid).confirmes); charger(); envoyerZones(db, sid, uid); }
+      if (evt === "refus" && item) { setInfo(null); envoyerZones(db, sid, uid); }
     });
-    const enLigne = () => { verifierFile(db, sid, uid); charger(); };
+    const enLigne = () => { verifierFile(db, sid, uid); charger(); envoyerZones(db, sid, uid); };
     window.addEventListener("online", enLigne);
     return () => { off(); window.removeEventListener("online", enLigne); };
   }, [sid, uid, charger]);
@@ -289,6 +321,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     const t = setInterval(() => {
       setMaintenant(Date.now());
       if (lireFile(sid).length) verifierFile(db, sid, uid);
+      if (lireFileZone(sid).length) envoyerZones(db, sid, uid);
     }, 30000);
     return () => clearInterval(t);
   }, [sid, uid]);
@@ -373,7 +406,12 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       : `Début de journée déjà pointé à ${heureMq(actifs.debutPris.ms)}. Une erreur ? Préviens le bureau.`;
   }
 
-  const actualiser = () => { setMaintenant(Date.now()); verifierFile(db, sid, uid); charger(); };
+  const actualiser = () => {
+    setMaintenant(Date.now());
+    verifierFile(db, sid, uid);
+    charger();
+    if (technicien) { lireReglage(db).then(setReglage); envoyerZones(db, sid, uid); }
+  };
 
   // Confirmation en cours, seulement si le bouton est encore actif dans l'état actuel
   const aConfirmer = action && actifs[action.nature] ? action : null;
@@ -407,6 +445,18 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     envoyer(db, sid, uid, item);
     setAction(null);
     setMaintenant(t);
+    // Contrôle de zone : après l'enregistrement, un seul relevé. Le statut seul est gardé et part
+    // quand le pointage est confirmé par le serveur.
+    setZone(null);
+    if (doitVerifier({ config: reglage, role: profil.role, item })) {
+      const z = { id: item.id, lieu: item.lieu };
+      setZone({ ...z, statut: "verif" });
+      verifierPosition(zoneDe(reglage, item.lieu)).then((statut) => {
+        ajouterFileZone(sid, { ...z, statut, nature: item.nature, jour: item.jour, par: uid });
+        envoyerZones(db, sid, uid);
+        setZone((x) => (x && x.id === z.id ? { ...z, statut } : x));
+      });
+    }
     const lieu = champs.lieu ? ` (${libelleLieu({ ...champs, type: NATURES[nature].type, nature })})` : "";
     setInfo({ id: item.id, texte: finPause != null
       ? `C'est noté : journée terminée à ${heureMq(finPause)}, au début de ta pause${lieu}.`
@@ -558,6 +608,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
       )}
 
       {texteInfo && <p style={{ fontSize: 12, color: C.vertFonce, margin: "4px 0" }}>{texteInfo}</p>}
+      {texteInfo && zone && zone.id === info.id && <LigneZone statut={zone.statut} lieu={zone.lieu} />}
 
       {pret && <Journee titre={jc === auj ? "Aujourd'hui" : `Journée du ${libelleJour(jc)}`} j={jourJc} pointages={pointagesJc} anomalies={anomaliesJc} />}
 
@@ -605,6 +656,9 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
         <div style={{ marginTop: 4 }}>
           <button type="button" style={{ ...lien, color: C.gris }} onClick={() => ouvrirDeclaration()}>J'ai oublié de pointer</button>
         </div>
+      )}
+      {technicien && controleActif(reglage) && (
+        <p style={{ fontSize: 11, color: C.gris, margin: "4px 0 0", lineHeight: 1.4 }}>{MENTION_ZONE}</p>
       )}
     </div>
   );

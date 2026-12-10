@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  collection, doc, getDocs, getDocsFromServer, limit, orderBy, query, serverTimestamp, setDoc, Timestamp, where, writeBatch,
+  collection, doc, getDoc, getDocs, getDocsFromServer, limit, orderBy, query, serverTimestamp, setDoc, Timestamp, where, writeBatch,
 } from "firebase/firestore";
 import { db } from "../firebase";
 import { lireJournal } from "../pointage/file";
@@ -18,12 +18,14 @@ import {
   preparerAbsences, occupationDuJour, jourOuvre, documentAbsence, documentAnnulationAbsence, idPlanning, versPlanning,
   documentPlanning, libelleTotaux, libellePartie,
 } from "../pointage/absences";
+import { aPurger, documentConfig, zonesParId, zonesPropres } from "../pointage/zone";
 import PointageCarte from "./PointageCarte";
 import { CSS_ABSENCES, BadgeAbsence, BlocAbsences, AbsencesDuJour } from "./PointageAbsences";
+import ControleZone, { BadgeZone, CSS_ZONE } from "./PointageZone";
 
 // Écran admin « Pointage » (PR 2) : qui est en poste aujourd'hui, décompte du mois par salarié,
 // « À vérifier », détail d'un jour, corrections tracées (ajout, annulation, correction = les deux
-// dans un seul batch) et export CSV. Ni géolocalisation, ni modification des bons.
+// dans un seul batch) et export CSV. Ni modification des bons.
 // Le journal est en ajout seul (règles) : rien n'est jamais modifié ni supprimé. Un pointage
 // annulé reste visible, barré, avec le motif de l'annulation. Le motif d'un ajout ou d'une
 // correction est facultatif (décision du 09/12/2026) ; celui d'une dérogation reste obligatoire.
@@ -32,6 +34,9 @@ import { CSS_ABSENCES, BadgeAbsence, BlocAbsences, AbsencesDuJour } from "./Poin
 // Absences (congés, arrêt maladie, absence justifiée ou injustifiée) : notées et lues par l'admin
 // seul (PointageAbsences.js), en ajout seul elles aussi ; le planning ne reçoit, pour un technicien,
 // qu'une copie au motif « Absent ».
+// Contrôle de zone (10/12/2026, PointageZone.js) : réglage et activation ; résultats des techniciens
+// (au dépôt, hors zone…) en badge dans le détail du jour et dans « À vérifier », jamais de carte ni
+// de coordonnées, pas dans le CSV. Résultats de plus de 2 mois supprimés à l'ouverture de l'écran.
 
 // ── Lectures, gardées tant que l'app reste ouverte (l'écran est démonté quand on change de menu) ──
 // Le journal n'est jamais modifié : une relecture n'apporte que des pointages nouveaux.
@@ -39,9 +44,10 @@ import { CSS_ABSENCES, BadgeAbsence, BlocAbsences, AbsencesDuJour } from "./Poin
 // mois dont les bons ont été lus
 // absences : sid → documents de pointages/{sid}/absences (toute la sous-collection) ;
 // erreurAbsences : sid dont la lecture a été refusée (règles pas encore publiées ?)
+// zones : sid → résultats du contrôle de zone (pointages/{sid}/zones, 2 mois au plus)
 const cache = {
   uid: null, journaux: new Map(), premiers: new Map(), bons: new Map(), moisBons: new Set(),
-  absences: new Map(), erreurAbsences: new Set(),
+  absences: new Map(), erreurAbsences: new Set(), zones: new Map(),
 };
 function cachePour(uid) {
   if (cache.uid !== uid) {
@@ -52,6 +58,7 @@ function cachePour(uid) {
     cache.moisBons.clear();
     cache.absences.clear();
     cache.erreurAbsences.clear();
+    cache.zones.clear();
   }
 }
 // Plage gardée d'un seul tenant : étendue seulement si la nouvelle la touche
@@ -114,6 +121,40 @@ async function lireAbsences(sid) {
     console.warn("Absences : lecture impossible", e);
   }
 }
+// Résultats du contrôle de zone d'un salarié (toute la sous-collection : 2 mois au plus). Ceux de
+// plus de 2 mois (jour < aujourd'hui − 62 jours) sont supprimés sans rien afficher. Lecture refusée
+// (règles pas encore publiées) : aucun résultat, sans message.
+const PURGE_LOT = 400;
+async function lireZones(sid) {
+  try {
+    const s = await getDocsFromServer(collection(db, "pointages", sid, "zones"));
+    const docs = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const vieux = aPurger(docs, Date.now());
+    const ids = new Set(vieux.map((d) => d.id));
+    cache.zones.set(sid, docs.filter((d) => !ids.has(d.id)));
+    try {
+      for (let i = 0; i < vieux.length; i += PURGE_LOT) {
+        const b = writeBatch(db);
+        vieux.slice(i, i + PURGE_LOT).forEach((d) => b.delete(doc(db, "pointages", sid, "zones", d.id)));
+        await b.commit();
+      }
+    } catch (e) {
+      console.warn("Contrôle de zone : purge impossible", e?.code || "");
+    }
+  } catch (e) {
+    if (!cache.zones.has(sid)) cache.zones.set(sid, []);
+    if (e?.code !== "permission-denied") console.warn("Contrôle de zone : lecture impossible", e?.code || "");
+  }
+}
+// Réglage config/pointageZone : { etat: 'ok' | 'erreur' | 'refuse', config (null : jamais réglé) }
+async function lireReglageZone() {
+  try {
+    const s = await getDoc(doc(db, "config", "pointageZone"));
+    return { etat: "ok", config: s.exists() ? s.data() : null };
+  } catch (e) {
+    return { etat: e?.code === "permission-denied" ? "refuse" : "erreur", config: null };
+  }
+}
 // Copie figée du cache pour le rendu
 function photo() {
   const journaux = new Map();
@@ -122,11 +163,12 @@ function photo() {
   cache.absences.forEach((docs, sid) => absences.set(sid, preparerAbsences(docs)));
   return {
     journaux, premiers: new Map(cache.premiers), bons: [...cache.bons.values()], moisBons: new Set(cache.moisBons),
-    absences, erreurAbsences: new Set(cache.erreurAbsences),
+    absences, erreurAbsences: new Set(cache.erreurAbsences), zones: new Map(cache.zones),
   };
 }
 const SANS_ABSENCE = { toutes: [], actives: [] };
 const absencesDe = (src, sid) => src.absences.get(sid) || SANS_ABSENCE;
+const zonesDe = (src, sid) => src.zones.get(sid) || [];
 
 function calculer(s, mois, src, maintenantMs, indispos) {
   const c = src.journaux.get(s.sid);
@@ -134,7 +176,7 @@ function calculer(s, mois, src, maintenantMs, indispos) {
   return decompteMois({
     docs: c.docs, mois, maintenantMs, mineur: s.mineur, heuresHebdo: s.heuresHebdo, bons: src.bons, indispos,
     prenom: s.prenom, uid: s.uid, equipe: s.role === "technicien", historiqueDu: c.du, premierJour: src.premiers.has(s.sid) ? src.premiers.get(s.sid) : null,
-    dateSortie: s.dateSortie, absences: absencesDe(src, s.sid).actives,
+    dateSortie: s.dateSortie, absences: absencesDe(src, s.sid).actives, zones: zonesDe(src, s.sid),
   });
 }
 
@@ -159,6 +201,9 @@ const messageErreurAbsence = (e) => (e?.code === "permission-denied"
 // Export refusé plutôt qu'un CSV sans les absences (le cabinet de paie ne le verrait pas)
 const messageAbsencesIllisibles = (liste) =>
   `Absences illisibles pour ${liste.map((s) => s.prenom).join(", ")} : export annulé. Réessaie avec ↻ (règles Firestore ?).`;
+const messageErreurZone = (e) => (e?.code === "permission-denied"
+  ? "Refusé par les règles Firestore : publie d'abord les règles du contrôle de zone (firestore-regles-zone.rules)."
+  : `Écriture impossible (${e?.code || "réseau"}) : vérifie le réseau, puis réessaie.`);
 
 // ── Présentation ─────────────────────────────────────────────────────────────
 
@@ -232,7 +277,7 @@ const Badge = ({ code, texte }) => <span className={`pa-badge pa-b-${code}`}>{te
 const COULEUR_ETAT = { "en-poste": "#0e6b50", "en-pause": "#b5562f", terminee: "#555", "pas-commence": "#888", absent: "#2E6FD8" };
 const POINT = {
   lieu: "#E8845C", anomalie: "#c0392b", retard: "#d4a017", oubli: "#5c35b4", alerte: "#c0392b", bons: "#999",
-  absence: "#2E6FD8", planning: "#888", manque: "#c0392b",
+  absence: "#2E6FD8", planning: "#888", manque: "#c0392b", zone: "#d35400",
 };
 
 function Lieu({ d }) {
@@ -261,6 +306,7 @@ export default function PointageAdmin({ user }) {
   // Écriture d'absence en cours (batch et relecture) : rien ne se ferme, rien d'autre ne s'enregistre,
   // ni salarié ni mois ne changent, sinon le message serait perdu ou la relecture en retard
   const [envoiAbsence, setEnvoiAbsence] = useState(false);
+  const [reglageZone, setReglageZone] = useState({ etat: "chargement", config: null });   // config/pointageZone
 
   const maj = useCallback(() => { setDonnees(photo()); setMaintenant(Date.now()); }, []);
 
@@ -272,8 +318,9 @@ export default function PointageAdmin({ user }) {
     (async () => {
       cachePour(uid);
       try {
-        const [u, i] = await Promise.all([getDocs(collection(db, "users")), getDocs(collection(db, "indispos"))]);
+        const [u, i, rz] = await Promise.all([getDocs(collection(db, "users")), getDocs(collection(db, "indispos")), lireReglageZone()]);
         if (fini) return;
+        setReglageZone(rz);
         const users = u.docs.map((d) => ({ id: d.id, ...d.data() }));
         const salaries = listeSalaries(users);
         setBase({ etat: "ok", salaries, indispos: i.docs.map((d) => ({ id: d.id, ...d.data() })), profilAdmin: users.find((x) => x.id === uid) || null });
@@ -293,6 +340,8 @@ export default function PointageAdmin({ user }) {
               // 1er pointage : « À vérifier (n) » compte les jours sans pointage ni absence, comme le décompte
               cache.premiers.has(s.sid) ? null : lirePremier(s.sid),
               lireAbsences(s.sid),
+              // Contrôle de zone : résultats, et suppression de ceux de plus de 2 mois
+              lireZones(s.sid),
             ]);
           }),
         ]);
@@ -325,6 +374,7 @@ export default function PointageAdmin({ user }) {
       cache.premiers.has(sidChoisi) ? null : lirePremier(sidChoisi),
       cache.moisBons.has(mois) ? null : lireBons(mois),
       cache.absences.has(sidChoisi) ? null : lireAbsences(sidChoisi),
+      cache.zones.has(sidChoisi) ? null : lireZones(sidChoisi),
     ])
       .then(() => { if (!fini) { setEtatDecompte("ok"); maj(); } })
       .catch((e) => { console.warn("Pointage admin : décompte illisible", e); if (!fini) setEtatDecompte("erreur"); });
@@ -336,7 +386,7 @@ export default function PointageAdmin({ user }) {
     setEtatDecompte("chargement");
     try {
       const p = plageLecture(mois, true);
-      await Promise.all([relire(sidChoisi, p.du, p.au), lirePremier(sidChoisi), lireBons(mois), lireAbsences(sidChoisi)]);
+      await Promise.all([relire(sidChoisi, p.du, p.au), lirePremier(sidChoisi), lireBons(mois), lireAbsences(sidChoisi), lireZones(sidChoisi)]);
       setEtatDecompte("ok");
     } catch (e) {
       console.warn("Pointage admin : décompte illisible", e);
@@ -366,7 +416,10 @@ export default function PointageAdmin({ user }) {
     const c = donnees.journaux.get(detail.sid);
     const d = s ? calculer(s, detail.jour.slice(0, 7), donnees, maintenant, base.indispos) : null;
     if (!d) return null;
-    return { s, d, docs: c.docs, j: jourDuDecompte(d, detail.jour), lignes: lignesDetail(c.docs, d.analyse, detail.jour, base.salaries) };
+    return {
+      s, d, docs: c.docs, j: jourDuDecompte(d, detail.jour), lignes: lignesDetail(c.docs, d.analyse, detail.jour, base.salaries),
+      zones: zonesParId(zonesDe(donnees, detail.sid)),
+    };
   }, [detail, base, donnees, maintenant]);
 
   // ── Absences : écritures en un seul batch (absence, copie au planning), puis relecture ──
@@ -502,6 +555,12 @@ export default function PointageAdmin({ user }) {
     maj();
   };
 
+  // Contrôle de zone : réglage écrit en entier (config/pointageZone), puis gardé tel qu'écrit
+  const enregistrerReglageZone = async (v) => {
+    await setDoc(doc(db, "config", "pointageZone"), documentConfig(v, uid, FB));
+    setReglageZone({ etat: "ok", config: { actif: v.actif === true, zones: zonesPropres(v.zones) } });
+  };
+
   const voirDecompte = (sid) => {
     if (envoiAbsence) return;
     setChoix(sid);
@@ -514,7 +573,7 @@ export default function PointageAdmin({ user }) {
 
   return (
     <div className="pa">
-      <style>{CSS + CSS_ABSENCES}</style>
+      <style>{CSS + CSS_ABSENCES + CSS_ZONE}</style>
 
       {base.profilAdmin?.salarie && (
         <div style={{ maxWidth: 520 }}><PointageCarte user={user} profil={base.profilAdmin} /></div>
@@ -600,6 +659,9 @@ export default function PointageAdmin({ user }) {
             onJour={(jour, types = false) => setDetail({ sid: salarie.sid, jour, types })} />
         )}
       </div>
+
+      {/* ── 3. Contrôle de zone ── */}
+      <ControleZone reglage={reglageZone} onEnregistrer={enregistrerReglageZone} messageErreur={messageErreurZone} />
 
       {vue && (
         <DetailJour vue={vue} jour={detail.jour} typesOuverts={!!detail.types} ctx={ctxAbsences(vue.s, vue.d.analyse)} onFermer={() => setDetail(null)}
@@ -775,7 +837,7 @@ function FormPointage({ valeur, onChange }) {
 }
 
 function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnuler, onCorriger }) {
-  const { s, docs, j, lignes } = vue;   // docs : journal du salarié
+  const { s, docs, j, lignes, zones } = vue;   // docs : journal du salarié ; zones : id du pointage → résultat de zone
   const [mode, setMode] = useState(null);   // { type: 'ajout' | 'corriger' | 'annuler', p }
   // Absences : null, { type: 'types' } (les 4 boutons) ou { type: 'form', ouvert } (un formulaire)
   const [absence, setAbsence] = useState(() => (typesOuverts ? { type: "types" } : null));
@@ -889,8 +951,8 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
               {j.segments.length > 0 && <> · {libellePlages(j.segments)}</>}
               {j.pauses.length > 0 && <> · pause {j.pauses.map((p) => `${heureMq(p.debutMs)}–${heureMq(p.finMs)}`).join(", ")}</>}
             </div>
-            {(j.lieu || j.sansLieu) && <div>Lieu du début : <Lieu d={j} /></div>}
-            {j.lieuFin && <div>Lieu de fin : <LieuFin d={j} /></div>}
+            {(j.lieu || j.sansLieu) && <div>Lieu du début : <Lieu d={j} />{j.premiere && <BadgeZone z={zones.get(j.premiere.id)} />}</div>}
+            {j.lieuFin && <div>Lieu de fin : <LieuFin d={j} /><BadgeZone z={zones.get(j.fin.id)} /></div>}
             {((j.absence && !j.absenceRh) || j.ferie) && (
               <div className="pa-gris">{[j.ferie, j.absence && !j.absenceRh && `Absence : ${j.absence}`].filter(Boolean).join(" · ")}</div>
             )}
@@ -914,7 +976,7 @@ function DetailJour({ vue, jour, typesOuverts, ctx, onFermer, onAjouter, onAnnul
             </div>
             <div className="pa-gris">{l.serveurLibelle} : {l.serveur} · Téléphone : {l.telephone}</div>
             <div className="pa-gris">Source : {l.source} · Auteur : {l.auteur}</div>
-            {l.lieu && <div>Lieu : <span className={l.derogation ? "pa-orange" : l.lieu === "sans lieu" ? "pa-rouge" : ""}>{l.lieu}</span></div>}
+            {l.lieu && <div>Lieu : <span className={l.derogation ? "pa-orange" : l.lieu === "sans lieu" ? "pa-rouge" : ""}>{l.lieu}</span><BadgeZone z={zones.get(l.id)} /></div>}
             {l.motif && <div>Motif : « {l.motif} »</div>}
             {l.remplace && <div className="pa-gris">Remplace : {l.remplace}</div>}
             {l.annulation && (
