@@ -7,25 +7,40 @@ import {
 } from "./zone";
 
 const geoDuNavigateur = () => (typeof navigator !== "undefined" ? navigator.geolocation : undefined);
+const documentDuNavigateur = () => (typeof document !== "undefined" ? document : null);
 
 // Technicien : UN SEUL relevé, après le pointage (déjà enregistré). Rend seulement le statut :
 // 'dans', 'hors', 'incertain', 'refus' ou 'indispo'. Jamais d'échec.
-export function verifierPosition(zone, geo = geoDuNavigateur()) {
+//   zone : { lat, lng, rayon }, ou une fonction qui la rend au moment de la réponse (dernier réglage)
+// Jamais en arrière-plan (relecture du 10/12/2026) : si l'app n'est pas au premier plan au départ,
+// ou passe en arrière-plan pendant le relevé (téléphone verrouillé…), « indisponible » sans attendre.
+// Une réponse arrivée plus de 30 s après la demande (horloge du téléphone : les minuteries, elles,
+// s'arrêtent pendant la veille) est ignorée : la position ne serait plus celle du pointage.
+export function verifierPosition(zone, geo = geoDuNavigateur(), page = documentDuNavigateur()) {
   return new Promise((resoudre) => {
-    if (!geo || typeof geo.getCurrentPosition !== "function") { resoudre("indispo"); return; }
+    const cachee = () => !!page && page.visibilityState === "hidden";
+    if (!geo || typeof geo.getCurrentPosition !== "function" || cachee()) { resoudre("indispo"); return; }
+    const t0 = Date.now();
     let termine = false;
     let garde = null;
-    const finir = (statut) => {
+    const surVisibilite = () => { if (cachee()) finir("indispo"); };
+    function finir(statut) {
       if (termine) return;
       termine = true;
       clearTimeout(garde);
+      if (page) page.removeEventListener("visibilitychange", surVisibilite);
       resoudre(statut);
-    };
+    }
+    if (page) page.addEventListener("visibilitychange", surVisibilite);
     // Le délai de 20 s ne court qu'après l'autorisation : sans réponse du tout, « indisponible »
     garde = setTimeout(() => finir("indispo"), GARDE_RELEVE_MS);
     try {
       geo.getCurrentPosition(
-        (pos) => finir(statutPosition(pos ? pos.coords : null, zone)),
+        (pos) => {
+          if (Date.now() - t0 > GARDE_RELEVE_MS || cachee()) { finir("indispo"); return; }
+          const z = typeof zone === "function" ? zone() : zone;
+          finir(statutPosition(pos ? pos.coords : null, z));
+        },
         (e) => finir(statutErreur(e)),
         { ...OPTIONS_RELEVE },
       );
@@ -37,7 +52,8 @@ export function verifierPosition(zone, geo = geoDuNavigateur()) {
 
 // Admin, sur place au dépôt : relevés successifs pendant ~15 s (un à la fois, getCurrentPosition),
 // puis moyenne pondérée par la précision. Rend { moyenne (null si aucun relevé), refus }.
-export function mesurerCentre(geo = geoDuNavigateur(), { dureeMs = MESURE_DUREE_MS } = {}) {
+// annule() : vrai dès que l'admin a annulé (ou quitté) la mesure ; plus aucun relevé n'est demandé.
+export function mesurerCentre(geo = geoDuNavigateur(), { dureeMs = MESURE_DUREE_MS, annule = () => false } = {}) {
   return new Promise((resoudre) => {
     if (!geo || typeof geo.getCurrentPosition !== "function") { resoudre({ moyenne: null, refus: false }); return; }
     const releves = [];
@@ -49,21 +65,25 @@ export function mesurerCentre(geo = geoDuNavigateur(), { dureeMs = MESURE_DUREE_
       if (termine) return;
       termine = true;
       clearTimeout(garde);
-      resoudre({ moyenne: moyenneMesures(releves), refus });
+      resoudre({ moyenne: annule() ? null : moyenneMesures(releves), refus });
     };
     garde = setTimeout(terminer, dureeMs + 5000);
     const suivant = () => {
       if (termine) return;
       const reste = fin - Date.now();
-      if (reste <= 0) { terminer(); return; }
+      if (reste <= 0 || annule()) { terminer(); return; }
       try {
         geo.getCurrentPosition(
           (pos) => {
+            if (termine) return;
+            if (annule()) { terminer(); return; }
             const c = pos && pos.coords;
             if (c) releves.push({ lat: c.latitude, lng: c.longitude, precision: c.accuracy });
             setTimeout(suivant, 1000);
           },
           (e) => {
+            if (termine) return;
+            if (annule()) { terminer(); return; }
             if (e && e.code === 1) { refus = true; terminer(); return; }
             setTimeout(suivant, 1000);
           },

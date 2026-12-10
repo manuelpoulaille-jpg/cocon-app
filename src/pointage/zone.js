@@ -3,6 +3,9 @@
 //   - Désactivé par défaut ; l'admin l'active dans RH › Pointage (« Contrôle de zone »).
 //   - Techniciens seulement (rôle 'technicien'), pointage direct (source 'app') d'un « Début de
 //     journée » ou d'une « Fin de journée » déclaré à un dépôt dont la zone est réglée.
+//   - Après relecture (10/12/2026) : seulement pour un technicien dont la fiche users porte la date
+//     de remise de la note d'information (noteZoneLe, posée par l'admin) ; jamais pour une « Fin de
+//     journée » appuyée pendant une pause (la journée s'arrête au début de la pause).
 //   - Jamais bloquant : le pointage est enregistré d'abord, puis UN SEUL relevé de position.
 //   - La distance est calculée dans le téléphone. Latitude, longitude, distance et précision du
 //     relevé ne sont jamais stockées ni envoyées : seul le statut part (dans, hors, incertain,
@@ -27,8 +30,16 @@ export const PRECISION_MESURE_MAX_M = 50;
 export const BORNES_MQ = Object.freeze({ latMin: 14.3, latMax: 14.95, lngMin: -61.3, lngMax: -60.75 });
 // Un seul relevé, jamais de suivi : getCurrentPosition avec ces options, jamais watchPosition
 export const OPTIONS_RELEVE = Object.freeze({ enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
-// Sans réponse du téléphone après 30 s (fenêtre d'autorisation restée ouverte…) : « indisponible »
+// Sans réponse du téléphone après 30 s (fenêtre d'autorisation restée ouverte…) : « indisponible ».
+// Une réponse arrivée plus de 30 s (horloge du téléphone) après la demande, ou quand l'app n'est
+// plus au premier plan, est ignorée : téléphone mis en veille, la position ne serait plus celle du
+// pointage.
 export const GARDE_RELEVE_MS = 30000;
+// Réglage relu sur le serveur juste après le pointage : 3 s au plus, sinon le dernier connu
+export const DELAI_REGLAGE_MS = 3000;
+// Un résultat n'est accepté par les règles que 7 jours au plus après son pointage (heure du serveur) ;
+// au-delà, il sort de la file du téléphone sans être envoyé
+export const FENETRE_RESULTAT_J = 7;
 // Conservation des résultats : 2 mois (62 jours)
 export const CONSERVATION_JOURS = 62;
 
@@ -52,7 +63,10 @@ export function texteResultat(statut, lieu) {
     default: return "📍 Position indisponible";
   }
 }
-export const AIDE_IPHONE = "Sur iPhone : Réglages › Confidentialité › Service de localisation, et active « Position exacte ».";
+// Aide courte, sous « Position refusée » et sous « Position imprécise » (sans « Position exacte »,
+// l'iPhone donne une position à plusieurs kilomètres près). Chemin d'iOS 16 et plus.
+export const AIDE_IPHONE = "Sur iPhone : Réglages › Confidentialité et sécurité › Service de localisation › Sites Safari : « Lorsque l'app est active » et « Position exacte ».";
+export const STATUTS_AIDE = ["refus", "incertain"];
 export const MENTION_ZONE = "Au début et à la fin de journée au dépôt, l'app vérifie une seule fois ta position. Seul le résultat (au dépôt ou non) est gardé, 2 mois.";
 
 // Écran admin : badge à côté du lieu de début et du lieu de fin
@@ -108,14 +122,24 @@ export function zoneDe(config, lieu) {
   return zoneValide(z) ? { lat: z.lat, lng: z.lng, rayon: z.rayon } : null;
 }
 
-// Faut-il un relevé pour ce pointage ? (S3, S4)
-export function doitVerifier({ config, role, item }) {
-  return controleActif(config) && role === "technicien" && !!item && item.source === "app"
-    && NATURES_ZONE.includes(item.nature) && ZONES.includes(item.lieu) && !!zoneDe(config, item.lieu);
+// Date de remise de la note d'information (users/{uid}.noteZoneLe, AAAA-MM-JJ) : la vérification
+// n'a lieu qu'à partir de ce jour-là. Absente (note pas remise, opposition acceptée) : jamais.
+const jourOk = (j) => typeof j === "string" && /^\d{4}-\d{2}-\d{2}$/.test(j) && ajouterJours(j, 0) === j;
+export const noteValide = (noteLe, jour) => jourOk(noteLe) && typeof jour === "string" && noteLe <= jour;
+
+// Pointage qui peut donner lieu à un relevé : direct, début ou fin de journée, déclaré à un dépôt
+export const candidatZone = (item) => !!item && item.source === "app" && NATURES_ZONE.includes(item.nature) && ZONES.includes(item.lieu);
+
+// Faut-il un relevé pour ce pointage ? (S3, S4, et décisions de la relecture du 10/12/2026)
+//   noteLe       : users/{uid}.noteZoneLe du technicien
+//   pendantPause : « Fin de journée » appuyée pendant une pause (journée arrêtée au début de la pause)
+export function doitVerifier({ config, role, item, noteLe = null, pendantPause = false }) {
+  return controleActif(config) && role === "technicien" && candidatZone(item) && !pendantPause
+    && noteValide(noteLe, item.jour) && !!zoneDe(config, item.lieu);
 }
 
-// « lat, lng » collé depuis Google Maps : « 14.61234, -61.05678 », « 14,61234, -61,05678 »,
-// « 14.61234 -61.05678 »… (format décimal seulement)
+// « lat, lng » collé depuis Google Maps : « 14.5, -60.9 », « 14,5, -60,9 », « 14,5 -60,9 »…
+// (format décimal seulement)
 const NOMBRE = "(-?\\d{1,3}(?:[.,]\\d+)?)";
 const COLLE = new RegExp(`^\\s*\\(?\\s*${NOMBRE}\\s*(?:[,;]\\s*|\\s+)${NOMBRE}\\s*\\)?\\s*$`);
 export function lireCoordonnees(texte) {
@@ -199,6 +223,9 @@ export function documentConfig({ actif, zones }, uid, fb) {
 
 // Ce qui attend dans la file du téléphone : le statut et de quoi écrire le document, rien d'autre
 export const resultatEnFile = (r) => ({ id: r.id, statut: r.statut, lieu: r.lieu, nature: r.nature, jour: r.jour, par: r.par });
+// Trop vieux pour être accepté par les règles (pointage de plus de 7 jours) : il sort de la file
+export const resultatPerime = (r, maintenantMs) => !r || typeof r.jour !== "string"
+  || r.jour < ajouterJours(jourMq(maintenantMs), -FENETRE_RESULTAT_J);
 
 // Document écrit : EXACTEMENT { statut, lieu, nature, jour, par, creeLe }
 export function documentZone(r, uid, fb) {
@@ -219,20 +246,24 @@ export const aPurger = (docs, maintenantMs) => {
 export const zonesParId = (docs) => new Map((docs || []).filter((d) => d && STATUTS.includes(d.statut)).map((d) => [d.id, d]));
 
 const maj1 = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+// « Début de journée », « Fin de journée »
+export const libelleNatureZone = (nature) => maj1((NATURES[nature] || { label: "pointage" }).label);
 
 // « À vérifier » du mois : chaque pointage « hors zone », et une ligne si la position n'a pas été
 // vérifiée (refusée, indisponible, imprécise) 3 fois ou plus dans le mois. Jamais de coordonnées.
+// Le résultat d'un pointage annulé par l'admin n'y compte plus (il reste en badge dans le détail).
 //   zones     : résultats du salarié ({ id, statut, lieu, nature, jour })
 //   pointages : analyse.pointages (heure et annulation du pointage visé)
 export function aVerifierZones(zones, { premier, dernier, auj = null, pointages = [] }) {
   const parId = new Map(pointages.map((p) => [p.id, p]));
   const duMois = (zones || []).filter((z) => z && STATUTS.includes(z.statut) && typeof z.jour === "string"
-    && z.jour >= premier && z.jour <= dernier && (auj == null || z.jour <= auj));
+    && z.jour >= premier && z.jour <= dernier && (auj == null || z.jour <= auj)
+    && !(parId.get(z.id) && parId.get(z.id).annule));
   const l = [];
   duMois.filter((z) => z.statut === "hors").forEach((z) => {
     const p = parId.get(z.id);
-    const quoi = p ? `${maj1(libelleNature(p))} ${heureMq(p.ms)}${p.annule ? " (annulé)" : ""}`
-      : maj1((NATURES[z.nature] || { label: "pointage" }).label);
+    const quoi = p ? `${maj1(libelleNature(p))} ${heureMq(p.ms)}`
+      : libelleNatureZone(z.nature);
     l.push({ jour: z.jour, code: "zone", texte: `${quoi} : hors de la zone du ${libelleDepot(z.lieu)}` });
   });
   const nv = duMois.filter((z) => NON_VERIFIES.includes(z.statut));

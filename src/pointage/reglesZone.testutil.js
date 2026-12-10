@@ -1,5 +1,6 @@
 // Pour les tests seulement : copie des deux blocs de règles Firestore du contrôle de zone (ajoutés
-// le 10/12/2026, firestore-regles-zone.rules). Un document qui les passe est accepté par les règles.
+// le 10/12/2026, complétés après relecture le même jour, firestore-regles-zone.rules). Un document qui
+// les passe est accepté par les règles.
 // request.time vaut ici "serveur" (serverTimestamp() dans les tests).
 const a = (d, k) => Object.prototype.hasOwnProperty.call(d, k);
 const cles = (d) => Object.keys(d || {});
@@ -34,8 +35,11 @@ export function reglageZoneOk(d, { role, uid }) {
 }
 
 // match /pointages/{sid}/zones/{zid} : create. pointage : document pointages/{sid}/journal/{zid}
-// après l'écriture (null s'il n'existe pas) ; salarie : users/{uid}.salarie
-export function resultatZoneOk(d, { role, uid, salarie, sid, pointage }) {
+// après l'écriture (null s'il n'existe pas), heure en ms (heure du serveur au pointage direct) ;
+// salarie, noteZoneLe : users/{uid} ; config : config/pointageZone (null s'il n'existe pas) ;
+// maintenantMs : request.time
+const SEPT_JOURS_MS = 7 * 24 * 3600 * 1000;
+export function resultatZoneOk(d, { role, uid, salarie, sid, pointage, config, noteZoneLe, maintenantMs }) {
   const get = (p, k) => (p && a(p, k) ? p[k] : "");
   return role === "technicien" && salarie === sid
     && hasOnly(d, ["statut", "lieu", "nature", "jour", "par", "creeLe"]) && hasAll(d, ["statut", "lieu", "nature", "jour", "par", "creeLe"])
@@ -49,7 +53,11 @@ export function resultatZoneOk(d, { role, uid, salarie, sid, pointage }) {
     && get(pointage, "source") === "app"
     && get(pointage, "nature") === d.nature
     && get(pointage, "lieu") === d.lieu
-    && get(pointage, "jour") === d.jour;
+    && get(pointage, "jour") === d.jour
+    // ajouts après relecture (10/12/2026)
+    && nombre(pointage.heureMs) && nombre(maintenantMs) && maintenantMs < pointage.heureMs + SEPT_JOURS_MS
+    && !!config && config.actif === true
+    && typeof noteZoneLe === "string" && noteZoneLe.length === 10 && noteZoneLe <= d.jour;
 }
 
 // match /pointages/{sid}/zones/{zid} : update jamais ; delete par l'admin seul

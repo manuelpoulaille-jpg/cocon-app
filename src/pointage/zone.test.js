@@ -2,7 +2,7 @@ import {
   ZONES, OPTIONS_RELEVE, GARDE_RELEVE_MS, distanceM, statutPosition, statutErreur, controleActif, zoneDe, doitVerifier,
   lireCoordonnees, validerCoordonnees, validerRayon, moyenneMesures, verdictMesure, zonesPropres, documentConfig,
   resultatEnFile, documentZone, jourLimitePurge, aPurger, zonesParId, aVerifierZones, texteResultat, libelleDepot,
-  TEXTE_VERIFICATION, MENTION_ZONE,
+  TEXTE_VERIFICATION, MENTION_ZONE, AIDE_IPHONE, STATUTS_AIDE, noteValide, candidatZone, resultatPerime, libelleNatureZone,
 } from "./zone";
 import { verifierPosition, mesurerCentre } from "./position";
 import { reglageZoneOk, resultatZoneOk, modifierZoneOk, supprimerZoneOk } from "./reglesZone.testutil";
@@ -60,10 +60,13 @@ describe("statut d'un relevé", () => {
 });
 
 describe("faut-il un relevé ?", () => {
-  const item = { source: "app", nature: "debut", lieu: "depot-kerlys" };
-  test("oui : contrôle actif, technicien, pointage direct d'un début ou d'une fin au dépôt réglé", () => {
-    expect(doitVerifier({ config: REGLAGE, role: "technicien", item })).toBe(true);
-    expect(doitVerifier({ config: REGLAGE, role: "technicien", item: { ...item, nature: "fin", lieu: "depot-dillon3000" } })).toBe(true);
+  const item = { source: "app", nature: "debut", lieu: "depot-kerlys", jour: "2026-12-14" };
+  const NOTE = "2026-12-01";
+  test("oui : contrôle actif, technicien avec sa note remise, pointage direct d'un début ou d'une fin au dépôt réglé", () => {
+    expect(doitVerifier({ config: REGLAGE, role: "technicien", item, noteLe: NOTE })).toBe(true);
+    expect(doitVerifier({ config: REGLAGE, role: "technicien", item: { ...item, nature: "fin", lieu: "depot-dillon3000" }, noteLe: NOTE })).toBe(true);
+    // note remise le jour même
+    expect(doitVerifier({ config: REGLAGE, role: "technicien", item, noteLe: "2026-12-14" })).toBe(true);
   });
   test("non dans tous les autres cas", () => {
     const non = [
@@ -82,7 +85,19 @@ describe("faut-il un relevé ?", () => {
       { config: { actif: true, zones: { "depot-kerlys": { ...KERLYS, lat: 48.8 } } }, role: "technicien", item },
       { config: REGLAGE, role: "technicien", item: null },
     ];
-    non.forEach((c) => expect(doitVerifier(c)).toBe(false));
+    non.forEach((c) => expect(doitVerifier({ noteLe: NOTE, ...c })).toBe(false));
+  });
+  test("non sans note d'information remise (ou remise après le jour du pointage), ni pour une fin appuyée pendant une pause", () => {
+    [undefined, null, "", "2026-12-15", "14/12/2026", "2026-02-30", 20261201].forEach((noteLe) => {
+      expect(doitVerifier({ config: REGLAGE, role: "technicien", item, noteLe })).toBe(false);
+    });
+    const fin = { ...item, nature: "fin" };
+    expect(doitVerifier({ config: REGLAGE, role: "technicien", item: fin, noteLe: NOTE, pendantPause: true })).toBe(false);
+    expect(doitVerifier({ config: REGLAGE, role: "technicien", item: fin, noteLe: NOTE, pendantPause: false })).toBe(true);
+    expect(noteValide("2026-12-01", "2026-12-01")).toBe(true);
+    expect(noteValide("2026-12-02", "2026-12-01")).toBe(false);
+    expect(candidatZone(item)).toBe(true);
+    expect(candidatZone({ ...item, lieu: "derogation" })).toBe(false);
   });
   test("réglage : actif seulement si true ; zone d'un dépôt seulement si complète et plausible", () => {
     expect(controleActif(REGLAGE)).toBe(true);
@@ -95,13 +110,15 @@ describe("faut-il un relevé ?", () => {
 });
 
 describe("réglage des zones par l'admin", () => {
-  test("« lat, lng » collé depuis Google Maps", () => {
-    expect(lireCoordonnees("14.61234, -61.05678")).toEqual({ ok: true, lat: 14.61234, lng: -61.05678 });
-    expect(lireCoordonnees(" 14,61234, -61,05678 ")).toEqual({ ok: true, lat: 14.61234, lng: -61.05678 });
-    expect(lireCoordonnees("14.61234 -61.05678")).toEqual({ ok: true, lat: 14.61234, lng: -61.05678 });
-    expect(lireCoordonnees("(14.61234,-61.05678)")).toEqual({ ok: true, lat: 14.61234, lng: -61.05678 });
+  test("« lat, lng » collé depuis Google Maps (valeurs fictives)", () => {
+    expect(lireCoordonnees("14.55555, -60.88888")).toEqual({ ok: true, lat: 14.55555, lng: -60.88888 });
+    expect(lireCoordonnees(" 14,55555, -60,88888 ")).toEqual({ ok: true, lat: 14.55555, lng: -60.88888 });
+    expect(lireCoordonnees("14.55555 -60.88888")).toEqual({ ok: true, lat: 14.55555, lng: -60.88888 });
+    expect(lireCoordonnees("(14.55555,-60.88888)")).toEqual({ ok: true, lat: 14.55555, lng: -60.88888 });
     expect(lireCoordonnees("14.6;-61")).toEqual({ ok: true, lat: 14.6, lng: -61 });
-    expect(lireCoordonnees("-61.05678, 14.61234")).toEqual({ ok: false, erreur: "Latitude et longitude inversées : la latitude (14,…) vient d'abord." });
+    // format français tapé à la main : virgule décimale, espace entre les deux nombres
+    expect(lireCoordonnees("14,6 -61,0")).toEqual({ ok: true, lat: 14.6, lng: -61 });
+    expect(lireCoordonnees("-60.88888, 14.55555")).toEqual({ ok: false, erreur: "Latitude et longitude inversées : la latitude (14,…) vient d'abord." });
     expect(lireCoordonnees("48.85, 2.35")).toEqual({ ok: false, erreur: "Ce point n'est pas en Martinique : vérifie le copier-coller." });
     expect(lireCoordonnees("14°36'N 61°03'W").ok).toBe(false);
     expect(lireCoordonnees("").erreur).toBe("Colle « latitude, longitude » copié de Google Maps (ex. 14.6, -61.0).");
@@ -164,6 +181,10 @@ describe("résultat d'un relevé", () => {
   test("en file : le statut et de quoi écrire le document, rien d'autre ; document aux clés exactes", () => {
     const r = { id: "p1", statut: "dans", lieu: "depot-kerlys", nature: "debut", jour: "2026-12-14", par: "u1", lat: 14.5, accuracy: 3, distance: 12 };
     expect(resultatEnFile(r)).toEqual({ id: "p1", statut: "dans", lieu: "depot-kerlys", nature: "debut", jour: "2026-12-14", par: "u1" });
+    // 7 jours : au-delà, les règles le refuseraient, il sort de la file
+    expect(resultatPerime(r, instantMq("2026-12-21", "23:00"))).toBe(false);
+    expect(resultatPerime(r, instantMq("2026-12-22", "0:30"))).toBe(true);
+    expect(resultatPerime({ ...r, jour: undefined }, instantMq("2026-12-14", "8:00"))).toBe(true);
     const d = documentZone(r, "u1", FB);
     expect(d).toEqual({ statut: "dans", lieu: "depot-kerlys", nature: "debut", jour: "2026-12-14", par: "u1", creeLe: "serveur" });
     expect(Object.keys(d).sort()).toEqual(["creeLe", "jour", "lieu", "nature", "par", "statut"]);
@@ -176,6 +197,9 @@ describe("résultat d'un relevé", () => {
     expect(texteResultat("incertain", "depot-kerlys")).toBe("📍 Position imprécise : non vérifiée");
     expect(texteResultat("refus", "depot-kerlys")).toBe("📍 Position refusée : non vérifiée");
     expect(texteResultat("indispo", "depot-kerlys")).toBe("📍 Position indisponible");
+    expect(AIDE_IPHONE).toBe("Sur iPhone : Réglages › Confidentialité et sécurité › Service de localisation › Sites Safari : « Lorsque l'app est active » et « Position exacte ».");
+    expect(STATUTS_AIDE).toEqual(["refus", "incertain"]);
+    expect(libelleNatureZone("fin")).toBe("Fin de journée");
     expect(MENTION_ZONE).toBe("Au début et à la fin de journée au dépôt, l'app vérifie une seule fois ta position. Seul le résultat (au dépôt ou non) est gardé, 2 mois.");
     expect(libelleDepot("x")).toBe("dépôt");
   });
@@ -199,10 +223,10 @@ describe("« À vérifier » (admin)", () => {
   const ms = instantMq("2026-12-07", "7:02");
   const pointages = [{ id: "p1", type: "entree", nature: "debut", ms }, { id: "p2", type: "sortie", nature: "fin", ms: instantMq("2026-12-08", "16:00"), annule: true }];
   const ctx = { premier: "2026-12-01", dernier: "2026-12-31", auj: "2026-12-14", pointages };
-  test("chaque pointage hors zone", () => {
+  test("chaque pointage hors zone ; pas celui d'un pointage annulé par l'admin", () => {
     const l = aVerifierZones([
       { id: "p1", statut: "hors", lieu: "depot-kerlys", nature: "debut", jour: "2026-12-07" },
-      { id: "p2", statut: "hors", lieu: "depot-dillon3000", nature: "fin", jour: "2026-12-08" },
+      { id: "p2", statut: "hors", lieu: "depot-dillon3000", nature: "fin", jour: "2026-12-08" },   // pointage annulé
       { id: "px", statut: "hors", lieu: "depot-dillon3000", nature: "fin", jour: "2026-12-09" },
       { id: "p3", statut: "dans", lieu: "depot-kerlys", nature: "debut", jour: "2026-12-09" },
       { id: "p4", statut: "hors", lieu: "depot-kerlys", nature: "debut", jour: "2026-11-30" },   // autre mois
@@ -210,9 +234,12 @@ describe("« À vérifier » (admin)", () => {
     ], ctx);
     expect(l).toEqual([
       { jour: "2026-12-07", code: "zone", texte: "Début de journée 7:02 : hors de la zone du Dépôt Kerlys" },
-      { jour: "2026-12-08", code: "zone", texte: "Fin de journée 16:00 (annulé) : hors de la zone du Dépôt Dillon 3000" },
       { jour: "2026-12-09", code: "zone", texte: "Fin de journée : hors de la zone du Dépôt Dillon 3000" },
     ]);
+  });
+  test("les non-vérifications d'un pointage annulé ne comptent pas", () => {
+    const z = (id, statut, jour) => ({ id, statut, lieu: "depot-kerlys", nature: "fin", jour });
+    expect(aVerifierZones([z("a", "refus", "2026-12-01"), z("b", "indispo", "2026-12-03"), z("p2", "incertain", "2026-12-08")], ctx)).toEqual([]);
   });
   test("position non vérifiée 3 fois ou plus dans le mois (refus, indisponible, imprécise) : une ligne au dernier jour", () => {
     const z = (id, statut, jour) => ({ id, statut, lieu: "depot-kerlys", nature: "debut", jour });
@@ -261,6 +288,52 @@ describe("relevés de position", () => {
     await expect(verifierPosition(KERLYS, {})).resolves.toBe("indispo");
     await expect(verifierPosition(KERLYS, { getCurrentPosition: () => { throw new Error("x"); } })).resolves.toBe("indispo");
   });
+  test("réponse arrivée après une mise en veille (horloge avancée de 10 min, minuteries arrêtées) : « indisponible »", async () => {
+    const g = faux();
+    let fini = null;
+    verifierPosition(KERLYS, g).then((s) => { fini = s; });
+    // Le téléphone a dormi : Date.now() avance, la garde de 30 s n'a pas couru
+    jest.setSystemTime(Date.now() + 10 * 60 * 1000);
+    g.appels[0].ok({ coords: coords(14.6, -61.0) });   // position prise ailleurs, au réveil
+    await Promise.resolve();
+    expect(fini).toBe("indispo");
+  });
+  test("app passée en arrière-plan pendant le relevé : « indisponible » tout de suite, la réponse tardive est ignorée", async () => {
+    const g = faux();
+    const page = new EventTarget();
+    page.visibilityState = "visible";
+    let fini = null;
+    verifierPosition(KERLYS, g, page).then((s) => { fini = s; });
+    expect(g.appels).toHaveLength(1);
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+    await Promise.resolve();
+    expect(fini).toBe("indispo");
+    page.visibilityState = "visible";
+    g.appels[0].ok({ coords: coords(KERLYS.lat, KERLYS.lng) });
+    await Promise.resolve();
+    expect(fini).toBe("indispo");
+    // déjà en arrière-plan au départ : aucun relevé demandé
+    const g2 = faux();
+    page.visibilityState = "hidden";
+    await expect(verifierPosition(KERLYS, g2, page)).resolves.toBe("indispo");
+    expect(g2.appels).toHaveLength(0);
+    // réponse reçue alors que la page est cachée (sans événement) : ignorée
+    const g3 = faux();
+    page.visibilityState = "visible";
+    const p3 = verifierPosition(KERLYS, g3, page);
+    page.visibilityState = "hidden";
+    g3.appels[0].ok({ coords: coords(KERLYS.lat, KERLYS.lng) });
+    await expect(p3).resolves.toBe("indispo");
+  });
+  test("zone donnée par une fonction : lue au moment de la réponse (dernier réglage)", async () => {
+    const g = faux();
+    let zone = KERLYS;
+    const p = verifierPosition(() => zone, g);
+    zone = { ...KERLYS, lat: 14.6 };   // zone re-mesurée pendant le relevé
+    g.appels[0].ok({ coords: coords(14.6, KERLYS.lng) });
+    await expect(p).resolves.toBe("dans");
+  });
   test("aucune réponse du téléphone : « indisponible » au bout de 30 s ; une réponse tardive est ignorée", async () => {
     const g = faux();
     let fini = null;
@@ -305,6 +378,22 @@ describe("relevés de position", () => {
     expect(r.moyenne.lat).toBeCloseTo((14.6 * 2 / 100 + 14.61 / 400) / (2 / 100 + 1 / 400), 9);
     expect(g.suivis).toBe(0);
   });
+  test("« Mesurer ici » annulée : plus aucun relevé demandé, aucune moyenne rendue", async () => {
+    const g = faux();
+    let annulee = false;
+    let r = null;
+    mesurerCentre(g, { annule: () => annulee }).then((x) => { r = x; });
+    g.appels[0].ok({ coords: coords(14.6, -61, 10) });
+    jest.advanceTimersByTime(1000);
+    await Promise.resolve();
+    expect(g.appels).toHaveLength(2);
+    annulee = true;
+    g.appels[1].ok({ coords: coords(14.6, -61, 10) });
+    await Promise.resolve();
+    expect(r).toEqual({ moyenne: null, refus: false });
+    for (let i = 0; i < 20; i++) jest.advanceTimersByTime(1000);
+    expect(g.appels).toHaveLength(2);
+  });
   test("« Mesurer ici » : localisation refusée, ou pas d'API", async () => {
     const g = faux();
     const p = mesurerCentre(g);
@@ -333,9 +422,12 @@ describe("copie des règles du contrôle de zone", () => {
     expect(reglageZoneOk(reglage({}, { modifieLe: 123 }), admin)).toBe(false);
   });
   test("pointages/{sid}/zones/{id} : le technicien lui-même, après son pointage direct, statut seulement", () => {
-    const pointage = { type: "entree", nature: "debut", jour: "2026-12-14", source: "app", par: "u1", lieu: "depot-kerlys", heure: "serveur" };
+    const heureMs = instantMq("2026-12-14", "7:00");
+    const pointage = { type: "entree", nature: "debut", jour: "2026-12-14", source: "app", par: "u1", lieu: "depot-kerlys", heure: "serveur", heureMs };
     const d = { statut: "hors", lieu: "depot-kerlys", nature: "debut", jour: "2026-12-14", par: "u1", creeLe: "serveur" };
-    const ctx = { role: "technicien", uid: "u1", salarie: "s01", sid: "s01", pointage };
+    const ctx = {
+      role: "technicien", uid: "u1", salarie: "s01", sid: "s01", pointage, config: REGLAGE, noteZoneLe: "2026-12-01", maintenantMs: heureMs + 5000,
+    };
     expect(resultatZoneOk(d, ctx)).toBe(true);
     expect(resultatZoneOk(d, { ...ctx, pointage: null })).toBe(false);
     expect(resultatZoneOk(d, { ...ctx, role: "bureau" })).toBe(false);
@@ -350,6 +442,14 @@ describe("copie des règles du contrôle de zone", () => {
     expect(resultatZoneOk({ ...d, distance: 12 }, ctx)).toBe(false);
     expect(resultatZoneOk({ ...d, par: "u2" }, ctx)).toBe(false);
     expect(resultatZoneOk({ ...d, creeLe: 1 }, ctx)).toBe(false);
+    // ajouts après relecture : contrôle actif, note remise, 7 jours au plus après le pointage
+    expect(resultatZoneOk(d, { ...ctx, config: { ...REGLAGE, actif: false } })).toBe(false);
+    expect(resultatZoneOk(d, { ...ctx, config: null })).toBe(false);
+    expect(resultatZoneOk(d, { ...ctx, noteZoneLe: undefined })).toBe(false);
+    expect(resultatZoneOk(d, { ...ctx, noteZoneLe: "2026-12-15" })).toBe(false);
+    expect(resultatZoneOk(d, { ...ctx, noteZoneLe: "2026-12-14" })).toBe(true);
+    expect(resultatZoneOk(d, { ...ctx, maintenantMs: heureMs + 7 * 24 * 3600 * 1000 - 1 })).toBe(true);
+    expect(resultatZoneOk(d, { ...ctx, maintenantMs: heureMs + 7 * 24 * 3600 * 1000 })).toBe(false);
     expect(modifierZoneOk()).toBe(false);
     expect(supprimerZoneOk({ role: "admin" })).toBe(true);
     expect(supprimerZoneOk({ role: "technicien" })).toBe(false);

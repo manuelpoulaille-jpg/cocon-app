@@ -12,14 +12,17 @@ const act = React.act || require("react-dom/test-utils").act;
 // Firestore simulé : mockBase est la base ; chaque écriture est notée dans mockEcrits (setDoc :
 // { chemin, data } ; batch : { batch: [{ chemin, data } ou { chemin, supprime: true }…] }).
 // reglage : config/pointageZone (null : jamais réglé) ; refuserReglage : lecture refusée (règles
-// pas publiées) ; refuserEcriture : écriture du réglage refusée.
-const mockBase = { users: [], journaux: {}, zones: {}, reglage: null, refuserReglage: false, refuserEcriture: false };
+// pas publiées) ; refuserEcriture : écriture du réglage refusée ; horsLigne : toute lecture échoue.
+// mockLecturesZones : chaque lecture de pointages/{sid}/zones ({ sid, contraintes }).
+const mockBase = { users: [], journaux: {}, zones: {}, reglage: null, refuserReglage: false, refuserEcriture: false, horsLigne: false };
 const mockEcrits = [];
+const mockLecturesZones = [];
 let mockN = 0;
 jest.mock("../firebase", () => ({ db: {} }));
 jest.mock("firebase/firestore", () => {
   const instantane = (docs) => ({ docs: docs.map((d) => ({ id: d.id, data: () => d.data })) });
   const refus = () => Object.assign(new Error("refusé"), { code: "permission-denied" });
+  const reseau = () => Object.assign(new Error("hors ligne"), { code: "unavailable" });
   const enBase = ({ chemin, data, supprime }) => {
     const p = chemin.split("/");
     if (chemin === "config/pointageZone") { mockBase.reglage = data; return; }
@@ -31,7 +34,10 @@ jest.mock("firebase/firestore", () => {
   const filtrer = (docs, contraintes = []) => {
     let l = docs.slice();
     contraintes.forEach((c) => {
-      if (c.where) l = l.filter((d) => (c.where[1] === ">=" ? d.data[c.where[0]] >= c.where[2] : d.data[c.where[0]] <= c.where[2]));
+      if (c.where) {
+        const [champ, op, v] = c.where;
+        l = l.filter((d) => ({ ">=": d.data[champ] >= v, "<=": d.data[champ] <= v, "<": d.data[champ] < v })[op]);
+      }
     });
     if (contraintes.some((c) => c.orderBy)) l.sort((a, b) => a.data.jour.localeCompare(b.data.jour));
     const n = contraintes.find((c) => c.limit);
@@ -47,17 +53,21 @@ jest.mock("firebase/firestore", () => {
     orderBy: (champ) => ({ orderBy: champ }),
     limit: (n) => ({ limit: n }),
     getDoc: (ref) => {
+      if (mockBase.horsLigne) return Promise.reject(reseau());
       if (ref.chemin !== "config/pointageZone") return Promise.reject(refus());
       if (mockBase.refuserReglage) return Promise.reject(refus());
       return Promise.resolve(mockBase.reglage ? { exists: () => true, data: () => mockBase.reglage } : { exists: () => false });
     },
-    getDocs: (q) => Promise.resolve(instantane(filtrer({ users: mockBase.users }[q.chemin] || [], q.contraintes))),
+    getDocs: (q) => (mockBase.horsLigne ? Promise.reject(reseau())
+      : Promise.resolve(instantane(filtrer({ users: mockBase.users.filter(Boolean) }[q.chemin] || [], q.contraintes)))),
     getDocsFromServer: (q) => {
+      if (mockBase.horsLigne) return Promise.reject(reseau());
       const [, sid, sous] = q.chemin.split("/");
       if (sous === "absences") return Promise.resolve(instantane([]));
       if (sous === "zones") {
+        mockLecturesZones.push({ sid, contraintes: q.contraintes || [] });
         if (mockBase.refuserReglage) return Promise.reject(refus());
-        return Promise.resolve(instantane((mockBase.zones[sid] || []).slice()));
+        return Promise.resolve(instantane(filtrer((mockBase.zones[sid] || []).slice(), q.contraintes)));
       }
       return Promise.resolve(instantane(filtrer(mockBase.journaux[sid] || [], q.contraintes)));
     },
@@ -69,6 +79,14 @@ jest.mock("firebase/firestore", () => {
       enBase(e);
       return Promise.resolve();
     },
+    updateDoc: (ref, data) => {
+      const e = { chemin: ref.chemin, data };
+      mockEcrits.push(e);
+      const u = mockBase.users.find((x) => x && `users/${x.id}` === ref.chemin);
+      Object.entries(data).forEach(([k, v]) => { if (v === "SUPPRIMER") delete u.data[k]; else u.data[k] = v; });
+      return Promise.resolve();
+    },
+    deleteField: () => "SUPPRIMER",
     writeBatch: () => {
       const ops = [];
       return {
@@ -143,9 +161,11 @@ const zr = (id, statut, jour, nature = "debut", lieu = "depot-kerlys", uid = "u1
   id, data: { statut, lieu, nature, jour, par: uid, creeLe: ts(A("8:00", jour)) },
 });
 
-const monter = async () => {
+// Un admin neuf à chaque montage (cache du module vide) ; memeAdmin : réouverture de l'écran par le
+// même admin, l'app restée ouverte (cache gardé)
+const monter = async ({ memeAdmin = false } = {}) => {
   if (racine) { act(() => racine.unmount()); conteneur.remove(); }
-  admin = `adm${++numero}`;
+  if (!memeAdmin) admin = `adm${++numero}`;
   admins.push(admin);
   mockBase.users[0] = { id: admin, data: { role: "admin", prenom: "Direction" } };
   conteneur = document.createElement("div");
@@ -160,10 +180,11 @@ beforeEach(async () => {
   jest.useFakeTimers("modern");
   jest.setSystemTime(A("9:30"));
   mockEcrits.length = 0;
+  mockLecturesZones.length = 0;
   admins = [];
   mockBase.users = [
     null,
-    { id: "u1", data: { role: "technicien", prenom: "Paul", salarie: "s01", heuresHebdo: 35 } },
+    { id: "u1", data: { role: "technicien", prenom: "Paul", salarie: "s01", heuresHebdo: 35, noteZoneLe: "2026-12-01" } },
     { id: "u2", data: { role: "technicien", prenom: "Rémi", salarie: "s02", heuresHebdo: 35 } },
   ];
   // Paul : jeu. 10/12 et ven. 11/12 complets (5 h), lun. 14/12 en poste depuis 7:00
@@ -178,6 +199,7 @@ beforeEach(async () => {
   mockBase.reglage = null;
   mockBase.refuserReglage = false;
   mockBase.refuserEcriture = false;
+  mockBase.horsLigne = false;
   geo = { appels: [], suivis: 0 };
   geo.getCurrentPosition = (ok, err, options) => geo.appels.push({ ok, err, options });
   geo.watchPosition = () => { geo.suivis++; };
@@ -198,6 +220,11 @@ afterEach(() => {
     tous.filter((e) => e.chemin.includes("/zones/")).forEach((e) => {
       expect(e.supprime).toBe(true);
       expect(supprimerZoneOk({ role: "admin" })).toBe(true);
+    });
+    // Fiches users : seule la date de remise de la note est écrite (ou effacée)
+    tous.filter((e) => e.chemin.startsWith("users/")).forEach((e) => {
+      expect(Object.keys(e.data)).toEqual(["noteZoneLe"]);
+      expect(e.data.noteZoneLe === "SUPPRIMER" || /^\d{4}-\d{2}-\d{2}$/.test(e.data.noteZoneLe)).toBe(true);
     });
   } finally {
     act(() => racine.unmount());
@@ -366,8 +393,15 @@ test("« À vérifier » : chaque hors zone, position non vérifiée 3 fois ce m
       zr("p1", "hors", "2026-12-10"), zr("p2", "dans", "2026-12-10", "fin", "depot-dillon3000"),
       zr("p3", "refus", "2026-12-11"), zr("p4", "indispo", "2026-12-11", "fin"),
       zr("p5", "incertain", J, "debut", "depot-dillon3000"),
+      zr("p6", "hors", "2026-12-12"), zr("p7", "refus", "2026-12-12", "fin"),
     ],
   };
+  // Sam. 12/12 : pointages annulés par l'admin (choisis par erreur) : leurs résultats ne comptent plus
+  mockBase.journaux.s01.push(
+    pt("p6", "2026-12-12", "7:00", "debut", "depot-kerlys"), pt("p7", "2026-12-12", "9:00", "fin", "depot-kerlys"),
+    { id: "annul-p6", data: { type: "annulation", annule: "p6", jour: "2026-12-12", source: "admin", motif: "erreur", par: "x", creeLe: ts(A("10:00", "2026-12-12")) } },
+    { id: "annul-p7", data: { type: "annulation", annule: "p7", jour: "2026-12-12", source: "admin", motif: "erreur", par: "x", creeLe: ts(A("10:00", "2026-12-12")) } },
+  );
   await monter();
   expect(ligneDe("Paul").textContent).toContain("À vérifier (2)");
   expect(texte()).toContain("À vérifier (2)jeu. 10/12Début de journée 7:00 : hors de la zone du Dépôt Kerlys›lun. 14/12Position non vérifiée 3 fois ce mois : refusée 1, indisponible 1, imprécise 1›");
@@ -390,6 +424,11 @@ test("« À vérifier » : chaque hors zone, position non vérifiée 3 fois ce m
   // Ni carte ni coordonnées (le réglage en contient : jamais affichées)
   ["14.5", "60.9", "14.7", "61.1", "km"].forEach((t) => expect(texte()).not.toContain(t));
   expect(document.body.querySelector("iframe, canvas, img")).toBeNull();
+
+  // Le badge du pointage annulé reste dans le détail du jour
+  await cliquerEl(ligneGrille("sam. 12/12"));
+  expect(texte()).toContain("Lieu : Dépôt Kerlys 📍 hors zone");
+  await cliquer("Fermer ✕");
 
   // Deux seulement : pas de ligne « non vérifiée »
   mockBase.zones.s01 = mockBase.zones.s01.filter((z) => z.id !== "p5");
@@ -439,4 +478,140 @@ test("conservation : à l'ouverture, les résultats de plus de 2 mois sont suppr
   mockEcrits.length = 0;
   await monter();
   expect(mockEcrits).toEqual([]);
+  // L'app reste ouverte 2 jours (même admin) : le résultat du 13/10 a dépassé 2 mois, il est
+  // supprimé à la réouverture, sans relire toute la sous-collection
+  jest.setSystemTime(A("9:30", "2026-12-16"));
+  mockLecturesZones.length = 0;
+  await monter({ memeAdmin: true });
+  expect(mockEcrits.flatMap((e) => e.batch || [e]).map((e) => e.chemin)).toEqual(["pointages/s01/zones/v2"]);
+  expect(mockBase.zones.s01.map((z) => z.id)).toEqual(["p1"]);
+  mockLecturesZones.forEach((l) => expect(l.contraintes).toHaveLength(1));
+});
+
+test("lectures : au 1er affichage, une seule lecture par salarié ; à la réouverture et sur ↻, seulement les 7 derniers jours", async () => {
+  mockBase.zones = { s01: [zr("p1", "hors", "2026-12-10"), zr("p5", "dans", J, "debut", "depot-dillon3000")] };
+  await monter();
+  // Paul est le salarié choisi dans « Décompte » : sa sous-collection n'est pas lue deux fois
+  expect(mockLecturesZones.map((l) => l.sid).sort()).toEqual(["s01", "s02"]);
+  expect(mockLecturesZones.every((l) => l.contraintes.length === 0)).toBe(true);
+  expect(ligneDe("Paul").textContent).toContain("À vérifier (1)");
+  // Un résultat arrive (Rémi, aujourd'hui) ; réouverture de l'écran : les 7 derniers jours seulement
+  mockBase.zones.s02 = [zr("r1", "hors", J, "debut", "depot-kerlys", "u2")];
+  mockLecturesZones.length = 0;
+  await monter({ memeAdmin: true });
+  expect(mockLecturesZones.map((l) => l.sid).sort()).toEqual(["s01", "s02"]);
+  mockLecturesZones.forEach((l) => expect(l.contraintes).toEqual([{ where: ["jour", ">=", "2026-12-07"] }]));
+  expect(ligneDe("Rémi").textContent).toContain("À vérifier (1)");
+  expect(ligneDe("Paul").textContent).toContain("À vérifier (1)");   // le résultat du 10/12 est gardé du cache
+  // ↻ : de même
+  mockLecturesZones.length = 0;
+  await cliquerEl(document.body.querySelector('button[title="Actualiser"]'));
+  expect(mockLecturesZones).toHaveLength(2);
+  mockLecturesZones.forEach((l) => expect(l.contraintes).toHaveLength(1));
+});
+
+test("hors connexion : le panneau dit « Réglage illisible » (pas « Chargement… » sans fin)", async () => {
+  mockBase.horsLigne = true;
+  const avertir = jest.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await monter();
+    expect(panneau()).toContain("Réglage illisible : vérifie le réseau, puis ↻.");
+    expect(panneau()).not.toContain("Chargement…");
+  } finally {
+    avertir.mockRestore();
+  }
+});
+
+test("« Mesurer ici » annulée puis relancée : seule la 2e mesure compte, la 1re s'arrête", async () => {
+  await monter();
+  // Le faux GPS répond 1 s après chaque demande ; position différente selon la mesure en cours
+  let lat = 14.61;
+  geo.getCurrentPosition = (ok, err, options) => {
+    geo.appels.push({ options });
+    const l = lat;
+    setTimeout(() => ok({ coords: { latitude: l, longitude: -61.0, accuracy: 10 } }), 1000);
+  };
+  await cliquer("Mesurer ici", 0);   // Dépôt Kerlys, en arrivant
+  await avancer(1000);
+  await avancer(1000);
+  await avancer(1000);
+  await cliquer("Annuler");
+  const avant = geo.appels.length;
+  lat = 14.6;   // au centre du dépôt
+  await avancer(1000);
+  await avancer(1000);
+  // la 1re mesure ne demande plus rien
+  expect(geo.appels.length).toBeLessThanOrEqual(avant + 1);
+  await cliquer("Mesurer ici", 0);
+  for (let i = 0; i < 12; i++) await avancer(1000);
+  // 13 s après la 1re : rien n'est affiché de la mesure annulée
+  expect(panneau()).toContain("Mesure en cours… ne bouge pas.");
+  expect(bouton("Enregistrer la zone")).toBeUndefined();
+  for (let i = 0; i < 8; i++) await avancer(1000);
+  expect(panneau()).toContain("Mesure réussie : précision ± 10 m");
+  await cliquer("Enregistrer la zone");
+  expect(reglages()[0].data.zones["depot-kerlys"].lat).toBe(14.6);
+  // deux boucles jamais en parallèle : pas plus d'un relevé par seconde environ
+  expect(geo.appels.length).toBeLessThanOrEqual(16);
+});
+
+test("« Coller « lat, lng » » : clavier texte (signe moins et espace possibles sur iPhone)", async () => {
+  await monter();
+  await cliquer("Coller « lat, lng »");
+  const champ = document.body.querySelector("#pa-zone-coord");
+  expect(champ.getAttribute("inputmode")).toBe("text");
+  expect(champ.getAttribute("autocomplete")).toBe("off");
+  expect(champ.getAttribute("spellcheck")).toBe("false");
+  await saisir("#pa-zone-coord", "14,5 -60,9");
+  await cliquer("Enregistrer la zone");
+  expect(reglages()[0].data.zones["depot-kerlys"]).toEqual(KERLYS);
+});
+
+test("note d'information : date de remise notée par technicien, arrêt ; résultats listés et supprimés", async () => {
+  mockBase.reglage = { actif: true, zones: { "depot-kerlys": KERLYS }, modifieLe: ts(0), par: "x" };
+  mockBase.zones = { s01: [zr("p1", "hors", "2026-12-10"), zr("p3", "refus", "2026-12-11")] };
+  await monter();
+  const ligneTech = (sid) => document.body.querySelector(`[data-tech="${sid}"]`).textContent.replace(/ /g, " ");
+  expect(ligneTech("s01")).toContain("PaulNote remise le 01/12/2026");
+  expect(ligneTech("s02")).toContain("RémiNote pas remise : aucune vérification pour lui");
+  expect(ligneDe("Paul").textContent).toContain("À vérifier (1)");
+
+  // Rémi : note remise aujourd'hui (date modifiable, pas dans le futur)
+  await cliquer("Note remise…");
+  const champ = document.body.querySelector("#pa-zone-note-s02");
+  expect(champ.value).toBe(J);
+  await saisir("#pa-zone-note-s02", "2026-12-15");
+  await cliquer("Enregistrer la date");
+  expect(panneau()).toContain("Date de remise : aujourd'hui ou avant.");
+  await saisir("#pa-zone-note-s02", "2026-12-11");
+  await cliquer("Enregistrer la date");
+  expect(mockEcrits.filter((e) => e.chemin === "users/u2")).toEqual([{ chemin: "users/u2", data: { noteZoneLe: "2026-12-11" } }]);
+  expect(ligneTech("s02")).toContain("RémiNote remise le 11/12/2026");
+
+  // Paul : ses résultats (2 mois), du plus récent au plus ancien ; suppression d'un résultat
+  await cliquer("Résultats (2)");
+  expect(ligneTech("s01")).toContain("ven. 11/12 · Début de journée · Dépôt Kerlys · position refusée");
+  expect(ligneTech("s01")).toContain("jeu. 10/12 · Début de journée · Dépôt Kerlys · hors zone");
+  expect(ligneTech("s01").indexOf("ven. 11/12")).toBeLessThan(ligneTech("s01").indexOf("jeu. 10/12"));
+  ["14.5", "60.9"].forEach((t) => expect(texte()).not.toContain(t));
+  await cliquer("Supprimer", 1);   // le hors zone du 10/12
+  expect(ligneTech("s01")).toContain("Supprimer ce résultat ?");
+  await cliquer("Oui, supprimer");
+  const supprimes = mockEcrits.flatMap((e) => e.batch || []).filter((e) => e.supprime).map((e) => e.chemin);
+  expect(supprimes).toEqual(["pointages/s01/zones/p1"]);
+  expect(ligneTech("s01")).not.toContain("hors zone");
+  expect(ligneDe("Paul").textContent).not.toContain("À vérifier");
+  await cliquer("Fermer");
+
+  // Paul : opposition acceptée, la vérification s'arrête pour lui
+  await cliquer("Arrêter pour lui");
+  expect(ligneTech("s01")).toContain("Arrêter la vérification pour Paul ?");
+  await cliquer("Oui, arrêter");
+  expect(mockEcrits.filter((e) => e.chemin === "users/u1")).toEqual([{ chemin: "users/u1", data: { noteZoneLe: "SUPPRIMER" } }]);
+  expect(ligneTech("s01")).toContain("PaulNote pas remise : aucune vérification pour lui");
+  // Relu à la réouverture
+  await monter();
+  expect(ligneTech("s01")).toContain("Note pas remise");
+  expect(ligneTech("s02")).toContain("Note remise le 11/12/2026");
+  expect(geo.appels).toHaveLength(0);
 });

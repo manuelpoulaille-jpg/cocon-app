@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  collection, doc, getDoc, getDocs, getDocsFromServer, limit, orderBy, query, serverTimestamp, setDoc, Timestamp, where, writeBatch,
+  collection, deleteField, doc, getDoc, getDocs, getDocsFromServer, limit, orderBy, query, serverTimestamp, setDoc, Timestamp,
+  updateDoc, where, writeBatch,
 } from "firebase/firestore";
 import { db } from "../firebase";
 import { lireJournal } from "../pointage/file";
@@ -18,7 +19,7 @@ import {
   preparerAbsences, occupationDuJour, jourOuvre, documentAbsence, documentAnnulationAbsence, idPlanning, versPlanning,
   documentPlanning, libelleTotaux, libellePartie,
 } from "../pointage/absences";
-import { aPurger, documentConfig, zonesParId, zonesPropres } from "../pointage/zone";
+import { FENETRE_RESULTAT_J, aPurger, documentConfig, zonesParId, zonesPropres } from "../pointage/zone";
 import PointageCarte from "./PointageCarte";
 import { CSS_ABSENCES, BadgeAbsence, BlocAbsences, AbsencesDuJour } from "./PointageAbsences";
 import ControleZone, { BadgeZone, CSS_ZONE } from "./PointageZone";
@@ -37,6 +38,8 @@ import ControleZone, { BadgeZone, CSS_ZONE } from "./PointageZone";
 // Contrôle de zone (10/12/2026, PointageZone.js) : réglage et activation ; résultats des techniciens
 // (au dépôt, hors zone…) en badge dans le détail du jour et dans « À vérifier », jamais de carte ni
 // de coordonnées, pas dans le CSV. Résultats de plus de 2 mois supprimés à l'ouverture de l'écran.
+// Relecture du 10/12/2026 : date de remise de la note de chaque technicien (users/{uid}.noteZoneLe),
+// liste et suppression de ses résultats, dans le panneau « Contrôle de zone ».
 
 // ── Lectures, gardées tant que l'app reste ouverte (l'écran est démonté quand on change de menu) ──
 // Le journal n'est jamais modifié : une relecture n'apporte que des pointages nouveaux.
@@ -121,29 +124,53 @@ async function lireAbsences(sid) {
     console.warn("Absences : lecture impossible", e);
   }
 }
-// Résultats du contrôle de zone d'un salarié (toute la sous-collection : 2 mois au plus). Ceux de
-// plus de 2 mois (jour < aujourd'hui − 62 jours) sont supprimés sans rien afficher. Lecture refusée
-// (règles pas encore publiées) : aucun résultat, sans message.
+// Résultats du contrôle de zone d'un salarié (pointages/{sid}/zones, 2 mois au plus). 1re lecture
+// depuis l'ouverture de l'app : toute la sous-collection ; ensuite (réouverture de l'écran, ↻)
+// seulement les 7 derniers jours, les seuls où un résultat peut encore arriver (règles). Une seule
+// lecture à la fois par salarié. Après chaque lecture, les résultats de plus de 2 mois (jour <
+// aujourd'hui − 62 jours) sont supprimés sans rien afficher. Lecture refusée (règles pas encore
+// publiées) : aucun résultat, sans message.
 const PURGE_LOT = 400;
-async function lireZones(sid) {
+const zonesEnCours = new Map();   // sid → lecture en cours
+function lireZones(sid) {
+  if (!zonesEnCours.has(sid)) zonesEnCours.set(sid, lireZonesServeur(sid).finally(() => zonesEnCours.delete(sid)));
+  return zonesEnCours.get(sid);
+}
+const versZone = (d) => ({ id: d.id, ...d.data() });
+async function lireZonesServeur(sid) {
+  const col = collection(db, "pointages", sid, "zones");
+  const avant = cache.zones.get(sid);
   try {
-    const s = await getDocsFromServer(collection(db, "pointages", sid, "zones"));
-    const docs = s.docs.map((d) => ({ id: d.id, ...d.data() }));
-    const vieux = aPurger(docs, Date.now());
-    const ids = new Set(vieux.map((d) => d.id));
-    cache.zones.set(sid, docs.filter((d) => !ids.has(d.id)));
-    try {
-      for (let i = 0; i < vieux.length; i += PURGE_LOT) {
-        const b = writeBatch(db);
-        vieux.slice(i, i + PURGE_LOT).forEach((d) => b.delete(doc(db, "pointages", sid, "zones", d.id)));
-        await b.commit();
-      }
-    } catch (e) {
-      console.warn("Contrôle de zone : purge impossible", e?.code || "");
+    if (avant) {
+      const depuis = ajouterJours(jourMq(Date.now()), -FENETRE_RESULTAT_J);
+      const s = await getDocsFromServer(query(col, where("jour", ">=", depuis)));
+      const anciens = avant.filter((d) => !(typeof d.jour === "string" && d.jour >= depuis));
+      cache.zones.set(sid, [...anciens, ...s.docs.map(versZone)]);
+    } else {
+      const s = await getDocsFromServer(col);
+      cache.zones.set(sid, s.docs.map(versZone));
     }
   } catch (e) {
     if (!cache.zones.has(sid)) cache.zones.set(sid, []);
     if (e?.code !== "permission-denied") console.warn("Contrôle de zone : lecture impossible", e?.code || "");
+    return;
+  }
+  await purgerZones(sid);
+}
+// Conservation 2 mois : suppression des résultats trop vieux connus du cache (qui les a tous lus)
+async function purgerZones(sid) {
+  const vieux = aPurger(cache.zones.get(sid) || [], Date.now());
+  try {
+    for (let i = 0; i < vieux.length; i += PURGE_LOT) {
+      const lot = vieux.slice(i, i + PURGE_LOT);
+      const b = writeBatch(db);
+      lot.forEach((d) => b.delete(doc(db, "pointages", sid, "zones", d.id)));
+      await b.commit();
+      const ids = new Set(lot.map((d) => d.id));
+      cache.zones.set(sid, (cache.zones.get(sid) || []).filter((d) => !ids.has(d.id)));
+    }
+  } catch (e) {
+    console.warn("Contrôle de zone : purge impossible", e?.code || "");
   }
 }
 // Réglage config/pointageZone : { etat: 'ok' | 'erreur' | 'refuse', config (null : jamais réglé) }
@@ -317,10 +344,11 @@ export default function PointageAdmin({ user }) {
     setEtatJour("chargement");
     (async () => {
       cachePour(uid);
+      // Réglage du contrôle de zone lu à part : le panneau sort de « Chargement… » même hors connexion
+      lireReglageZone().then((rz) => { if (!fini) setReglageZone(rz); });
       try {
-        const [u, i, rz] = await Promise.all([getDocs(collection(db, "users")), getDocs(collection(db, "indispos")), lireReglageZone()]);
+        const [u, i] = await Promise.all([getDocs(collection(db, "users")), getDocs(collection(db, "indispos"))]);
         if (fini) return;
-        setReglageZone(rz);
         const users = u.docs.map((d) => ({ id: d.id, ...d.data() }));
         const salaries = listeSalaries(users);
         setBase({ etat: "ok", salaries, indispos: i.docs.map((d) => ({ id: d.id, ...d.data() })), profilAdmin: users.find((x) => x.id === uid) || null });
@@ -560,6 +588,19 @@ export default function PointageAdmin({ user }) {
     await setDoc(doc(db, "config", "pointageZone"), documentConfig(v, uid, FB));
     setReglageZone({ etat: "ok", config: { actif: v.actif === true, zones: zonesPropres(v.zones) } });
   };
+  // Date de remise de la note d'information d'un technicien (users/{uid}.noteZoneLe), ou effacée
+  const enregistrerNoteZone = async (s, jour) => {
+    await updateDoc(doc(db, "users", s.uid), { noteZoneLe: jour || deleteField() });
+    setBase((b) => ({ ...b, salaries: b.salaries.map((x) => (x.uid === s.uid ? { ...x, noteZoneLe: jour || null } : x)) }));
+  };
+  // Un résultat de zone supprimé par l'admin (rectification, effacement demandé)
+  const supprimerResultatZone = async (sid, id) => {
+    const b = writeBatch(db);
+    b.delete(doc(db, "pointages", sid, "zones", id));
+    await b.commit();
+    cache.zones.set(sid, (cache.zones.get(sid) || []).filter((d) => d.id !== id));
+    maj();
+  };
 
   const voirDecompte = (sid) => {
     if (envoiAbsence) return;
@@ -661,7 +702,9 @@ export default function PointageAdmin({ user }) {
       </div>
 
       {/* ── 3. Contrôle de zone ── */}
-      <ControleZone reglage={reglageZone} onEnregistrer={enregistrerReglageZone} messageErreur={messageErreurZone} />
+      <ControleZone reglage={reglageZone} onEnregistrer={enregistrerReglageZone} messageErreur={messageErreurZone}
+        techniciens={base.salaries.filter((s) => s.valide && s.role === "technicien")} resultatsDe={(sid) => zonesDe(donnees, sid)}
+        auj={auj} onNote={enregistrerNoteZone} onSupprimerResultat={supprimerResultatZone} />
 
       {vue && (
         <DetailJour vue={vue} jour={detail.jour} typesOuverts={!!detail.types} ctx={ctxAbsences(vue.s, vue.d.analyse)} onFermer={() => setDetail(null)}

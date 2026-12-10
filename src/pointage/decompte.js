@@ -46,6 +46,8 @@ export function listeSalaries(users) {
       mineur: u.mineur === true,
       role: String(u.role || ""),
       dateSortie: jourValide(u.dateSortie) ? u.dateSortie : null,
+      // Contrôle de zone : date de remise de la note d'information (10/12/2026)
+      noteZoneLe: jourValide(u.noteZoneLe) ? u.noteZoneLe : null,
       valide: typeof u.salarie === "string" && SALARIE_OK.test(u.salarie),
     }))
     .sort((a, b) => a.prenom.localeCompare(b.prenom, "fr") || a.sid.localeCompare(b.sid));

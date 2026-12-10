@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { collection, getDocs } from "firebase/firestore";
 import { db } from "../firebase";
 import {
@@ -14,9 +14,12 @@ import {
   abonner, ajouterFile, envoyer, garderJournal, lireCache, lireFile, lireJournal, lireRefus, nouvelId, retirerRefus,
   verifierFile,
 } from "../pointage/file";
-import { AIDE_IPHONE, MENTION_ZONE, TEXTE_VERIFICATION, controleActif, doitVerifier, texteResultat, zoneDe } from "../pointage/zone";
+import {
+  AIDE_IPHONE, DELAI_REGLAGE_MS, MENTION_ZONE, STATUTS_AIDE, TEXTE_VERIFICATION, candidatZone, controleActif, doitVerifier,
+  noteValide, texteResultat, zoneDe,
+} from "../pointage/zone";
 import { verifierPosition } from "../pointage/position";
-import { ajouterFileZone, envoyerZones, lireFileZone, lireReglage, reglageConnu } from "../pointage/fileZone";
+import { ajouterFileZone, envoyerZones, lireControle, lireFileZone, noteConnue, reglageConnu } from "../pointage/fileZone";
 
 // Carte « Mon pointage » (PR 1 « Ma journée ») : visible seulement si la fiche users porte un
 // champ salarie. Pas de photo ; pas de géolocalisation, sauf contrôle de zone activé (voir plus
@@ -30,9 +33,12 @@ import { ajouterFileZone, envoyerZones, lireFileZone, lireReglage, reglageConnu 
 // historique ni total de la semaine, et ne déclare un oubli que pour cette journée. Les jours
 // passés se corrigent par l'admin : la carte dit seulement de prévenir le bureau.
 // Contrôle de zone (décisions du 10/12/2026, désactivé par défaut) : seulement pour un compte au rôle
-// « technicien », au pointage direct d'un début ou d'une fin de journée déclaré à un dépôt dont la
-// zone est réglée. Le pointage est enregistré d'abord, comme sans contrôle ; ensuite un seul relevé
-// de position, dont seul le statut est gardé (pointage/zone.js). Sinon, rien ne change.
+// « technicien » dont la fiche porte la date de remise de la note d'information (noteZoneLe), au
+// pointage direct d'un début ou d'une fin de journée déclaré à un dépôt dont la zone est réglée
+// (jamais pour une fin de journée appuyée pendant une pause). Le pointage est enregistré d'abord,
+// comme sans contrôle ; le réglage et la fiche sont alors relus sur le serveur (3 s au plus : un
+// contrôle désactivé ou une zone changée depuis l'ouverture de l'app sont pris en compte), puis un
+// seul relevé de position, dont seul le statut est gardé (pointage/zone.js). Sinon, rien ne change.
 
 const C = { vert: "#35B499", vertFonce: "#0e6b50", orange: "#E8845C", texte: "#1a1a1a", gris: "#777", bord: "#e0ddd8" };
 const ORANGE = { background: "#f5e8d8", border: "0.5px solid #e8c9b8", color: "#6b4a31" };
@@ -247,7 +253,7 @@ function LigneZone({ statut, lieu }) {
   return (
     <div style={{ fontSize: 12, margin: "0 0 4px", color: hors ? "#b5562f" : C.gris, lineHeight: 1.45 }}>
       {statut === "verif" ? TEXTE_VERIFICATION : texteResultat(statut, lieu)}
-      {statut === "refus" && <div style={{ fontSize: 11 }}>{AIDE_IPHONE}</div>}
+      {STATUTS_AIDE.includes(statut) && <div style={{ fontSize: 11 }}>{AIDE_IPHONE}</div>}
     </div>
   );
 }
@@ -275,7 +281,12 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   const [ecartHorloge, setEcartHorloge] = useState(null);   // minutes, positif : le téléphone avance
   const [absent, setAbsent] = useState({ jour: null, valeur: null });   // absence dans indispos, pour ce jour-là
   const [reglage, setReglage] = useState(() => (technicien ? reglageConnu() : null));   // config/pointageZone
+  // Date de remise de la note d'information : relue avec le réglage, sinon celle de la fiche du démarrage
+  const [noteLu, setNoteLu] = useState(() => (technicien ? noteConnue(uid) : undefined));
+  const noteLe = noteLu === undefined ? profil.noteZoneLe : noteLu;
   const [zone, setZone] = useState(null);   // { id, lieu, statut } : relevé du dernier pointage ('verif' en cours)
+  const monte = useRef(true);
+  useEffect(() => { monte.current = true; return () => { monte.current = false; }; }, []);
 
   // 10 jours relus : anomalies des 7 derniers jours (sans les heures) et repos depuis la veille
   const charger = useCallback(async () => {
@@ -295,14 +306,28 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
   // Démarrage et ↻ : la file est vérifiée, puis le journal relu
   useEffect(() => { verifierFile(db, sid, uid); charger(); }, [sid, uid, refreshTrigger, charger]);
 
-  // Contrôle de zone : réglage relu au démarrage et sur ↻ (technicien seulement), résultats en attente renvoyés
+  // Contrôle de zone (technicien seulement) : réglage et fiche relus au démarrage, sur ↻, au retour
+  // au premier plan et au retour du réseau ; résultats en attente renvoyés
+  const relireControle = useCallback(() => {
+    if (!technicien) return;
+    lireControle(db, uid).then((c) => {
+      if (!monte.current) return;
+      setReglage(c.config);
+      setNoteLu(c.noteLe);
+    });
+    envoyerZones(db, sid, uid);
+  }, [technicien, sid, uid]);
+  useEffect(() => { relireControle(); }, [relireControle, refreshTrigger]);
   useEffect(() => {
     if (!technicien) return undefined;
-    let fini = false;
-    lireReglage(db).then((r) => { if (!fini) setReglage(r); });
-    envoyerZones(db, sid, uid);
-    return () => { fini = true; };
-  }, [technicien, sid, uid, refreshTrigger]);
+    const auPremierPlan = () => { if (document.visibilityState === "visible") relireControle(); };
+    document.addEventListener("visibilitychange", auPremierPlan);
+    window.addEventListener("online", relireControle);
+    return () => {
+      document.removeEventListener("visibilitychange", auPremierPlan);
+      window.removeEventListener("online", relireControle);
+    };
+  }, [technicien, relireControle]);
 
   useEffect(() => {
     const off = abonner((evt, s, item) => {
@@ -410,7 +435,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     setMaintenant(Date.now());
     verifierFile(db, sid, uid);
     charger();
-    if (technicien) { lireReglage(db).then(setReglage); envoyerZones(db, sid, uid); }
+    relireControle();
   };
 
   // Confirmation en cours, seulement si le bouton est encore actif dans l'état actuel
@@ -445,16 +470,24 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     envoyer(db, sid, uid, item);
     setAction(null);
     setMaintenant(t);
-    // Contrôle de zone : après l'enregistrement, un seul relevé. Le statut seul est gardé et part
-    // quand le pointage est confirmé par le serveur.
+    // Contrôle de zone : après l'enregistrement, le réglage et la fiche sont relus (3 s au plus,
+    // sinon les derniers connus), puis un seul relevé. Le statut seul est gardé et part quand le
+    // pointage est confirmé par le serveur. Contrôle désactivé pendant le relevé : rien n'est gardé.
     setZone(null);
-    if (doitVerifier({ config: reglage, role: profil.role, item })) {
+    if (technicien && finPause == null && candidatZone(item)) {
       const z = { id: item.id, lieu: item.lieu };
-      setZone({ ...z, statut: "verif" });
-      verifierPosition(zoneDe(reglage, item.lieu)).then((statut) => {
-        ajouterFileZone(sid, { ...z, statut, nature: item.nature, jour: item.jour, par: uid });
-        envoyerZones(db, sid, uid);
-        setZone((x) => (x && x.id === z.id ? { ...z, statut } : x));
+      const majZone = (statut) => { if (monte.current) setZone((x) => (x && x.id === z.id ? (statut ? { ...z, statut } : null) : x)); };
+      lireControle(db, uid, { delaiMs: DELAI_REGLAGE_MS }).then((c) => {
+        if (monte.current) { setReglage(c.config); setNoteLu(c.noteLe); }
+        const note = c.noteLe === undefined ? profil.noteZoneLe : c.noteLe;
+        if (!doitVerifier({ config: c.config, role: profil.role, item, noteLe: note })) return;
+        if (monte.current) setZone({ ...z, statut: "verif" });
+        verifierPosition(() => zoneDe(reglageConnu(), item.lieu)).then((statut) => {
+          if (!controleActif(reglageConnu())) { majZone(null); return; }
+          ajouterFileZone(sid, { ...z, statut, nature: item.nature, jour: item.jour, par: uid });
+          envoyerZones(db, sid, uid);
+          majZone(statut);
+        });
       });
     }
     const lieu = champs.lieu ? ` (${libelleLieu({ ...champs, type: NATURES[nature].type, nature })})` : "";
@@ -657,7 +690,7 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
           <button type="button" style={{ ...lien, color: C.gris }} onClick={() => ouvrirDeclaration()}>J'ai oublié de pointer</button>
         </div>
       )}
-      {technicien && controleActif(reglage) && (
+      {technicien && controleActif(reglage) && noteValide(noteLe, auj) && (
         <p style={{ fontSize: 11, color: C.gris, margin: "4px 0 0", lineHeight: 1.4 }}>{MENTION_ZONE}</p>
       )}
     </div>
