@@ -30,10 +30,11 @@ export const PRECISION_MESURE_MAX_M = 50;
 export const BORNES_MQ = Object.freeze({ latMin: 14.3, latMax: 14.95, lngMin: -61.3, lngMax: -60.75 });
 // Un seul relevé, jamais de suivi : getCurrentPosition avec ces options, jamais watchPosition
 export const OPTIONS_RELEVE = Object.freeze({ enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
-// Sans réponse du téléphone après 30 s (fenêtre d'autorisation restée ouverte…) : « indisponible ».
-// Une réponse arrivée plus de 30 s (horloge du téléphone) après la demande, ou quand l'app n'est
-// plus au premier plan, est ignorée : téléphone mis en veille, la position ne serait plus celle du
-// pointage.
+// Sans réponse du téléphone 30 s après le pointage (fenêtre d'autorisation restée ouverte…) :
+// « indisponible ». Un relevé commencé ou une réponse arrivée plus de 30 s (horloge du téléphone)
+// après l'heure du pointage, ou une app passée en arrière-plan entre l'appui et la fin du relevé
+// (même pendant la relecture du réglage), donne « indisponible » : téléphone mis en veille, la
+// position ne serait plus celle du pointage (relecture du 11/12/2026).
 export const GARDE_RELEVE_MS = 30000;
 // Réglage relu sur le serveur juste après le pointage : 3 s au plus, sinon le dernier connu
 export const DELAI_REGLAGE_MS = 3000;
