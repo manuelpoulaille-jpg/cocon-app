@@ -18,7 +18,7 @@ import {
   AIDE_IPHONE, DELAI_REGLAGE_MS, MENTION_ZONE, STATUTS_AIDE, TEXTE_VERIFICATION, candidatZone, controleActif, doitVerifier,
   noteValide, texteResultat, zoneDe,
 } from "../pointage/zone";
-import { verifierPosition } from "../pointage/position";
+import { suivrePage, verifierPosition } from "../pointage/position";
 import { ajouterFileZone, envoyerZones, lireControle, lireFileZone, noteConnue, reglageConnu } from "../pointage/fileZone";
 
 // Carte « Mon pointage » (PR 1 « Ma journée ») : visible seulement si la fiche users porte un
@@ -39,6 +39,9 @@ import { ajouterFileZone, envoyerZones, lireControle, lireFileZone, noteConnue, 
 // comme sans contrôle ; le réglage et la fiche sont alors relus sur le serveur (3 s au plus : un
 // contrôle désactivé ou une zone changée depuis l'ouverture de l'app sont pris en compte), puis un
 // seul relevé de position, dont seul le statut est gardé (pointage/zone.js). Sinon, rien ne change.
+// Relecture du 11/12/2026 : le relevé est celui du moment du pointage. App passée en arrière-plan
+// entre l'appui et la fin du relevé, ou plus de 30 s écoulées depuis l'appui : « indisponible »,
+// sans relevé.
 
 const C = { vert: "#35B499", vertFonce: "#0e6b50", orange: "#E8845C", texte: "#1a1a1a", gris: "#777", bord: "#e0ddd8" };
 const ORANGE = { background: "#f5e8d8", border: "0.5px solid #e8c9b8", color: "#6b4a31" };
@@ -473,22 +476,31 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     // Contrôle de zone : après l'enregistrement, le réglage et la fiche sont relus (3 s au plus,
     // sinon les derniers connus), puis un seul relevé. Le statut seul est gardé et part quand le
     // pointage est confirmé par le serveur. Contrôle désactivé pendant le relevé : rien n'est gardé.
+    // Relecture du 11/12/2026 : le relevé est celui du moment du pointage. La page est suivie dès
+    // l'appui, avant la relecture : app passée en arrière-plan avant la fin du relevé (téléphone
+    // verrouillé pendant la relecture…), ou relevé commencé ou reçu plus de 30 s après l'heure du
+    // pointage (page suspendue), le résultat est « indisponible », sans relevé. Il est mis en file
+    // comme les autres si le réglage et la fiche relus demandent un relevé (sans réponse du serveur
+    // dans les 3 s : les derniers connus, comme avant). App fermée avant la fin de la relecture :
+    // aucun résultat, comme avant (rien n'est signalé à tort). L'écoute est retirée dans tous les cas.
     setZone(null);
     if (technicien && finPause == null && candidatZone(item)) {
       const z = { id: item.id, lieu: item.lieu };
       const majZone = (statut) => { if (monte.current) setZone((x) => (x && x.id === z.id ? (statut ? { ...z, statut } : null) : x)); };
+      const veille = suivrePage();
       lireControle(db, uid, { delaiMs: DELAI_REGLAGE_MS }).then((c) => {
         if (monte.current) { setReglage(c.config); setNoteLu(c.noteLe); }
         const note = c.noteLe === undefined ? profil.noteZoneLe : c.noteLe;
         if (!doitVerifier({ config: c.config, role: profil.role, item, noteLe: note })) return;
         if (monte.current) setZone({ ...z, statut: "verif" });
-        verifierPosition(() => zoneDe(reglageConnu(), item.lieu)).then((statut) => {
+        return verifierPosition(() => zoneDe(reglageConnu(), item.lieu), undefined, undefined,
+          { depuisMs: item.heureTelMs, masquee: veille.masquee }).then((statut) => {
           if (!controleActif(reglageConnu())) { majZone(null); return; }
           ajouterFileZone(sid, { ...z, statut, nature: item.nature, jour: item.jour, par: uid });
           envoyerZones(db, sid, uid);
           majZone(statut);
         });
-      });
+      }).finally(() => veille.arreter());
     }
     const lieu = champs.lieu ? ` (${libelleLieu({ ...champs, type: NATURES[nature].type, nature })})` : "";
     setInfo({ id: item.id, texte: finPause != null
