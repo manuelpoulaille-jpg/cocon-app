@@ -57,7 +57,7 @@ export function texteResultat(statut, lieu) {
   const depot = libelleDepot(lieu);
   switch (statut) {
     case "dans": return `📍 Au ${depot}`;
-    case "hors": return `📍 Hors de la zone du ${depot} : c'est signalé au bureau. Une erreur ? Préviens le bureau.`;
+    case "hors": return `📍 Hors de la zone du ${depot} : c'est signalé à la direction. Une erreur ? Préviens la direction.`;
     case "incertain": return "📍 Position imprécise : non vérifiée";
     case "refus": return "📍 Position refusée : non vérifiée";
     default: return "📍 Position indisponible";

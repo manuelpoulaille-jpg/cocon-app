@@ -193,7 +193,7 @@ describe("résultat d'un relevé", () => {
     expect(TEXTE_VERIFICATION).toBe("📍 Vérification de la position…");
     expect(texteResultat("dans", "depot-kerlys")).toBe("📍 Au Dépôt Kerlys");
     expect(texteResultat("dans", "depot-dillon3000")).toBe("📍 Au Dépôt Dillon 3000");
-    expect(texteResultat("hors", "depot-kerlys")).toBe("📍 Hors de la zone du Dépôt Kerlys : c'est signalé au bureau. Une erreur ? Préviens le bureau.");
+    expect(texteResultat("hors", "depot-kerlys")).toBe("📍 Hors de la zone du Dépôt Kerlys : c'est signalé à la direction. Une erreur ? Préviens la direction.");
     expect(texteResultat("incertain", "depot-kerlys")).toBe("📍 Position imprécise : non vérifiée");
     expect(texteResultat("refus", "depot-kerlys")).toBe("📍 Position refusée : non vérifiée");
     expect(texteResultat("indispo", "depot-kerlys")).toBe("📍 Position indisponible");

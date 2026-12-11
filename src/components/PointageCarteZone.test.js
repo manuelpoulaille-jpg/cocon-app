@@ -236,7 +236,7 @@ test("actif : le pointage part d'abord, puis un seul relevé ; « Au Dépôt Ker
   expect(pointages()).toHaveLength(4);
   expect(geo.appels).toHaveLength(2);
   await repondre(HORS);
-  expect(texte()).toContain("📍 Hors de la zone du Dépôt Dillon 3000 : c'est signalé au bureau. Une erreur ? Préviens le bureau.");
+  expect(texte()).toContain("📍 Hors de la zone du Dépôt Dillon 3000 : c'est signalé à la direction. Une erreur ? Préviens la direction.");
   expect(zones()[1].data).toEqual({ statut: "hors", lieu: "depot-dillon3000", nature: "fin", jour: J, par: "u-paul", creeLe: "serveur" });
   expect(texte()).toContain("Journée terminée à 16:00");
 });
