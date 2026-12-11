@@ -483,15 +483,19 @@ function Carte({ user, profil, sid, refreshTrigger = 0, bonsAujourdhui = 0 }) {
     // comme les autres si le réglage et la fiche relus demandent un relevé (sans réponse du serveur
     // dans les 3 s : les derniers connus, comme avant). App fermée avant la fin de la relecture :
     // aucun résultat, comme avant (rien n'est signalé à tort). L'écoute est retirée dans tous les cas.
+    // « Vérification de la position… » s'affiche dès l'appui si le dernier réglage connu et la note
+    // demandent un relevé (le technicien voit qu'il faut garder l'app ouverte pendant la relecture),
+    // et s'efface si la relecture dit non. Dernier réglage connu désactivé : rien ne s'affiche.
     setZone(null);
     if (technicien && finPause == null && candidatZone(item)) {
       const z = { id: item.id, lieu: item.lieu };
       const majZone = (statut) => { if (monte.current) setZone((x) => (x && x.id === z.id ? (statut ? { ...z, statut } : null) : x)); };
       const veille = suivrePage();
+      if (doitVerifier({ config: reglageConnu(), role: profil.role, item, noteLe })) setZone({ ...z, statut: "verif" });
       lireControle(db, uid, { delaiMs: DELAI_REGLAGE_MS }).then((c) => {
         if (monte.current) { setReglage(c.config); setNoteLu(c.noteLe); }
         const note = c.noteLe === undefined ? profil.noteZoneLe : c.noteLe;
-        if (!doitVerifier({ config: c.config, role: profil.role, item, noteLe: note })) return;
+        if (!doitVerifier({ config: c.config, role: profil.role, item, noteLe: note })) { majZone(null); return; }
         if (monte.current) setZone({ ...z, statut: "verif" });
         return verifierPosition(() => zoneDe(reglageConnu(), item.lieu), undefined, undefined,
           { depuisMs: item.heureTelMs, masquee: veille.masquee }).then((statut) => {

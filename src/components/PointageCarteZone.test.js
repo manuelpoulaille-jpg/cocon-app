@@ -626,3 +626,59 @@ test("cas nominal : relecture de 2 s, réponse 10 s plus tard : « Au Dépôt Ke
   expect(zones().map((z) => z.data.statut)).toEqual(["dans"]);
   expect(ecoutes()).toBe(0);
 });
+
+test("« Vérification de la position… » affichée dès l'appui, pendant la relecture du réglage (garder l'app ouverte)", async () => {
+  await monter();
+  const relacher = retenirRelecture();
+  await debutAu();
+  // la relecture n'a pas encore répondu : aucun relevé demandé, mais la ligne est déjà là
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).toContain("C'est noté : début de journée à 7:00 (Dépôt Kerlys).");
+  expect(texte()).toContain("📍 Vérification de la position…");
+  await avancer(2000);
+  await relacher();
+  expect(geo.appels).toHaveLength(1);
+  expect(texte()).toContain("📍 Vérification de la position…");
+  await repondre(DANS);
+  expect(texte()).toContain("📍 Au Dépôt Kerlys");
+  expect(zones().map((z) => z.data.statut)).toEqual(["dans"]);
+});
+
+test("ligne affichée dès l'appui puis effacée : contrôle désactivé entre-temps, appris par la relecture", async () => {
+  await monter();
+  const relacher = retenirRelecture();
+  mockEtat.reglage = { ...ACTIF, actif: false };
+  await debutAu();
+  expect(texte()).toContain("📍 Vérification de la position…");   // dernier réglage connu : actif
+  await relacher();
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).toContain("C'est noté : début de journée à 7:00 (Dépôt Kerlys).");
+  expect(texte()).not.toContain("📍");
+  expect(texte()).not.toContain(MENTION);
+  expect(zones()).toHaveLength(0);
+});
+
+test("ligne affichée dès l'appui puis effacée : note retirée par l'admin, apprise par la relecture", async () => {
+  await monter();
+  const relacher = retenirRelecture();
+  mockEtat.note = undefined;
+  await debutAu();
+  expect(texte()).toContain("📍 Vérification de la position…");   // dernière fiche connue : note remise
+  await relacher();
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).not.toContain("📍");
+  expect(zones()).toHaveLength(0);
+});
+
+test("dernier réglage connu désactivé : rien ne s'affiche à l'appui, ni pendant ni après la relecture", async () => {
+  await monter({}, { ...ACTIF, actif: false });
+  const relacher = retenirRelecture();
+  await debutAu();
+  expect(texte()).toContain("C'est noté : début de journée à 7:00 (Dépôt Kerlys).");
+  expect(texte()).not.toContain("📍");
+  await relacher();
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).not.toContain("📍");
+  expect(texte()).not.toContain(MENTION);
+  expect(zones()).toHaveLength(0);
+});
