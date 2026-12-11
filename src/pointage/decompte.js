@@ -15,6 +15,7 @@ import {
   estCopiePlanning, jourOuvre, jourValide, occupationDuJour, libelleDuJour, fractionDuJour, totauxAbsences, joursOuvresAbsence,
   etatAbsent, nombreCsv, libelleTotaux, libelleJoursOuvres, NATURES_ABSENCE,
 } from "./absences";
+import { aVerifierZones } from "./zone";
 
 export const SALARIE_OK = /^[A-Za-z0-9_-]{1,40}$/;
 export const CONTRAT_DEFAUT_H = 35;
@@ -45,6 +46,8 @@ export function listeSalaries(users) {
       mineur: u.mineur === true,
       role: String(u.role || ""),
       dateSortie: jourValide(u.dateSortie) ? u.dateSortie : null,
+      // Contrôle de zone : date de remise de la note d'information (10/12/2026)
+      noteZoneLe: jourValide(u.noteZoneLe) ? u.noteZoneLe : null,
       valide: typeof u.salarie === "string" && SALARIE_OK.test(u.salarie),
     }))
     .sort((a, b) => a.prenom.localeCompare(b.prenom, "fr") || a.sid.localeCompare(b.sid));
@@ -382,9 +385,12 @@ function aVerifierJour(d, auj, premierJour = null, dateSortie = null) {
 //                  ne sont pas du temps de travail : les heures et le seuil du contrat ne changent
 //                  pas. Deux exceptions, indicatives : elles sont neutres dans la moyenne sur 12
 //                  semaines, et des congés payés signalent des heures sup possibles (supConges).
+//   zones        : résultats du contrôle de zone du salarié (10/12/2026), pour « À vérifier »
+//                  seulement (hors zone ; position non vérifiée 3 fois ou plus dans le mois)
 export function decompteMois({
   docs, mois, maintenantMs = null, mineur = false, heuresHebdo = CONTRAT_DEFAUT_H, bons = [], indispos = [],
   prenom = "", uid = "", equipe = false, historiqueDu = null, premierJour = null, dateSortie = null, absences = [],
+  zones = [],
 }) {
   const analyse = analyser(docs, { maintenantMs, mineur });
   const { premier, dernier, du, au } = plageMois(mois);
@@ -453,7 +459,8 @@ export function decompteMois({
       supConges: conges > 0 && minutes + conges * contrat / 5 > contrat,
     });
   }
-  const ordre = ["lieu", "anomalie", "retard", "oubli", "absence", "alerte", "planning", "manque", "bons"];
+  aVerifier.push(...aVerifierZones(zones, { premier, dernier, auj, pointages: analyse.pointages }));
+  const ordre = ["lieu", "zone", "anomalie", "retard", "oubli", "absence", "alerte", "planning", "manque", "bons"];
   aVerifier.sort((a, b) => a.jour.localeCompare(b.jour) || ordre.indexOf(a.code) - ordre.indexOf(b.code));
 
   const joursMois = semaines.flatMap((s) => s.jours).filter((j) => j.dansMois);
