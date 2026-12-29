@@ -30,6 +30,7 @@ test("bon de commande : totaux au centime, numéros, contrôles", () => {
   expect(erreurCommande({ ...c, lignes: [{ nom: "G", quantite: 6, prixHT: NaN }] }, false)).toMatch(/prix à corriger/);
   expect(erreurCommande({ ...c, lignes: [{ nom: "G", quantite: 6, prixHT: "950" }] }, true)).toMatch(/prix à corriger/);
   expect(erreurCommande({ ...c, lignes: [null] }, true)).toMatch(/illisible/);
+  expect(erreurCommande({ ...c, livraisonPrevue: "0027-02-05" }, false)).toMatch(/année en entier/);
 });
 
 test("dernier prix : chez le même fournisseur d'abord, puis le plus récent", () => {

@@ -14,6 +14,7 @@ export const faux = {
   derniersRefus: [],
   expressions: 0,         // plus gros calcul demandé aux règles pour une seule écriture
   rejouer: 0,             // nombre de transactions écrites dont la réponse se perd : Firestore les rejoue
+  perdre: 0,              // nombre d'écritures acceptées dont la réponse n'arrive jamais : erreur « unavailable »
   horsLigne: false,       // vrai : les listes arrivent vides du cache, sans réponse du serveur
 };
 const abonnes = new Set();
@@ -31,7 +32,7 @@ export const serverTimestamp = () => SERVEUR;
 
 export function reinitialiser(uid = null, docs = {}) {
   faux.docs = new Map(Object.entries(docs));
-  faux.uid = uid; faux.coupure = null; faux.ecritures = 0; faux.derniersRefus = []; faux.expressions = 0; faux.horsLigne = false; faux.rejouer = 0;
+  faux.uid = uid; faux.coupure = null; faux.ecritures = 0; faux.derniersRefus = []; faux.expressions = 0; faux.horsLigne = false; faux.rejouer = 0; faux.perdre = 0;
   abonnes.clear();
 }
 export const lireTout = (coll) => [...faux.docs].filter(([c]) => c.startsWith(`${coll}/`)).map(([c, d]) => ({ id: c.slice(coll.length + 1), ...d }));
@@ -157,6 +158,7 @@ export async function runTransaction(_db, fn) {
   });
   if (l.length) {
     valider(l);
+    if (faux.perdre > 0) { faux.perdre -= 1; throw Object.assign(new Error("réponse perdue"), { code: "unavailable" }); }
     if (faux.rejouer > 0) { faux.rejouer -= 1; return runTransaction(_db, fn); }
   }
   return r;

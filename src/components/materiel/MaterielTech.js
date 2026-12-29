@@ -1,15 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "../../firebase";
 import { ajouterJours, enMs, libelleJourLong } from "../../pointage/tempsMq";
 import {
-  annulerDemande, confirmerSortie, envoyerDemande, messageErreur, suivreArticles, suivreMesDemandes, suivreSortiesDuJour, suivreSortiesOuvertes,
+  annulerDemande, confirmerSortie, envoyerDemande, suivreArticles, suivreMesDemandes, suivreSortiesDuJour, suivreSortiesOuvertes,
 } from "../../materiel/donnees";
 import {
   NOM_MAX, TECHNICIENS, TEXTE_MAX, arrondi, chantiersDe, estEntamee, etatDemande, fmtJour, fmtMoment, fmtQte, fmtNombre, libelleChantier,
   lireQuantite, norm, prenomDe, remisDe,
 } from "../../materiel/logique";
-import { Badge, Bouton, Champ, Chargement, ChoixArticle, Lien, Message, Panneau, Style, useAction, useAujourdhui, useSuivi } from "./ui";
+import { Badge, Bouton, Champ, Chargement, ChoixArticle, Lien, Message, Panne, Panneau, Style, useAction, useAujourdhui, useSuivi } from "./ui";
 
 // Onglet « Matériel » du technicien : ce qu'il reçoit aujourd'hui, ses demandes, une nouvelle demande.
 // Ni prix ni quantité en stock ici.
@@ -35,7 +35,15 @@ function Espace({ qui, technicien }) {
   const miennes = ouvertes.docs.filter((s) => s.technicien === technicien && s.statut === "preparee").sort((a, b) => a.jour.localeCompare(b.jour));
   const recues = duJour.docs.filter((s) => s.technicien === technicien && ["remise", "rendue"].includes(s.statut));
 
-  if (erreur) return <div className="mat"><Style /><Message message={{ texte: messageErreur(erreur), erreur: true }} /></div>;
+  // « C'est enregistré. » s'efface seul : l'écran reste ouvert d'un jour à l'autre, il ne doit pas rester
+  // au-dessus de la fiche suivante
+  useEffect(() => {
+    if (!action.message || action.message.erreur) return undefined;
+    const minuterie = setTimeout(action.effacer, 8000);
+    return () => clearTimeout(minuterie);
+  }, [action.message]);
+
+  if (erreur) return <Panne erreur={erreur} />;
   if (formulaire) {
     return (
       <div className="mat"><Style />
@@ -60,7 +68,7 @@ function Espace({ qui, technicien }) {
           {s.lignes.map((l) => <Ligne key={l.id} nom={l.nom} droite={fmtQte(l.quantite, l.unite)} />)}
         </Panneau>
       ))}
-      <Panneau titre="Mes demandes" corps={false} droite={<Bouton onClick={() => { action.effacer(); setFormulaire(true); }}>+ Demander</Bouton>}>
+      <Panneau titre="Mes demandes" corps={false} droite={<Bouton disabled={!articles.pret} onClick={() => { action.effacer(); setFormulaire(true); }}>+ Demander</Bouton>}>
         {!demandes.pret ? <Chargement /> : !liste.length && <div className="mat-vide">Aucune demande pour le moment.</div>}
         {liste.map((d) => <Demande key={d.id} d={d} qui={qui} />)}
       </Panneau>
@@ -109,7 +117,7 @@ function Recevoir({ sortie, qui, onFini }) {
   const valeur = (l) => quantites[l.id] ?? (reprise ? "" : fmtNombre(l.quantite));
   const tout = () => Object.fromEntries(aFaire.map((l) => [l.id, l.quantite]));
   const confirmer = async (recus, texte) => {
-    setCommence(true);
+    if (!reprise) setCommence(true);   // reprise : la saisie reste ouverte jusqu'au bout
     if (await action.faire(() => confirmerSortie(db, qui, sortie, recus, texte))) onFini();
   };
   const partiel = () => {
@@ -161,6 +169,7 @@ function Demander({ qui, technicien, articles, aujourdhui, action, onFini }) {
   const [chantier, setChantier] = useState("");
   const [remarque, setRemarque] = useState("");
   const [bons, setBons] = useState([]);
+  const essai = useRef({});
   // Chantiers des prochaines semaines : facultatif, la demande part aussi sans eux
   useEffect(() => {
     getDocs(query(collection(db, "bons"), where("datePrevue", ">=", ajouterJours(aujourdhui, -15))))
@@ -186,7 +195,7 @@ function Demander({ qui, technicien, articles, aujourdhui, action, onFini }) {
     if (!jour || jour < aujourdhui) return action.alerter("Choisis un jour à partir d'aujourd'hui.");
     const ok = await action.faire(() => envoyerDemande(db, qui, {
       technicien, lignes: pretes, jour, chantier: chantiers.includes(chantier) ? chantier : "", remarque,
-    }), pretes.length > 1 ? "Demandes envoyées." : "Demande envoyée.");
+    }, essai.current), pretes.length > 1 ? "Demandes envoyées." : "Demande envoyée.");
     if (ok) onFini();
     return ok;
   };

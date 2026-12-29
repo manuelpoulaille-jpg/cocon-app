@@ -1,12 +1,12 @@
 import React, { useState } from "react";
 import { db } from "../../firebase";
 import { jourMq } from "../../pointage/tempsMq";
-import { messageErreur, renvoyerCommande, suivreArticles, suivreCommandes, suivreDemandesOuvertes, suivreSortiesOuvertes, validerCommande } from "../../materiel/donnees";
+import { renvoyerCommande, suivreArticles, suivreCommandes, suivreDemandesOuvertes, suivreSortiesOuvertes, validerCommande } from "../../materiel/donnees";
 import {
   BUREAU, TEXTE_MAX, aCommander, demandeArrivee, disponible, equipementsDehors, fmtJour, fmtPrix, fmtQte, quantitesCommandees, quantitesPreparees,
   retoursEnRetard, sousSeuil, totalCommande,
 } from "../../materiel/logique";
-import { Badge, Bouton, Champ, Chargement, Fenetre, Message, Panneau, Style, useAction, useAujourdhui, useSuivi } from "./ui";
+import { Badge, Bouton, Champ, Chargement, Fenetre, Message, Panne, Panneau, Style, useAction, useAujourdhui, useSuivi } from "./ui";
 import Demandes from "./Demandes";
 import Commandes from "./Commandes";
 import Sorties from "./Sorties";
@@ -26,11 +26,14 @@ export default function MaterielEspace({ user, profil, admin = false }) {
   const articles = useSuivi(suivreArticles(db));
   const demandes = useSuivi(suivreDemandesOuvertes(db));
   const sorties = useSuivi(suivreSortiesOuvertes(db));
-  const commandes = useSuivi(suivreCommandes(db, annee), annee);
+  // Le suivi part de l'année d'ouverture et comprend déjà les bons de la suivante : le relancer à minuit le
+  // 31 décembre effacerait un bon en cours de saisie
+  const [depart] = useState(annee);
+  const commandes = useSuivi(suivreCommandes(db, depart));
   const action = useAction();
 
   const erreur = articles.erreur || demandes.erreur || sorties.erreur || commandes.erreur;
-  if (erreur) return <div className="mat"><Style /><Message message={{ texte: messageErreur(erreur), erreur: true }} /></div>;
+  if (erreur) return <Panne erreur={erreur} />;
   if (![articles, demandes, sorties, commandes].every((x) => x.pret)) return <div className="mat"><Style /><Chargement /></div>;
 
   const preparees = quantitesPreparees(sorties.docs);
@@ -43,7 +46,7 @@ export default function MaterielEspace({ user, profil, admin = false }) {
   const ctx = {
     qui, admin, action, aujourdhui, annee, aTraiter, quantites,
     articles: articles.docs, demandes: demandes.docs, sorties: sorties.docs, commandes: commandes.docs,
-    preparees, bonModifie,
+    preparees, bonModifie, bonEnSaisie: bonModifie ? bon.ouvert : null,
     ouvrirBon: (id) => { ouvrirBon(id); setOnglet("commandes"); },
     ouvrirJour: (j) => { setJour(j === aujourdhui ? null : j); setOnglet("sorties"); },
   };
@@ -64,7 +67,7 @@ export default function MaterielEspace({ user, profil, admin = false }) {
             onClick={() => aller(k)}>{label}</button>
         ))}
       </div>
-      {!(onglet === "commandes" && bon.ouvert) && <Message message={action.message} />}
+      {onglet !== "accueil" && !(onglet === "commandes" && bon.ouvert) && <Message message={action.message} />}
       {onglet === "accueil" && <Accueil ctx={ctx} aller={aller} />}
       {onglet === "demandes" && <Demandes ctx={ctx} />}
       {/* Gardé en place sous les autres onglets : un bon en cours de saisie n'est pas perdu */}
@@ -82,9 +85,18 @@ function Accueil({ ctx, aller }) {
   const { commandes, articles, sorties, aTraiter, aujourdhui, quantites, action, qui, ouvrirBon, ouvrirJour } = ctx;
   const [renvoi, setRenvoi] = useState(null);
   const [texte, setTexte] = useState("");
+  const [agi, setAgi] = useState(null);   // dernier bon touché : son erreur s'affiche au-dessus de ses boutons
   const aValider = commandes.filter((c) => c.statut === "a-valider");
   const dehors = equipementsDehors(sorties, aujourdhui);
   const enRetard = retoursEnRetard(sorties, aujourdhui);
+  const surPlace = (c) => agi === c.id && action.message?.erreur;
+  // Valider ou renvoyer porterait sur l'ancienne version, et la saisie en cours serait perdue
+  const enSaisie = (c) => {
+    setAgi(c.id);
+    if (ctx.bonEnSaisie !== c.id) return false;
+    action.alerter("Ce bon a des changements pas enregistrés : ouvre-le avec « Modifier » pour les enregistrer ou les abandonner.");
+    return true;
+  };
   const kpis = [
     ["Commande à valider", aValider.length, () => aller("commandes")],
     ["Articles sous le seuil", articles.filter(sousSeuil).length, () => aller("stock")],
@@ -93,6 +105,7 @@ function Accueil({ ctx, aller }) {
   ];
   return (
     <>
+      {!aValider.some(surPlace) && <Message message={action.message} />}
       <div className="mat-kpis">{kpis.map(([label, n, fn]) => <button key={label} type="button" className="mat-kpi" onClick={fn}>{label}<b>{n}</b></button>)}</div>
       {!aValider.length && <Panneau>Aucune commande à valider.</Panneau>}
       {aValider.map((c) => (
@@ -100,10 +113,11 @@ function Accueil({ ctx, aller }) {
           <p style={{ margin: "0 0 8px" }}>{c.fournisseur}{c.creeNom ? `, préparé par ${c.creeNom}` : ""}{c.envoyeeLe ? ` le ${fmtJour(jourMq(c.envoyeeLe))}` : ""}</p>
           {c.lignes.map((l) => <div key={l.id} style={{ padding: "3px 0" }}>{l.nom}, {fmtQte(l.quantite, l.unite)}</div>)}
           <p style={{ fontSize: 18, fontWeight: 700, margin: "10px 0 0" }}>{fmtPrix(totalCommande(c))} HT</p>
+          {surPlace(c) && !renvoi && <Message message={action.message} />}
           <div className="mat-actions">
-            <Bouton disabled={action.occupe} onClick={() => action.faire(() => validerCommande(db, qui, c), `${c.id} est validé. ${BUREAU} peut l'envoyer au fournisseur.`)}>Valider la commande</Bouton>
+            <Bouton disabled={action.occupe} onClick={() => enSaisie(c) || action.faire(() => validerCommande(db, qui, c), `${c.id} est validé. ${BUREAU} peut l'envoyer au fournisseur.`)}>Valider la commande</Bouton>
             <Bouton genre="clair" onClick={() => ouvrirBon(c.id)}>Modifier</Bouton>
-            <Bouton genre="rouge" onClick={() => { action.effacer(); setTexte(""); setRenvoi(c); }}>Renvoyer à {BUREAU}</Bouton>
+            <Bouton genre="rouge" onClick={() => { if (enSaisie(c)) return; action.effacer(); setTexte(""); setRenvoi(c); }}>Renvoyer à {BUREAU}</Bouton>
           </div>
         </Panneau>
       ))}

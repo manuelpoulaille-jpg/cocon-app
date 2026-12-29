@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { db } from "../../firebase";
 import { enMs, jourMq } from "../../pointage/tempsMq";
-import { Refus, creerArticle, enregistrerCommande, enregistrerSortie, refuserDemande, remettreATraiter } from "../../materiel/donnees";
+import { LOT, Refus, creerArticle, enregistrerCommande, enregistrerSortie, refuserDemande, remettreATraiter } from "../../materiel/donnees";
 import {
   CONSOMMABLE, TEXTE_MAX, accord, arrondi, articleDemande, derniereLigne, disponible, estEntamee, etatDemande, fmtJour, fmtMoment, fmtNombre,
   fmtQte, idLigne, lireQuantite, norm,
@@ -86,7 +86,8 @@ function Traiter({ type, d, ctx, onFermer }) {
   const [quantite, setQuantite] = useState(fmtNombre(d.quantite));
   const [jour, setJour] = useState(d.jour < aujourdhui ? aujourdhui : d.jour);
   const brouillons = commandes.filter((c) => c.statut === "brouillon").sort((x, y) => y.id.localeCompare(x.id));
-  const [bon, setBon] = useState(brouillons[0]?.id || "");
+  const [choix, setBon] = useState(brouillons[0]?.id || "");
+  const bon = brouillons.some((c) => c.id === choix) ? choix : "";   // parti à la validation entre-temps : nouveau bon
   const [fournisseur, setFournisseur] = useState("");
   const local = useAction();
   const a = articles.find((x) => x.id === article);
@@ -121,7 +122,8 @@ function Traiter({ type, d, ctx, onFermer }) {
         const c = commandes.find((x) => x.id === bon) || null;
         const base = c || { fournisseur, livraisonPrevue: "", port: 0, lignes: [] };
         const pour = `Demande de ${d.technicien}`;
-        const i = base.lignes.findIndex((l) => l.article === art.id);
+        // Une ligne se retire d'un bloc : pas plus de demandes dessus que ce qui s'enregistre en une fois
+        const i = base.lignes.findIndex((l) => l.article === art.id && l.demandes.length < LOT);
         const connue = derniereLigne(commandes, art.id, base.fournisseur);
         const lignes = i >= 0
           ? base.lignes.map((l, k) => (k === i ? { ...l, quantite: arrondi(l.quantite + q), demandes: [...l.demandes, d.id], pour: l.pour.includes(pour) ? l.pour : [l.pour, pour].filter(Boolean).join(", ") } : l))

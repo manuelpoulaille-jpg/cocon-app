@@ -426,7 +426,15 @@ test("technicien : rien reçu, reçu en partie, confirmation coupée et applicat
   await cliquer("Confirmer ce que j'ai reçu");
   expect(texte()).toContain("Masques : quantité à corriger");
   await remplir('[aria-label="Reçu : Masques"]', "0");
+  // Deuxième coupure : la saisie reste, « J'ai tout reçu » ne revient pas
+  panneApres(0);
+  await remplir(champ("Ce qui manque"), "Pas de masques");
   await cliquer("Confirmer ce que j'ai reçu");
+  faux.coupure = null;
+  expect(boutons("J'ai tout reçu")).toHaveLength(0);
+  expect(zone.querySelector('[aria-label="Reçu : Masques"]').value).toBe("0");
+  await cliquer("Confirmer ce que j'ai reçu");
+  expect(lireTout("materielSorties")[0].manque).toBe("Pas de masques");
   expect([stock(a), stock(b)]).toEqual([8, 9]);
   expect(texte()).toMatch(/GantsRemise1 sur 5, reçue le .*Il en manquait 4 : refais une demande/);
 
@@ -498,4 +506,178 @@ test("demandes : article retiré à rechoisir, stock libre expliqué, quantité 
   expect(texte()).toContain("Stock libre : 4.");
   await remplir(champ("Quantité"), "4");
   expect(texte()).toContain("Georges devra refaire une demande pour le reste");
+});
+
+// ── Seconde relecture ─────────────────────────────────────────────────────────
+test("deux écrans traitent la même demande : comptée une fois, et l'autre le dit", async () => {
+  const [a, b] = [await article("Gants", 0), await article("Masques", 20)];
+  const [da, dm] = [await demander("u-d", a, 5), await demander("u-d", b, 5)];
+  faux.uid = "u-e";
+  const id = await enregistrerCommande(db, E, null, { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [] }, { annee });
+  const s = await preparer("Dimitri", [ligneDe("l1", b, 1)]);
+  await ouvrir("u-e");
+  await cliquer("Ajouter à une commande");
+  await ailleurs("u-m", () => enregistrerCommande(db, M, lire("materielCommandes", id), { ...lire("materielCommandes", id), lignes: [ligneBon("l1", a, 5, [da])] }));
+  await cliquer("Ajouter au bon");
+  expect(zone.querySelector(".mat-fenetre").textContent).toContain("y est déjà");
+  expect(lireUn("materielCommandes", id).lignes).toMatchObject([{ quantite: 5, demandes: [da] }]);
+  await cliquer("Fermer");
+  await cliquer("Préparer la sortie");
+  await ailleurs("u-m", () => { const f = lire("materielSorties", s); return enregistrerSortie(db, M, f, { ...f, lignes: [...f.lignes, ligneDe("l2", b, 5, { demande: dm })] }); });
+  await cliquer("Préparer la sortie", boutons("Préparer la sortie").length - 1);
+  expect(zone.querySelector(".mat-fenetre").textContent).toContain("y est déjà");
+  expect(lireUn("materielSorties", s).lignes).toHaveLength(2);
+});
+
+test("le brouillon choisi part à la validation pendant l'ajout : un nouveau bon est proposé", async () => {
+  const a = await article("Gants", 0);
+  await demander("u-d", a, 5);
+  faux.uid = "u-e";
+  const id = await enregistrerCommande(db, E, null, { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBon("l1", a, 1)] }, { annee });
+  await ouvrir("u-e");
+  await cliquer("Ajouter à une commande");
+  await ailleurs("u-m", () => { const c = lire("materielCommandes", id); return enregistrerCommande(db, M, c, c, { envoyer: true }); });
+  expect(champ("Fournisseur")).toBeTruthy();
+  await cliquer("Ajouter au bon");
+  expect(texte()).toContain("Écris le nom du fournisseur.");
+  expect(lireUn("materielCommandes", id)).toMatchObject({ statut: "a-valider", lignes: [{ quantite: 1 }] });
+});
+
+test("bon en cours de saisie : la vue d'ensemble ne valide pas l'ancienne version", async () => {
+  const a = await article("Gants", 0);
+  const id = await bon([ligneBon("l1", a, 6)], "a-valider");
+  await ouvrir("u-m");
+  await cliquer("Modifier");
+  await remplir('[aria-label="Quantité Gants"]', "3");
+  await cliquer("Vue d'ensemble");
+  await cliquer("Valider la commande");
+  expect(texte()).toContain("des changements pas enregistrés");
+  await cliquer("Renvoyer à Emilie");
+  expect(zone.querySelector(".mat-fenetre")).toBeNull();
+  expect(lireUn("materielCommandes", id).statut).toBe("a-valider");
+  await cliquer("Modifier");
+  expect(zone.querySelector('[aria-label="Quantité Gants"]').value).toBe("3");
+  await cliquer("Enregistrer les modifications");
+  await cliquer("Valider la commande");
+  expect(lireUn("materielCommandes", id)).toMatchObject({ statut: "validee", lignes: [{ quantite: 3 }] });
+});
+
+test("vue d'ensemble : l'échec s'affiche au-dessus des boutons du bon touché", async () => {
+  const a = await article("Gants", 0);
+  await bon([ligneBon("l1", a, 1)], "a-valider");
+  await bon([ligneBon("l1", a, 2)], "a-valider");
+  await ouvrir("u-m");
+  panneApres(0);
+  await cliquer("Valider la commande", 1);
+  faux.coupure = null;
+  const messages = [...zone.querySelectorAll(".mat-msg")];
+  expect(messages).toHaveLength(1);
+  expect(messages[0].closest(".mat-panneau").textContent).toContain(boutons("Valider la commande")[1].closest(".mat-panneau").querySelector(".mat-titre").textContent);
+});
+
+test("tapé pendant l'enregistrement, ou pendant qu'un autre écran envoie le bon : rien ne disparaît", async () => {
+  const a = await article("Gants", 0);
+  faux.uid = "u-e";
+  const id = await enregistrerCommande(db, E, null, { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBon("l1", a, 6)] }, { annee });
+  await ouvrir("u-e");
+  await cliquer("Bons de commande");
+  await cliquer("Ouvrir");
+  await remplir('[aria-label="Quantité Gants"]', "7");
+  // La nouvelle version n'arrive qu'après une frappe de plus
+  await act(async () => { boutons("Enregistrer le brouillon")[0].click(); });
+  const q = () => zone.querySelector('[aria-label="Quantité Gants"]');
+  await attendre();
+  await remplir('[aria-label="Prix HT Gants"]', "4");
+  expect(texte()).not.toContain("autre écran");
+  await cliquer("Enregistrer le brouillon");
+  expect(lireUn("materielCommandes", id).lignes[0]).toMatchObject({ quantite: 7, prixHT: 4 });
+  await remplir(q(), "8");
+  await ailleurs("u-m", () => { const c = lire("materielCommandes", id); return enregistrerCommande(db, M, c, c, { envoyer: true }); });
+  expect(q().value).toBe("8");
+  expect(texte()).toContain("vient de changer sur un autre écran");
+  await cliquer("Afficher la nouvelle version");
+  expect(q()).toBeNull();
+  expect(boutons("Reprendre pour modifier")).toHaveLength(1);
+});
+
+test("unité changée pendant la saisie d'un bon : le bon suit, la livraison passe", async () => {
+  const a = await article("Gants", 0, { unite: "paire" });
+  await ouvrir("u-e");
+  await cliquer("Bons de commande");
+  await cliquer("+ Nouveau bon");
+  await remplir(champ("Fournisseur"), "F");
+  await remplir('[aria-label="Ajouter une ligne"]', a);
+  await remplir('[aria-label="Prix HT Gants"]', "2");
+  const { modifierArticle } = require("../../materiel/donnees");
+  await ailleurs("u-m", () => modifierArticle(db, lire("materielArticles", a), { unite: "boîte" }));
+  await remplir(champ("Livraison souhaitée"), "0027-02-05");
+  await cliquer("Envoyer à Manuel pour validation");
+  expect(texte()).toContain("écris l'année en entier");
+  await remplir(champ("Livraison souhaitée"), ajouterJours(J, 9));
+  await cliquer("Envoyer à Manuel pour validation");
+  const id = lireTout("materielCommandes")[0].id;
+  expect(lireUn("materielCommandes", id).lignes[0].unite).toBe("boîte");
+  await ailleurs("u-m", () => validerCommande(db, M, lire("materielCommandes", id)));
+  await remplir(champ("Livraison prévue le"), "0027-02-05");
+  await cliquer("La commande est passée");
+  expect(texte()).toContain("écris l'année en entier");
+  await remplir(champ("Livraison prévue le"), ajouterJours(J, 9));
+  await cliquer("La commande est passée");
+  await cliquer("Noter la livraison");
+  await cliquer("Enregistrer la livraison");
+  expect(stock(a)).toBe(1);
+});
+
+test("réponse perdue à l'écran : le deuxième appui ne crée rien en double", async () => {
+  await article("Gants", 5);
+  await ouvrir("u-d");
+  await cliquer("+ Demander");
+  await remplir('[aria-label="Article"]', lireTout("materielArticles")[0].id);
+  faux.perdre = 1;
+  await cliquer("Envoyer la demande");
+  expect(texte()).toContain("Pas de réseau");
+  await cliquer("Envoyer la demande");
+  expect(texte()).toContain("Demande envoyée.");
+  expect(lireTout("materielDemandes")).toHaveLength(1);
+  await ouvrir("u-e");
+  await cliquer("Bons de commande");
+  await cliquer("+ Nouveau bon");
+  await remplir(champ("Fournisseur"), "F");
+  faux.perdre = 1;
+  await cliquer("Enregistrer le brouillon");
+  await cliquer("Enregistrer le brouillon");
+  expect(texte()).toContain("Brouillon enregistré.");
+  expect(lireTout("materielCommandes")).toHaveLength(1);
+});
+
+test("« C'est enregistré. » s'efface seul, et la nuit du 31 décembre garde un bon en cours de saisie", async () => {
+  const a = await article("Gants", 5);
+  await preparer("Dimitri", [ligneDe("l1", a, 1)]);
+  await ouvrir("u-d");
+  jest.useFakeTimers({ doNotFake: ["queueMicrotask", "Date", "performance"] });
+  try {
+    await cliquer("J'ai tout reçu");
+    expect(texte()).toContain("C'est enregistré.");
+    await act(async () => { jest.advanceTimersByTime(9000); });
+    expect(texte()).not.toContain("C'est enregistré.");
+  } finally { jest.useRealTimers(); }
+  const horloge = jest.spyOn(Date, "now").mockReturnValue(Date.parse(`${annee}-12-31T20:00:00Z`));
+  await ouvrir("u-e");
+  await cliquer("Bons de commande");
+  await cliquer("+ Nouveau bon");
+  await remplir(champ("Fournisseur"), "Fournisseur du 31");
+  horloge.mockReturnValue(Date.parse(`${annee + 1}-01-01T12:00:00Z`));
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  await attendre();
+  expect(champ("Fournisseur").value).toBe("Fournisseur du 31");
+  await cliquer("Enregistrer le brouillon");
+  expect(lireTout("materielCommandes")[0].id).toBe(`BC-${annee + 1}-001`);
+  expect(texte()).toContain(`Bon de commande BC-${annee + 1}-001`);
+});
+
+test("droits pas encore publiés : l'écran propose de recharger", async () => {
+  faux.docs.delete("users/u-e");
+  await ouvrir("u-e");
+  expect(texte()).toContain("Refusé par la base");
+  expect(boutons("Recharger l'application")).toHaveLength(1);
 });

@@ -155,8 +155,11 @@ export function derniereLigne(commandes, article, fournisseur) {
     .sort((a, b) => Number(b.meme) - Number(a.meme) || b.id.localeCompare(a.id));
   return lignes[0] || null;
 }
+// Le clavier de Chrome accepte « 05/02/27 » et en fait l'an 27
+export const erreurDate = (jour) => (jour && !/^20\d{2}-/.test(jour) ? "Date de livraison à corriger : écris l'année en entier, par exemple 2027." : "");
 // Ce qui empêche d'enregistrer (envoi = false) ou d'envoyer à la validation (envoi = true)
 export function erreurCommande(c, envoi) {
+  if (erreurDate(c.livraisonPrevue)) return erreurDate(c.livraisonPrevue);
   if (!(c.fournisseur || "").trim()) return "Écris le nom du fournisseur.";
   const lignes = c.lignes || [];
   if (envoi && !lignes.length) return "Ajoute au moins un article.";

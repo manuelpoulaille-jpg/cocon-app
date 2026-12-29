@@ -7,6 +7,7 @@ import { jourMq } from "../../pointage/tempsMq";
 const CSS = `
 .mat{padding:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1a1a1a;font-size:13px}
 .mat *{box-sizing:border-box}
+.mat fieldset{border:0;margin:0;padding:0;min-width:0}
 .mat-onglets{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
 .mat-onglet{padding:8px 14px;border-radius:8px;border:0.5px solid #d8d4cd;background:white;color:#555;font-size:12px;cursor:pointer}
 .mat-onglet.actif{background:#35B499;border-color:#35B499;color:white;font-weight:600}
@@ -85,6 +86,11 @@ export function Fenetre({ titre, onFermer, fermer = "Fermer", children }) {
 }
 
 export const Chargement = () => <div className="mat-vide">Chargement… Si ça dure, vérifie le réseau.</div>;
+
+// Lecture refusée ou impossible. Firestore ne la relance pas de lui-même.
+export const Panne = ({ erreur }) => (
+  <div className="mat"><Style /><Message message={{ texte: messageErreur(erreur), erreur: true }} /><Lien onClick={() => window.location.reload()}>Recharger l'application</Lien></div>
+);
 
 // Si l'écran Matériel plante, seul cet onglet affiche un message : le reste de l'application continue
 export class Garde extends React.Component {

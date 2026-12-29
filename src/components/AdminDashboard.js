@@ -151,6 +151,7 @@ const fmtDate=(str)=>str?new Date(str+"T00:00:00").toLocaleDateString("fr-FR",{w
 export default function AdminDashboard({ user, onLogout, profil = null }) {
   const [bons,setBons]=useState([]);
   const [view,setView]=useState("dashboard");
+  const [materielVu,setMaterielVu]=useState(false);   // Matériel déjà ouvert une fois : gardé en place, un bon en cours de saisie n'est pas perdu
   const [selected,setSelected]=useState(null);
   const [search,setSearch]=useState("");
   const [filter,setFilter]=useState("");
@@ -417,14 +418,14 @@ export default function AdminDashboard({ user, onLogout, profil = null }) {
 
   const isInterventionView=["list","new","detail"].includes(view);
 
-  const navigate=(v)=>{ setView(v); setSidebarOpen(false); };
+  const navigate=(v)=>{ setView(v); setSidebarOpen(false); if(v==="materiel") setMaterielVu(true); };
 
   const renderContent=()=>{
     if(view==="contrats") return <div style={{flex:1,overflow:"auto"}}><ContratModule/></div>;
     if(view==="carburant") return <div style={{flex:1,overflow:"auto"}}><CarburantModule user={user}/></div>;
     if(view==="taches") return <div style={{flex:1,overflow:"auto"}}><TachesModule/></div>;
     if(view==="planning") return <div style={{flex:1,overflow:"auto"}}><PlanningDashboard user={user} isAdmin={true}/></div>;
-    if(view==="materiel") return <div style={{flex:1,overflow:"auto"}}><GardePointage key="materiel"><Suspense fallback={<div className="ca-empty">Chargement…</div>}><MaterielEspace user={user} profil={profil} admin/></Suspense></GardePointage></div>;
+    if(view==="materiel") return null;   // affiché plus bas
     if(view==="pointage") return <div style={{flex:1,overflow:"auto"}}><GardePointage key="pointage"><Suspense fallback={<div className="ca-empty">Chargement…</div>}><PointageAdmin user={user}/></Suspense></GardePointage></div>;
     if(view==="devis") return <div style={{flex:1,overflow:"auto"}}><DevisModule onPlanifier={()=>{fetchBons();fetchDevisHome();flashMsg("✅ Bon d'intervention créé depuis le devis !");}}/></div>;
 
@@ -833,6 +834,7 @@ export default function AdminDashboard({ user, onLogout, profil = null }) {
         </div>
         {msg&&<div className="ca-msg">{msg}</div>}
         {renderContent()}
+        {materielVu&&<div style={{flex:1,overflow:"auto",display:view==="materiel"?"block":"none"}}><GardePointage key="materiel"><Suspense fallback={<div className="ca-empty">Chargement…</div>}><MaterielEspace user={user} profil={profil} admin/></Suspense></GardePointage></div>}
       </div>
     </div>
   );

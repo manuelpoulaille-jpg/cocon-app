@@ -1,11 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { db } from "../../firebase";
 import { jourMq } from "../../pointage/tempsMq";
 import {
   annulerCommande, cloturerCommande, enregistrerCommande, noterCommandee, noterLivraison, renvoyerCommande, reprendreCommande, validerCommande,
 } from "../../materiel/donnees";
 import {
-  BUREAU, DIRECTION, ETATS_COMMANDE, LIGNES_MAX, TEXTE_MAX, aCommander, arrondi, derniereLigne, erreurCommande, fmtJour, fmtMoment, fmtNombre, fmtPrix, fmtQte,
+  BUREAU, DIRECTION, ETATS_COMMANDE, LIGNES_MAX, TEXTE_MAX, aCommander, arrondi, derniereLigne, erreurCommande, erreurDate, fmtJour, fmtMoment, fmtNombre, fmtPrix, fmtQte,
   idLigne, lirePrix, lireQuantite, nombre, recuDe, resteARecevoir, totalCommande, totalLigne,
 } from "../../materiel/logique";
 import { Badge, Bouton, Champ, ChoixArticle, Fenetre, Lien, Message, Panneau, Table, useAction } from "./ui";
@@ -26,10 +26,16 @@ export default function Commandes({ ctx, bon: { ouvert, attente }, ouvrir, reste
   const choisir = (id) => { action.effacer(); ouvrir(id); };
   const autres = commandes.filter((c) => c.id !== ouvert).sort((a, b) => b.id.localeCompare(a.id));
   const fermer = <Bouton genre="clair" onClick={() => choisir(null)}>Fermer</Bouton>;
+  // La liste est sous le bon : en ouvrir un autre remonte en haut. Pas après « Brouillon enregistré. ».
+  const haut = useRef(null);
+  useEffect(() => { if (ouvert && !action.message) haut.current?.scrollIntoView?.({ block: "start" }); }, [ouvert]);
+  // Parti à la validation sur un autre écran pendant une saisie : l'éditeur reste, et le dit
+  const aRemplir = (c) => c.statut === "brouillon" || (c.statut === "a-valider" && ctx.admin) || (ctx.bonModifie && c.statut !== "annulee");
   return (
     <>
+      <div ref={haut} />
       {ouvert === "nouveau" && <Editeur key="nouveau" ctx={ctx} bon={null} fermer={fermer} onModifie={onModifie} onCree={(id) => ouvrir(id, true)} />}
-      {bon && (bon.statut === "brouillon" || (bon.statut === "a-valider" && ctx.admin)
+      {bon && (aRemplir(bon)
         ? <Editeur key={bon.id} ctx={ctx} bon={bon} fermer={fermer} onModifie={onModifie} />
         : <Lecture key={bon.id} ctx={ctx} bon={bon} fermer={fermer} />)}
       <Panneau titre={bon || ouvert === "nouveau" ? "Les autres bons" : "Bons de commande"} corps={false}
@@ -78,6 +84,8 @@ function Editeur({ ctx, bon: enDirect, fermer, onModifie, onCree }) {
   const [f, setF] = useState(() => champsDe(enDirect));
   const [ajout, setAjout] = useState("");
   const [renvoi, setRenvoi] = useState(null);
+  const essai = useRef({});       // nouveau bon : voir enregistrerCommande
+  const envoye = useRef(null);    // dernier contenu parti d'ici
   const ligne = (i, champs) => setF({ ...f, lignes: f.lignes.map((l, k) => (k === i ? { ...l, ...champs } : l)) });
   const lignePour = (lignes, a, quantite, pour) => {
     const connue = derniereLigne(commandes, a.id, f.fournisseur);
@@ -93,22 +101,29 @@ function Editeur({ ctx, bon: enDirect, fermer, onModifie, onCree }) {
     if (f.lignes.length >= LIGNES_MAX) { action.alerter(`${LIGNES_MAX} articles au plus par bon.`); return; }
     setF({ ...f, lignes: [...f.lignes, lignePour(f.lignes, a, 1, "")] });
   };
-  // Valeurs lues dans les champs : NaN si elles sont illisibles, pour ne rien enregistrer de faux
+  // Valeurs lues dans les champs : NaN si elles sont illisibles, pour ne rien enregistrer de faux. L'unité est
+  // celle de l'article aujourd'hui : elle a pu changer depuis l'ajout de la ligne, et la livraison serait refusée.
+  const uniteDe = (l) => articles.find((a) => a.id === l.article)?.unite || l.unite;
   const lu = {
     fournisseur: f.fournisseur, livraisonPrevue: f.livraisonPrevue, port: f.port.trim() ? lirePrix(f.port) : 0,
-    lignes: f.lignes.map(({ qte, prix, ...l }) => ({ ...l, quantite: lireQuantite(qte, l.unite), prixHT: prix.trim() ? lirePrix(prix) ?? NaN : null })),
+    lignes: f.lignes.map(({ qte, prix, ...l }) => ({ ...l, unite: uniteDe(l), quantite: lireQuantite(qte, uniteDe(l)), prixHT: prix.trim() ? lirePrix(prix) ?? NaN : null })),
   };
   const saisi = contenuDe(lu);
   const change = saisi !== contenuDe(bon);
   const ailleurs = !!enDirect && enDirect.version !== bon.version;
   const reprendre = () => { setBon(enDirect); setF(champsDe(enDirect)); };
-  useEffect(() => { if (ailleurs && (!change || saisi === contenuDe(enDirect))) reprendre(); }, [enDirect?.version, saisi]);
+  useEffect(() => {
+    if (!ailleurs) return;
+    if (enDirect.statut === envoye.current?.statut && contenuDe(enDirect) === envoye.current.saisi) setBon(enDirect);   // notre propre enregistrement : ce qui est tapé depuis reste
+    else if (!change || saisi === contenuDe(enDirect)) reprendre();
+  }, [enDirect?.version, saisi]);
   useEffect(() => { onModifie(change); return () => onModifie(false); }, [change]);
   const enregistrer = async (envoyer) => {
     const probleme = lu.port === null ? "Frais de port à corriger." : erreurCommande(lu, envoyer);
     if (probleme) return action.alerter(probleme);
     let id = null;
-    const ok = await action.faire(async () => { id = await enregistrerCommande(db, qui, bon, lu, { envoyer, annee, connues: commandes }); },
+    envoye.current = { saisi, statut: envoyer ? "a-valider" : "brouillon" };
+    const ok = await action.faire(async () => { id = await enregistrerCommande(db, qui, bon, lu, { envoyer, annee, connues: commandes, essai: essai.current }); },
       envoyer ? (admin ? "Bon enregistré, prêt à être validé." : `Bon envoyé à ${DIRECTION} pour validation.`) : "Brouillon enregistré.");
     if (ok && !bon) onCree(id);
     return ok;
@@ -119,6 +134,7 @@ function Editeur({ ctx, bon: enDirect, fermer, onModifie, onCree }) {
     <Panneau titre={bon ? `Bon de commande ${bon.id}` : "Nouveau bon de commande"} droite={<><Badge {...(bon ? etatDe(bon) : ETATS_COMMANDE.brouillon)} />{fermer}</>}>
       {bon && renvoye(bon) && <Message message={{ texte: messageRenvoi(bon), erreur: true }} />}
       {ailleurs && change && <div className="mat-msg erreur" role="alert">Ce bon vient de changer sur un autre écran. <Lien onClick={reprendre}>Afficher la nouvelle version</Lien> (ce que tu viens d'écrire ici sera perdu).</div>}
+      <fieldset disabled={action.occupe}>
       <div className="mat-ligne">
         <Champ label="Fournisseur"><input value={f.fournisseur} maxLength={80} list="mat-fournisseurs-bon" onChange={(e) => setF({ ...f, fournisseur: e.target.value })} />
           <datalist id="mat-fournisseurs-bon">{[...new Set(commandes.map((c) => c.fournisseur))].map((x) => <option key={x} value={x} />)}</datalist></Champ>
@@ -127,7 +143,7 @@ function Editeur({ ctx, bon: enDirect, fermer, onModifie, onCree }) {
       <Table colonnes={["Article", "Référence", "Pour", "Quantité", "Prix HT", "#Total HT", ""]}>
         {f.lignes.map((l, i) => (
           <tr key={l.id}>
-            <td>{l.nom}{l.unite !== "unité" && <span className="mat-note">en {l.unite}</span>}</td>
+            <td>{l.nom}{uniteDe(l) !== "unité" && <span className="mat-note">en {uniteDe(l)}</span>}</td>
             <td><input aria-label={`Référence ${l.nom}`} value={l.reference} maxLength={60} onChange={(e) => ligne(i, { reference: e.target.value })} /></td>
             <td>{l.pour}{demandeurs(l).map((d) => <span key={d.id} className="mat-note">{d.technicien} : {fmtQte(d.quantite, d.unite)}</span>)}</td>
             <td><input className="court" inputMode="decimal" aria-label={`Quantité ${l.nom}`} value={l.qte} onChange={(e) => ligne(i, { qte: e.target.value })} /></td>
@@ -143,6 +159,7 @@ function Editeur({ ctx, bon: enDirect, fermer, onModifie, onCree }) {
         <Champ label="+ Ajouter une ligne"><ChoixArticle articles={articles} value={ajout} onChange={ajouter} preparees={preparees} label="Ajouter une ligne" /></Champ>
       </div>
       {bas.length > 0 && <Lien onClick={ajouterBas}>Ajouter les articles sous le seuil ({bas.length})</Lien>}
+      </fieldset>
       <Message message={action.message} />
       <div className="mat-actions">
         {!aValider && <Bouton genre="clair" disabled={action.occupe} onClick={() => enregistrer(false)}>Enregistrer le brouillon</Bouton>}
@@ -168,8 +185,10 @@ function Lecture({ ctx, bon, fermer }) {
   const [date, setDate] = useState(bon.livraisonPrevue || "");
   const [livraison, setLivraison] = useState(null);
   useEffect(() => setDate(bon.livraisonPrevue || ""), [bon.livraisonPrevue]);   // date changée sur un autre écran
-  const commander = (reussite) => (date ? action.faire(() => noterCommandee(db, qui, bon, date), reussite)
-    : action.alerter("Écris la date de livraison prévue, même approximative : le technicien la voit sur sa demande."));
+  const commander = (reussite) => {
+    if (!date) return action.alerter("Écris la date de livraison prévue, même approximative : le technicien la voit sur sa demande.");
+    return erreurDate(date) ? action.alerter(erreurDate(date)) : action.faire(() => noterCommandee(db, qui, bon, date), reussite);
+  };
   const pdf = () => action.faire(async () => { const { telechargerCommande } = await import("./pdfCommande"); await telechargerCommande(bon); });
   const enPdf = ["validee", "commandee", "recue"].includes(bon.statut);
   const entame = bon.lignes.some((l) => recuDe(bon, l) > 0);
