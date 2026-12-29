@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { db } from "../firebase";
 import {
-  collection, getDocs, addDoc, updateDoc, deleteDoc,
+  collection, getDoc, getDocs, addDoc, updateDoc, deleteDoc,
   doc, Timestamp, orderBy, query,
 } from "firebase/firestore";
 
@@ -218,14 +218,18 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
 
   /* ── Fetch ────────────────────────────────────────────────────────────── */
 
+  // Renvoie la liste lue (null si la lecture échoue)
   const fetchDevis = useCallback(async () => {
     setLoading(true);
+    let liste = null;
     try {
       const q    = query(collection(db, "devis"), orderBy("createdAt", "desc"));
       const snap = await getDocs(q);
-      setDevis(snap.docs.map(d => ({ id:d.id, ...d.data() })));
+      liste = snap.docs.map(d => ({ id:d.id, ...d.data() }));
+      setDevis(liste);
     } catch(e) { console.error("fetchDevis:", e); }
     setLoading(false);
+    return liste;
   }, []);
 
   useEffect(() => { fetchDevis(); }, [fetchDevis]);
@@ -262,20 +266,41 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
     setSaving(false);
   };
 
+  // « Modifier » part de la fiche enregistrée, pas de la liste (qui peut dater du matin) : le statut
+  // affiché est le vrai, donc aussi ce que l'écran dit du bon. Lecture impossible : fiche à l'écran.
+  const ficheOuverte = useRef(null);
+  ficheOuverte.current = view === "detail" ? selected?.id : null;
+  const ouvrirModification = async () => {
+    const { id } = selected;
+    let fiche = selected;
+    try {
+      const snap = await getDoc(doc(db, "devis", id));
+      if (snap.exists()) fiche = { id, ...snap.data() };
+    } catch(e) { console.warn("Demande non relue :", e); }
+    if (ficheOuverte.current !== id) return; // une autre fiche a été ouverte entre-temps
+    setSelected(fiche);
+    setEditForm(champsModifiables(fiche));
+    setEditMode(true);
+  };
+
   const saveEdit = async () => {
     // Seuls les champs changés ici sont écrits : la fiche peut dater d'avant une saisie de l'autre
     // poste (admin ou bureau), et tout réécrire effacerait cette saisie sans le dire.
-    const avant = champsModifiables(selected);
+    // source : comparée à la valeur enregistrée, car le formulaire propose « Téléphone » quand elle manque.
+    const { id } = selected;
+    const avant = { ...champsModifiables(selected), source: selected.source || "" };
     const changes = Object.fromEntries(
       Object.entries(editForm).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(avant[k]))
     );
     if (Object.keys(changes).length === 0) { setEditMode(false); return; }
     setSaving(true);
     try {
-      await updateDoc(doc(db, "devis", selected.id), changes);
+      await updateDoc(doc(db, "devis", id), changes);
       setSelected(s => ({ ...s, ...changes }));
       setEditMode(false);
-      await fetchDevis();
+      // La fiche reprend ce qui est enregistré, y compris la saisie de l'autre poste
+      const frais = (await fetchDevis())?.find(d => d.id === id);
+      if (frais) setSelected(s => s?.id === id ? frais : s);
     } catch(e) { alert("Erreur : " + (e?.message || e)); }
     setSaving(false);
   };
@@ -424,7 +449,7 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
             {TYPES.map(t => <option key={t} value={t}>{t}</option>)}
           </select>
         </div>
-        <ChampsNotes valeurs={form} onChange={(k, v) => setForm(f => ({ ...f, [k]:v }))}/>
+        <ChampsNotes valeurs={form} planifie={form.statut === "planifié"} onChange={(k, v) => setForm(f => ({ ...f, [k]:v }))}/>
       </div>
 
       <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
@@ -551,7 +576,7 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
           </h2>
           <StatutBadge s={selected.statut}/>
           {/* Modifier */}
-          <button onClick={() => { setEditForm(champsModifiables(selected)); setEditMode(true); }}
+          <button onClick={ouvrirModification}
             style={{ padding:"6px 12px", borderRadius:8, border:"0.5px solid #e0ddd8", background:"white", cursor:"pointer", fontSize:12, color:"#555" }}>
             ✏️ Modifier
           </button>

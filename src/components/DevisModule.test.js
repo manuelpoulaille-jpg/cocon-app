@@ -7,14 +7,25 @@ const act = React.act || require("react-dom/test-utils").act;
 // Demandes de devis : coordonnées saisies dès l'appel, notes internes séparées de la demande recopiée sur le bon.
 const mockDevis = [];
 const mockEcrits = [];
+const mockLecture = { erreur: false };
 jest.mock("../firebase", () => ({ db: {} }));
 jest.mock("firebase/firestore", () => ({
   collection: (_db, ...p) => ({ chemin: p.join("/") }),
   query: (c) => c,
   orderBy: () => ({}),
   getDocs: () => Promise.resolve({ docs: mockDevis.map((d) => ({ id: d.id, data: () => d.data })) }),
+  getDoc: (ref) => {
+    if (mockLecture.erreur) return Promise.reject(new Error("réseau"));
+    const d = mockDevis.find((x) => `devis/${x.id}` === ref.chemin);
+    return Promise.resolve({ exists: () => !!d, data: () => d.data });
+  },
   addDoc: (c, data) => { mockEcrits.push({ op: "add", chemin: c.chemin, data }); return Promise.resolve({ id: "nouveau" }); },
-  updateDoc: (ref, data) => { mockEcrits.push({ op: "update", chemin: ref.chemin, data }); return Promise.resolve(); },
+  updateDoc: (ref, data) => {
+    mockEcrits.push({ op: "update", chemin: ref.chemin, data });
+    const d = mockDevis.find((x) => `devis/${x.id}` === ref.chemin);
+    if (d) d.data = { ...d.data, ...data };
+    return Promise.resolve();
+  },
   deleteDoc: () => Promise.resolve(),
   doc: (_db, ...p) => ({ chemin: p.join("/") }),
   Timestamp: { now: () => ({ toDate: () => new Date() }) },
@@ -44,6 +55,7 @@ beforeAll(() => { global.IS_REACT_ACT_ENVIRONMENT = true; });
 beforeEach(() => {
   mockDevis.length = 0;
   mockEcrits.length = 0;
+  mockLecture.erreur = false;
   conteneur = document.createElement("div");
   document.body.appendChild(conteneur);
   racine = createRoot(conteneur);
@@ -111,8 +123,50 @@ test("« Modifier » n'écrit que ce qui a changé : la saisie faite entre-temps
   await cliquer(ligne("EXEMPLE"));
   await cliquer(bouton("Modifier"));
   await ecrire(champ("notesInternes"), "À rappeler");
+  mockDevis[0].data = { ...mockDevis[0].data, adresseIntervention: "4 rue Saisie Ailleurs", clientEmail: "ailleurs@exemple.test" };
   await cliquer(bouton("Enregistrer"));
   expect(mockEcrits).toEqual([{ op: "update", chemin: "devis/d1", data: { notesInternes: "À rappeler" } }]);
+  // et la fiche montre ce qui est enregistré
+  ["À rappeler", "4 rue Saisie Ailleurs", "ailleurs@exemple.test"].forEach((t) => expect(texte()).toContain(t));
+});
+
+test("très ancienne demande sans source : la source proposée par le formulaire est enregistrée", async () => {
+  mockDevis.push({ id: "d1", data: { clientNom: "EXEMPLE", type: "Dératisation", statut: "demande" } });
+  await monter({ mode: "bureau" });
+  await cliquer(ligne("EXEMPLE"));
+  await cliquer(bouton("Modifier"));
+  await cliquer(bouton("Enregistrer"));
+  expect(mockEcrits[0].data).toEqual({ source: "Téléphone" });
+});
+
+test("planifiée entre-temps sur l'autre poste : « Modifier » le voit et prévient", async () => {
+  mockDevis.push({ id: "d1", data: { ...FICHE, statut: "demande" } });
+  await monter({ mode: "bureau" });
+  await cliquer(ligne("EXEMPLE"));
+  mockDevis[0].data = { ...mockDevis[0].data, statut: "planifié", bonId: "b1", clientTel: "0696 11 11 11" };
+  await cliquer(bouton("Modifier"));
+  expect(texte()).toContain("une correction faite ici ne change pas le bon");
+  expect(texte()).not.toMatch(/recopiée sur le bon/i);
+  expect(champ("clientTel").value).toBe("0696 11 11 11");
+});
+
+test("fiche impossible à relire : « Modifier » s'ouvre quand même avec la fiche à l'écran", async () => {
+  mockDevis.push({ id: "d1", data: { ...FICHE, statut: "demande" } });
+  await monter({ mode: "bureau" });
+  await cliquer(ligne("EXEMPLE"));
+  mockLecture.erreur = true;
+  const avertir = jest.spyOn(console, "warn").mockImplementation(() => {});
+  await cliquer(bouton("Modifier"));
+  expect(champ("clientNom").value).toBe("EXEMPLE");
+  avertir.mockRestore();
+});
+
+test("admin, nouvelle demande déjà planifiée : pas de promesse de recopie sur le bon", async () => {
+  await monter({});
+  await cliquer(bouton("Nouvelle demande"));
+  expect(texte()).toMatch(/recopiée sur le bon/i);
+  await cliquer(Array.from(conteneur.querySelectorAll("p")).find((p) => p.textContent.includes("Intervention déjà créée")));
+  expect(texte()).not.toMatch(/recopiée sur le bon/i);
 });
 
 test("« Modifier » sans rien changer : aucune écriture ; une ligne ajoutée est bien enregistrée", async () => {
