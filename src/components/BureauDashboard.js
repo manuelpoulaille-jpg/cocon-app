@@ -2,12 +2,15 @@ import React, { useState } from "react";
 import DevisModule from "./DevisModule";
 import PlanningDashboard from "./PlanningDashboard";
 import PointageCarte from "./PointageCarte";
+import MaterielEspace from "./materiel/MaterielEspace";
 
 // Espace « bureau » (rôle users/{uid}.role === "bureau") : accueil téléphonique.
 // Saisie des demandes de devis et consultation du planning, sans montants ni facturation.
+// Matériel : demandes des techniciens, bons de commande, sorties et stock (29/12/2026).
 const ONGLETS = [
   { key: "devis",    label: "Demandes de devis", icon: "📋" },
   { key: "planning", label: "Planning",          icon: "📅" },
+  { key: "materiel", label: "Matériel",          icon: "🧰" },
 ];
 // Onglet visible seulement si la fiche porte un champ salarie (l'alternante pointe, pas le reste du bureau)
 const ONGLET_POINTAGE = { key: "pointage", label: "Pointage", icon: "⏱️" };
@@ -48,6 +51,8 @@ export default function BureauDashboard({ user, onLogout, profil = null }) {
       <main style={{ flex: 1, overflow: "auto" }}>
         {view === "pointage"
           ? <div style={{ maxWidth: 520, margin: "0 auto", padding: 16 }}><PointageCarte user={user} profil={profil} /></div>
+          : view === "materiel"
+          ? <MaterielEspace user={user} profil={profil} />
           : view === "devis"
           ? <DevisModule mode="bureau" />
           : <PlanningDashboard user={user} isAdmin={false} masquerMontants />}

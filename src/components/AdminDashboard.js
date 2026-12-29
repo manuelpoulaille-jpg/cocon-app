@@ -11,21 +11,23 @@ import TachesModule from "./TachesModule";
 import PlanningDashboard from "./PlanningDashboard";
 import DevisModule from "./DevisModule";
 import PrestationsEditor from "./PrestationsEditor";
+import { suivreAValider } from "../materiel/donnees";
 
-// Pointage (RH) : chargé seulement à l'ouverture du menu
+// Pointage (RH) et Matériel : chargés seulement à l'ouverture du menu
 const PointageAdmin = lazy(() => import("./PointageAdmin"));
-// Si le fichier du pointage ne se charge pas (nouvelle version en ligne, pas de réseau) ou si
+const MaterielEspace = lazy(() => import("./materiel/MaterielEspace"));
+// Si le fichier d'un de ces menus ne se charge pas (nouvelle version en ligne, pas de réseau) ou si
 // l'écran plante, seul ce menu affiche un message : le reste de l'admin reste utilisable. lazy
 // garde l'échec en mémoire : il faut recharger la page.
 class GardePointage extends React.Component {
   state = { plante: false };
   static getDerivedStateFromError() { return { plante: true }; }
-  componentDidCatch(e) { console.warn("Pointage admin :", e); }
+  componentDidCatch(e) { console.warn("Menu admin :", e); }
   render() {
     if (!this.state.plante) return this.props.children;
     return (
       <div className="ca-empty">
-        Le pointage n'a pas pu se charger : recharge la page.{" "}
+        Cette page n'a pas pu se charger : recharge l'application.{" "}
         <button type="button" onClick={() => window.location.reload()} style={{marginLeft:8,padding:"6px 12px",borderRadius:8,border:"0.5px solid #ccc",background:"white",cursor:"pointer"}}>Recharger</button>
       </div>
     );
@@ -146,7 +148,7 @@ const fmt=(ts)=>ts?new Date(ts.toDate()).toLocaleString("fr-FR"):"—";
 const calcDuree=(a,f)=>{if(!a||!f)return"—";const d=f.toDate()-a.toDate();const h=Math.floor(d/3600000),m=Math.floor((d%3600000)/60000);return h>0?h+"h"+m.toString().padStart(2,"0"):m+" min";};
 const fmtDate=(str)=>str?new Date(str+"T00:00:00").toLocaleDateString("fr-FR",{weekday:"short",day:"numeric",month:"short"}):"—";
 
-export default function AdminDashboard({ user, onLogout }) {
+export default function AdminDashboard({ user, onLogout, profil = null }) {
   const [bons,setBons]=useState([]);
   const [view,setView]=useState("dashboard");
   const [selected,setSelected]=useState(null);
@@ -174,6 +176,9 @@ export default function AdminDashboard({ user, onLogout }) {
     const id="ca-scoped-styles";
     if(!document.getElementById(id)){const el=document.createElement("style");el.id=id;el.textContent=SCOPED_CSS;document.head.appendChild(el);}
   },[]);
+  // Bons de commande de matériel à valider (pastille du menu) ; rien si la lecture est refusée
+  const [aValider,setAValider]=useState(0);
+  useEffect(()=>suivreAValider(db)(l=>setAValider(l.length),()=>setAValider(0)),[]);
   useEffect(()=>{fetchBons();fetchTachesHome();fetchContratsHome();fetchDevisHome();},[]);
 
   const fetchBons=async()=>{const q=query(collection(db,"bons"),orderBy("createdAt","desc"));const snap=await getDocs(q);setBons(snap.docs.map(d=>({id:d.id,...d.data()})));};
@@ -419,7 +424,8 @@ export default function AdminDashboard({ user, onLogout }) {
     if(view==="carburant") return <div style={{flex:1,overflow:"auto"}}><CarburantModule user={user}/></div>;
     if(view==="taches") return <div style={{flex:1,overflow:"auto"}}><TachesModule/></div>;
     if(view==="planning") return <div style={{flex:1,overflow:"auto"}}><PlanningDashboard user={user} isAdmin={true}/></div>;
-    if(view==="pointage") return <div style={{flex:1,overflow:"auto"}}><GardePointage><Suspense fallback={<div className="ca-empty">Chargement…</div>}><PointageAdmin user={user}/></Suspense></GardePointage></div>;
+    if(view==="materiel") return <div style={{flex:1,overflow:"auto"}}><GardePointage key="materiel"><Suspense fallback={<div className="ca-empty">Chargement…</div>}><MaterielEspace user={user} profil={profil} admin/></Suspense></GardePointage></div>;
+    if(view==="pointage") return <div style={{flex:1,overflow:"auto"}}><GardePointage key="pointage"><Suspense fallback={<div className="ca-empty">Chargement…</div>}><PointageAdmin user={user}/></Suspense></GardePointage></div>;
     if(view==="devis") return <div style={{flex:1,overflow:"auto"}}><DevisModule onPlanifier={()=>{fetchBons();fetchDevisHome();flashMsg("✅ Bon d'intervention créé depuis le devis !");}}/></div>;
 
     if(view==="new") return(
@@ -789,7 +795,7 @@ export default function AdminDashboard({ user, onLogout }) {
     );
   };
 
-  const viewTitle={dashboard:"Accueil",devis:"Devis",contrats:"Contrats",taches:"Tâches",list:"Interventions",new:"Nouveau bon",detail:"Détail",carburant:"Carburant",facturation:"Facturation",planning:"Planning",pointage:"Pointage"}[view]||"";
+  const viewTitle={dashboard:"Accueil",devis:"Devis",contrats:"Contrats",taches:"Tâches",list:"Interventions",new:"Nouveau bon",detail:"Détail",carburant:"Carburant",facturation:"Facturation",planning:"Planning",pointage:"Pointage",materiel:"Matériel"}[view]||"";
 
   return(
     <div className="ca-root">
@@ -803,6 +809,7 @@ export default function AdminDashboard({ user, onLogout }) {
           <div className="ca-nav-sec">Opérations</div>
           <button className={`ca-nav-item${view==="contrats"?" active":""}`} onClick={()=>setView("contrats")}>{view==="contrats"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"#8B6A4E"}}/> Contrats</button>
           <button className={`ca-nav-item${view==="taches"?" active":""}`} onClick={()=>setView("taches")}>{view==="taches"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"rgba(192,57,43,0.7)"}}/> Tâches{taches.filter(t=>t.statut!=="faite"&&t.echeance<=today).length>0&&<span className="ca-nav-badge" style={{background:"#c0392b"}}>{taches.filter(t=>t.statut!=="faite"&&t.echeance<=today).length}</span>}</button>
+          <button className={`ca-nav-item${view==="materiel"?" active":""}`} onClick={()=>navigate("materiel")}>{view==="materiel"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"#D9A441"}}/> Matériel{aValider>0&&<span className="ca-nav-badge" style={{background:"#D9A441"}}>{aValider}</span>}</button>
           <button className={`ca-nav-item${view==="carburant"?" active":""}`} onClick={()=>setView("carburant")}>{view==="carburant"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"rgba(255,255,255,0.25)"}}/> Carburant</button>
           <button className={`ca-nav-item${view==="planning"?" active":""}`} onClick={()=>navigate("planning")}>{view==="planning"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"#5C8EE8"}}/> Planning</button>
           <button className={`ca-nav-item${view==="facturation"?" active":""}`} onClick={()=>navigate("facturation")}>{view==="facturation"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"rgba(255,255,255,0.25)"}}/> Facturation</button>

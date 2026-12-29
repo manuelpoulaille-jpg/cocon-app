@@ -5,6 +5,7 @@ import { doc, getDoc } from "firebase/firestore";
 import AdminDashboard from "./components/AdminDashboard";
 import BureauDashboard from "./components/BureauDashboard";
 import TechDashboard from "./components/TechDashboard";
+import MaterielTech from "./components/materiel/MaterielTech";
 import PropositionRdv from "./components/PropositionRdv";
 import { confirmerDeconnexion } from "./pointage/file";
 import "./App.css";
@@ -138,7 +139,7 @@ export default function App() {
   // ── ADMIN : plein écran, pas de header ────────────────────────────────────
 
   if (role === "admin") {
-    return <AdminDashboard user={user} onLogout={deconnexion} />;
+    return <AdminDashboard user={user} profil={profil} onLogout={deconnexion} />;
   }
 
   // ── BUREAU : demandes de devis + planning en consultation, sans montants ──
@@ -188,12 +189,16 @@ export default function App() {
 
       {/* ── Contenu principal ── */}
       <main style={{flex:1,overflowY:"auto"}}>
-        <TechDashboard
-          user={user}
-          tab={tab}
-          refreshTrigger={refreshTrigger}
-          profil={profil}
-        />
+        {/* Gardé en place sous l'onglet Matériel : un bon ouvert et sa saisie ne sont pas perdus */}
+        <div style={{display:tab==="materiel"?"none":"block"}}>
+          <TechDashboard
+            user={user}
+            tab={tab}
+            refreshTrigger={refreshTrigger}
+            profil={profil}
+          />
+        </div>
+        {tab==="materiel" && <MaterielTech user={user} profil={profil} />}
       </main>
 
       {/* ── Navigation bas ── */}
@@ -204,6 +209,7 @@ export default function App() {
         {[
           { key:"interventions", label:"Interventions", icon:"📋" },
           { key:"planning",      label:"Planning",      icon:"📅" },
+          { key:"materiel",      label:"Matériel",      icon:"🧰" },
         ].map(({ key, label, icon }) => {
           const active = tab === key;
           return (
