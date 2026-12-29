@@ -31,11 +31,24 @@ const StatutBadge = ({ s }) => {
   );
 };
 
+// notes : demande du client, recopiée sur le bon (lue et signée par le client).
+// notesInternes : réservées au bureau et à l'admin, jamais recopiées sur le bon ni dans le message à copier.
 const EMPTY_FORM = {
-  clientNom:"", clientSociete:"", clientTel:"",
-  type:"", source:"Téléphone", numDevis:"", notes:"", statut:"demande",
+  clientNom:"", clientPrenom:"", clientSociete:"", clientTel:"", clientEmail:"",
+  adresseIntervention:"", adresseFacturation:"",
+  type:"", source:"Téléphone", numDevis:"", notes:"", notesInternes:"", statut:"demande",
   lignes:[],
 };
+
+// Champs repris dans « Modifier la demande » (ni statut, ni montant : réservés à l'admin)
+const champsModifiables = (d) => ({
+  clientNom:d.clientNom||"", clientPrenom:d.clientPrenom||"", clientSociete:d.clientSociete||"",
+  clientTel:d.clientTel||"", clientEmail:d.clientEmail||"",
+  adresseIntervention:d.adresseIntervention||"", adresseFacturation:d.adresseFacturation||"",
+  source:d.source||"Téléphone", type:d.type||"",
+  notes:d.notes||"", notesInternes:d.notesInternes||"",
+  lignes:d.lignes ? [...d.lignes] : [],
+});
 
 // ── Éditeur de lignes du devis (deviendront les prestations à cocher du bon) ──
 function LignesEditor({ lignes, onChange }) {
@@ -87,6 +100,63 @@ const inlineField = {
   background:"white", color:"#1a1a1a", boxSizing:"border-box",
 };
 
+const labelStyle = { fontSize:11, color:"#888", display:"block", marginBottom:4 };
+const aideStyle  = { fontSize:11, color:"#8B6A4E", margin:"4px 0 0", lineHeight:1.4 };
+
+const CHAMPS_CLIENT = [
+  ["clientNom",           "Nom *",                                  "text",  false],
+  ["clientPrenom",        "Prénom",                                 "text",  false],
+  ["clientSociete",       "Société",                                "text",  false],
+  ["clientTel",           "Téléphone",                              "tel",   false],
+  ["clientEmail",         "E-mail",                                 "email", false],
+  ["source",              "Source",                                 "liste", false],
+  ["adresseIntervention", "Adresse d'intervention",                 "text",  true ],
+  ["adresseFacturation",  "Adresse de facturation (si différente)", "text",  true ],
+];
+
+// Contact et adresses : commun à « Nouvelle demande » et à « Modifier la demande »
+function ChampsClient({ valeurs, onChange }) {
+  return (
+    <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 }}>
+      {CHAMPS_CLIENT.map(([key, label, type, large]) => (
+        <div key={key} style={large ? { gridColumn:"span 2" } : undefined}>
+          <label htmlFor={`devis-${key}`} style={labelStyle}>{label}</label>
+          {type === "liste" ? (
+            <select id={`devis-${key}`} value={valeurs[key] || "Téléphone"} onChange={e => onChange(key, e.target.value)}
+              style={{ ...fieldStyle, padding:"9px 12px" }}>
+              {SOURCES.map(s => <option key={s} value={s}>{s}</option>)}
+            </select>
+          ) : (
+            <input id={`devis-${key}`} type={type} value={valeurs[key] || ""} onChange={e => onChange(key, e.target.value)} style={fieldStyle}/>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// Les deux zones de texte : ce que le client lira sur le bon, et ce qui reste au bureau
+function ChampsNotes({ valeurs, onChange }) {
+  return (
+    <>
+      <div style={{ marginBottom:12 }}>
+        <label htmlFor="devis-notes" style={labelStyle}>Demande du client</label>
+        <textarea id="devis-notes" value={valeurs.notes || ""} onChange={e => onChange("notes", e.target.value)} rows={4}
+          placeholder="Problème, depuis quand, où, accès, disponibilités…"
+          style={{ ...fieldStyle, resize:"vertical" }}/>
+        <p style={aideStyle}>Recopiée sur le bon d'intervention : le client la lit et la signe.</p>
+      </div>
+      <div>
+        <label htmlFor="devis-notesInternes" style={labelStyle}>Notes internes</label>
+        <textarea id="devis-notesInternes" value={valeurs.notesInternes || ""} onChange={e => onChange("notesInternes", e.target.value)} rows={2}
+          placeholder="Question ou remarque pour le bureau"
+          style={{ ...fieldStyle, resize:"vertical", background:"#fffdf5" }}/>
+        <p style={aideStyle}>Jamais sur le bon : ni le client ni les techniciens ne les voient.</p>
+      </div>
+    </>
+  );
+}
+
 const buildMessageWA = (d) => {
   const date = d.createdAt?.toDate
     ? d.createdAt.toDate().toLocaleDateString("fr-FR")
@@ -94,8 +164,9 @@ const buildMessageWA = (d) => {
   return [
     "🌿 *Nouvelle demande de devis*",
     "",
-    `👤 ${[d.clientSociete, d.clientNom].filter(Boolean).join(" — ")}`,
+    `👤 ${[d.clientSociete, [d.clientNom, d.clientPrenom].filter(Boolean).join(" ")].filter(Boolean).join(" — ")}`,
     d.clientTel ? `📞 ${d.clientTel}` : null,
+    d.adresseIntervention ? `📍 ${d.adresseIntervention}` : null,
     `🔧 ${d.type}`,
     `📡 Source : ${d.source || "—"}`,
     d.notes ? `📝 "${d.notes}"` : null,
@@ -300,8 +371,11 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
   };
 
   const saveInline = async (key, val) => {
+    const { id } = selected;
     setSelected(s => ({ ...s, [key]:val }));
-    await updateDoc(doc(db, "devis", selected.id), { [key]:val });
+    // La liste suit aussi : sinon la fiche rouverte montre l'ancienne valeur, et « Modifier » la réécrirait
+    setDevis(liste => liste.map(d => d.id === id ? { ...d, [key]:val } : d));
+    await updateDoc(doc(db, "devis", id), { [key]:val });
   };
 
   const openDetail = (d) => {
@@ -326,27 +400,7 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
 
       <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
         <p style={{ fontSize:10, fontWeight:600, color:"#888", textTransform:"uppercase", letterSpacing:"0.8px", margin:"0 0 12px" }}>Contact</p>
-        <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 }}>
-          <div>
-            <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Nom *</label>
-            <input value={form.clientNom} onChange={e => setForm(f => ({...f, clientNom:e.target.value}))} style={fieldStyle}/>
-          </div>
-          <div>
-            <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Société</label>
-            <input value={form.clientSociete} onChange={e => setForm(f => ({...f, clientSociete:e.target.value}))} style={fieldStyle}/>
-          </div>
-          <div>
-            <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Téléphone</label>
-            <input type="tel" value={form.clientTel} onChange={e => setForm(f => ({...f, clientTel:e.target.value}))} style={fieldStyle}/>
-          </div>
-          <div>
-            <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Source</label>
-            <select value={form.source} onChange={e => setForm(f => ({...f, source:e.target.value}))}
-              style={{ ...fieldStyle, padding:"9px 12px" }}>
-              {SOURCES.map(s => <option key={s} value={s}>{s}</option>)}
-            </select>
-          </div>
-        </div>
+        <ChampsClient valeurs={form} onChange={(k, v) => setForm(f => ({ ...f, [k]:v }))}/>
       </div>
 
       <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
@@ -359,12 +413,7 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
             {TYPES.map(t => <option key={t} value={t}>{t}</option>)}
           </select>
         </div>
-        <div>
-          <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Notes</label>
-          <textarea value={form.notes} onChange={e => setForm(f => ({...f, notes:e.target.value}))} rows={3}
-            placeholder="Ce qui a été dit, contexte, urgence…"
-            style={{ ...fieldStyle, resize:"vertical" }}/>
-        </div>
+        <ChampsNotes valeurs={form} onChange={(k, v) => setForm(f => ({ ...f, [k]:v }))}/>
       </div>
 
       <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
@@ -426,24 +475,10 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
 
         <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
           <p style={{ fontSize:10, fontWeight:600, color:"#888", textTransform:"uppercase", letterSpacing:"0.8px", margin:"0 0 12px" }}>Contact</p>
-          <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 }}>
-            {[["clientNom","Nom","text"],["clientSociete","Société","text"],["clientTel","Téléphone","tel"]].map(([key,label,type]) => (
-              <div key={key}>
-                <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>{label}</label>
-                <input type={type} value={editForm[key]||""}
-                  onChange={e => setEditForm(f => ({...f, [key]:e.target.value}))}
-                  style={fieldStyle}/>
-              </div>
-            ))}
-            <div>
-              <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Source</label>
-              <select value={editForm.source||"Téléphone"}
-                onChange={e => setEditForm(f => ({...f, source:e.target.value}))}
-                style={{ ...fieldStyle, padding:"9px 12px" }}>
-                {SOURCES.map(s => <option key={s} value={s}>{s}</option>)}
-              </select>
-            </div>
-          </div>
+          <ChampsClient valeurs={editForm} onChange={(k, v) => setEditForm(f => ({ ...f, [k]:v }))}/>
+          {selected.statut === "planifié" && (
+            <p style={aideStyle}>L'intervention est déjà planifiée : une correction faite ici ne change pas le bon.</p>
+          )}
         </div>
 
         <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
@@ -455,11 +490,7 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
               {TYPES.map(t => <option key={t} value={t}>{t}</option>)}
             </select>
           </div>
-          <div>
-            <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Notes</label>
-            <textarea value={editForm.notes||""} onChange={e => setEditForm(f => ({...f, notes:e.target.value}))} rows={3}
-              style={{ ...fieldStyle, resize:"vertical" }}/>
-          </div>
+          <ChampsNotes valeurs={editForm} onChange={(k, v) => setEditForm(f => ({ ...f, [k]:v }))}/>
         </div>
 
         <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
@@ -505,7 +536,7 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
           </h2>
           <StatutBadge s={selected.statut}/>
           {/* Modifier */}
-          <button onClick={() => { setEditForm({ clientNom:selected.clientNom||"", clientSociete:selected.clientSociete||"", clientTel:selected.clientTel||"", source:selected.source||"Téléphone", type:selected.type||"", notes:selected.notes||"", lignes:selected.lignes?[...selected.lignes]:[] }); setEditMode(true); }}
+          <button onClick={() => { setEditForm(champsModifiables(selected)); setEditMode(true); }}
             style={{ padding:"6px 12px", borderRadius:8, border:"0.5px solid #e0ddd8", background:"white", cursor:"pointer", fontSize:12, color:"#555" }}>
             ✏️ Modifier
           </button>
@@ -521,8 +552,12 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
         {/* Fiche contact */}
         <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:12 }}>
           {[
-            ["Nom",       `${selected.clientNom || ""}${selected.clientSociete ? " — " + selected.clientSociete : ""}`],
+            ["Nom",       [[selected.clientNom, selected.clientPrenom].filter(Boolean).join(" "), selected.clientSociete].filter(Boolean).join(" — ")],
             ["Téléphone", selected.clientTel || "—"],
+            // Au statut « validé », ces trois champs sont modifiables juste en dessous
+            ["E-mail",                 selected.statut === "validé" ? null : selected.clientEmail || "—"],
+            ["Adresse d'intervention", selected.statut === "validé" ? null : selected.adresseIntervention || "—"],
+            ["Adresse de facturation", selected.statut === "validé" ? null : selected.adresseFacturation || null],
             ["Source",    selected.source    || "—"],
             ["Type",      selected.type      || "—"],
             ["Reçu le",   selected.createdAt?.toDate ? selected.createdAt.toDate().toLocaleDateString("fr-FR") : "—"],
@@ -530,13 +565,19 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
           ].filter(([,v]) => v !== null).map(([label, val]) => (
             <div key={label} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"8px 0", borderBottom:"0.5px solid #f0ede8", fontSize:13 }}>
               <span style={{ color:"#888", flexShrink:0 }}>{label}</span>
-              <b style={{ color:"#1a1a1a", textAlign:"right", marginLeft:12 }}>{val}</b>
+              <b style={{ color:"#1a1a1a", textAlign:"right", marginLeft:12, overflowWrap:"anywhere" }}>{val}</b>
             </div>
           ))}
           {selected.notes && (
-            <div style={{ paddingTop:10, fontSize:13, color:"#555", lineHeight:1.6 }}>
-              <span style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Notes</span>
+            <div style={{ paddingTop:10, fontSize:13, color:"#555", lineHeight:1.6, whiteSpace:"pre-line", overflowWrap:"anywhere" }}>
+              <span style={labelStyle}>Demande du client (recopiée sur le bon)</span>
               {selected.notes}
+            </div>
+          )}
+          {selected.notesInternes && (
+            <div style={{ marginTop:10, padding:"8px 10px", borderRadius:8, background:"#fffdf5", border:"0.5px solid #e8c9b8", fontSize:13, color:"#555", lineHeight:1.6, whiteSpace:"pre-line", overflowWrap:"anywhere" }}>
+              <span style={labelStyle}>Notes internes (jamais sur le bon)</span>
+              {selected.notesInternes}
             </div>
           )}
           {(selected.lignes||[]).length > 0 && (
@@ -585,7 +626,7 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
                   style={inlineField}/>
               </div>
               <div style={{ gridColumn:"span 2" }}>
-                <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Demande client / contexte</label>
+                <label style={{ fontSize:11, color:"#888", display:"block", marginBottom:4 }}>Demande du client (recopiée sur le bon)</label>
                 <textarea value={selected.notes || ""}
                   onChange={async e => saveInline("notes", e.target.value)}
                   rows={2} style={{ ...inlineField, resize:"vertical" }}/>
