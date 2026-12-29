@@ -12,6 +12,9 @@ export const faux = {
   coupure: null,          // fonction appelée avant chaque écriture : lève une erreur pour simuler une panne
   ecritures: 0,           // nombre de lots et de transactions acceptés
   derniersRefus: [],
+  expressions: 0,         // plus gros calcul demandé aux règles pour une seule écriture
+  rejouer: 0,             // nombre de transactions écrites dont la réponse se perd : Firestore les rejoue
+  horsLigne: false,       // vrai : les listes arrivent vides du cache, sans réponse du serveur
 };
 const abonnes = new Set();
 let n = 0;
@@ -28,7 +31,7 @@ export const serverTimestamp = () => SERVEUR;
 
 export function reinitialiser(uid = null, docs = {}) {
   faux.docs = new Map(Object.entries(docs));
-  faux.uid = uid; faux.coupure = null; faux.ecritures = 0; faux.derniersRefus = [];
+  faux.uid = uid; faux.coupure = null; faux.ecritures = 0; faux.derniersRefus = []; faux.expressions = 0; faux.horsLigne = false; faux.rejouer = 0;
   abonnes.clear();
 }
 export const lireTout = (coll) => [...faux.docs].filter(([c]) => c.startsWith(`${coll}/`)).map(([c, d]) => ({ id: c.slice(coll.length + 1), ...d }));
@@ -75,15 +78,16 @@ function executer(q) {
   });
   // Liste vide : les droits sont vérifiés sur un document fictif
   (l.length ? l : [{ id: "aucun" }]).forEach(({ id, ...d }) => verifierLecture("list", `${q.coll}/${id}`, d));
-  const docs = l.map(({ id, ...d }) => photo(id, d));
-  return { docs, size: docs.length, empty: !docs.length, forEach: (fn) => docs.forEach(fn), metadata: { fromCache: false } };
+  const docs = faux.horsLigne ? [] : l.map(({ id, ...d }) => photo(id, d));
+  return { docs, size: docs.length, empty: !docs.length, forEach: (fn) => docs.forEach(fn), metadata: { fromCache: faux.horsLigne } };
 }
 
 export async function getDoc(ref) { verifierLecture("get", ref.chemin, faux.docs.get(ref.chemin)); return photo(ref.id, faux.docs.get(ref.chemin)); }
 export async function getDocs(q) { return executer(q); }
 export const getDocsFromServer = getDocs;
 export const getDocFromServer = getDoc;
-export function onSnapshot(q, cb, err) {
+export function onSnapshot(q, ...suite) {
+  const [cb, err] = suite.filter((x) => typeof x === "function");
   const abo = () => { let r; try { r = q.chemin ? photo(q.id, faux.docs.get(q.chemin)) : executer(q); } catch (e) { abonnes.delete(abo); if (err) err(e); return; } cb(r); };
   abonnes.add(abo);
   Promise.resolve().then(() => abonnes.has(abo) && abo());
@@ -119,7 +123,7 @@ function valider(ecritures) {
     if (e.op === "delete") apres.delete(e.chemin);
     else apres.set(e.chemin, e.op === "set" ? preparer(e.data) : fusionner(avant, e.data));
   });
-  const total = new Set();
+  let total = 0;   // les documents relus s'additionnent, écriture par écriture
   [...new Set(ecritures.map((e) => e.chemin))].forEach((chemin) => {
     const [avant, d] = [faux.docs.get(chemin), apres.get(chemin)];
     const op = !d ? "delete" : avant ? "update" : "create";
@@ -128,11 +132,13 @@ function valider(ecritures) {
     ctx.resource = avant ? { data: avant } : null;
     ctx.request.resource = d ? { data: d } : null;
     const ok = autorise(regles, op, chemin, ctx);
+    faux.expressions = Math.max(faux.expressions, ctx.expressions);
+    if (ctx.expressions > 950) throw new Error(`${chemin} : ${ctx.expressions} calculs dans les règles (1 000 au plus)`);
     if (acces.size > 10) throw new Error(`${chemin} : ${acces.size} documents relus par les règles (10 au plus)`);
-    acces.forEach((c) => total.add(c));
+    total += acces.size;
     if (!ok) { faux.derniersRefus.push({ op, chemin, data: d, erreurs: ctx.erreurs }); throw erreur("permission-denied"); }
   });
-  if (total.size > 20) throw new Error(`${total.size} documents relus par les règles (20 au plus par transaction)`);
+  if (total > 20) throw new Error(`${total} documents relus par les règles (20 au plus par transaction)`);
   faux.docs = apres;
   faux.ecritures += 1;
   [...abonnes].forEach((f) => f());
@@ -149,7 +155,10 @@ export async function runTransaction(_db, fn) {
     ...ajout(l),
     get: async (ref) => { if (l.length) throw new Error("lecture après une écriture dans une transaction"); return getDoc(ref); },
   });
-  if (l.length) valider(l);
+  if (l.length) {
+    valider(l);
+    if (faux.rejouer > 0) { faux.rejouer -= 1; return runTransaction(_db, fn); }
+  }
   return r;
 }
 export const setDoc = async (ref, data) => valider([{ op: "set", chemin: ref.chemin, data }]);

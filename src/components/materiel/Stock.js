@@ -2,8 +2,8 @@ import React, { useState } from "react";
 import { db } from "../../firebase";
 import { chargerListeDepart, corrigerStock, creerArticle, modifierArticle, suivreMouvements, Refus } from "../../materiel/donnees";
 import {
-  CONSOMMABLE, EQUIPEMENT, LISTE_DEPART, TEXTE_MAX, TYPES_MOUVEMENT, arrondi, etatStock, fmtMoment, fmtNombre, fmtQte, libelleMouvement,
-  lireQuantite, nombre, norm, parNom, resteDehors,
+  CONSOMMABLE, EQUIPEMENT, LISTE_DEPART, TEXTE_MAX, TYPES_MOUVEMENT, accord, arrondi, etatStock, fmtMoment, fmtNombre, fmtQte, libelleMouvement,
+  lireQuantite, manquantsDepart, nombre, norm, parNom, resteDehors,
 } from "../../materiel/logique";
 import { Badge, Bouton, Champ, ChampsArticle, Fenetre, Lien, Message, Panneau, Table, useAction, useSuivi } from "./ui";
 
@@ -14,22 +14,23 @@ export default function Stock({ ctx }) {
   const mouvements = useSuivi(suivreMouvements(db));
   const visibles = articles.filter((a) => (filtre === "Tout" ? true : a.actif !== false && a.categorie === filtre)).sort((a, b) => (a.actif === false) - (b.actif === false) || parNom(a, b));
   const dehors = (a) => sorties.filter((s) => s.statut === "remise").flatMap((s) => s.lignes
-    .filter((l) => l.article === a.id && l.categorie === EQUIPEMENT && resteDehors(s, l) > 0).map((l) => `${fmtNombre(resteDehors(s, l))} sorti avec ${s.technicien}`));
+    .filter((l) => l.article === a.id && l.categorie === EQUIPEMENT && resteDehors(s, l) > 0).map((l) => `${fmtNombre(resteDehors(s, l))} ${accord("sorti", resteDehors(s, l), l.unite)} avec ${s.technicien}`));
+  const manquants = articles.length < LISTE_DEPART.length ? manquantsDepart(articles).length : 0;
   const ouvrir = (type, a) => { action.effacer(); setFenetre({ type, a }); };
   return (
     <>
       <Panneau corps={false} titre="Articles" droite={<>
         {[[CONSOMMABLE, "Consommables"], [EQUIPEMENT, "Équipement"], ["Tout", "Tout"]].map(([k, l]) => <button key={k} type="button" className={`mat-onglet ${filtre === k ? "actif" : ""}`} onClick={() => setFiltre(k)}>{l}</button>)}
         <Bouton onClick={() => ouvrir("article", null)}>+ Nouvel article</Bouton></>}>
-        {!articles.length && (
-          <div className="mat-vide"><p style={{ marginBottom: 12 }}>Aucun article pour le moment.</p>
-            <Bouton disabled={action.occupe} onClick={() => action.faire(() => chargerListeDepart(db, qui, articles), "Liste ajoutée. Compte maintenant chaque article avec « Corriger ».")}>Ajouter la liste de départ ({LISTE_DEPART.length} articles)</Bouton></div>
+        {manquants > 0 && (
+          <div className="mat-vide">{!articles.length && <p style={{ marginBottom: 12 }}>Aucun article pour le moment.</p>}
+            <Bouton disabled={action.occupe} onClick={() => action.faire(() => chargerListeDepart(db, qui), "Liste ajoutée. Compte maintenant chaque article avec « Corriger ».")}>Ajouter la liste de départ ({manquants} {accord("article", manquants)})</Bouton></div>
         )}
         {visibles.length > 0 && (
           <Table colonnes={["Article", "En stock", "Seuil", "En commande", "", ""]}>
             {visibles.map((a) => {
               const etat = etatStock(a, quantites);
-              const notes = [...dehors(a), nombre(a.abime) > 0 && `${fmtNombre(a.abime)} abîmé, à réparer`, a.actif === false && "plus utilisé"].filter(Boolean);
+              const notes = [...dehors(a), nombre(a.abime) > 0 && `${fmtNombre(a.abime)} ${accord("abîmé", a.abime, a.unite)}, à réparer`, a.actif === false && "plus utilisé"].filter(Boolean);
               const enCommande = quantites.commande.get(a.id);
               return (
                 <tr key={a.id} style={a.actif === false ? { opacity: 0.55 } : undefined}>
@@ -54,7 +55,7 @@ export default function Stock({ ctx }) {
         <p className="mat-note" style={{ padding: 14 }}>Chaque ligne garde le nom et l'heure. Une erreur se corrige par une nouvelle ligne, jamais en effaçant.</p>
       </Panneau>
       {fenetre?.type === "article" && <FicheArticle ctx={ctx} a={fenetre.a} onFermer={() => setFenetre(null)} />}
-      {fenetre?.type === "correction" && <Correction ctx={ctx} a={articles.find((x) => x.id === fenetre.a.id)} onFermer={() => setFenetre(null)} />}
+      {fenetre?.type === "correction" && <Correction ctx={ctx} a={fenetre.a} onFermer={() => setFenetre(null)} />}
     </>
   );
 }
@@ -83,16 +84,17 @@ function FicheArticle({ ctx, a, onFermer }) {
   };
   return (
     <Fenetre titre={a ? a.nom : "Nouvel article"} onFermer={onFermer}>
-      <Message message={local.message} />
       <ChampsArticle v={v} onChange={setV} uniteFixe={!!utilise} />
       {admin && <Champ label="Seuil : en dessous, l'article est à commander (vide = pas d'alerte)"><input inputMode="decimal" value={seuil} onChange={(e) => setSeuil(e.target.value)} /></Champ>}
       {a && <label style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 14 }}><input type="checkbox" checked={!actif} onChange={(e) => setActif(!e.target.checked)} /> Ne plus utiliser cet article</label>}
+      <Message message={local.message} />
       <Bouton disabled={local.occupe} onClick={enregistrer}>Enregistrer</Bouton>
     </Fenetre>
   );
 }
 
-// On tape ce qu'on a compté : l'app calcule l'écart et l'écrit dans le journal
+// On tape ce qu'on a compté : l'app calcule l'écart et l'écrit dans le journal. a est l'article à
+// l'ouverture de la fenêtre : si son stock bouge entre-temps, la correction est refusée.
 function Correction({ ctx, a, onFermer }) {
   const [compte, setCompte] = useState(fmtNombre(nombre(a.enStock)));
   const [abime, setAbime] = useState(fmtNombre(nombre(a.abime)));
@@ -109,12 +111,12 @@ function Correction({ ctx, a, onFermer }) {
   };
   return (
     <Fenetre titre={`Corriger : ${a.nom}`} onFermer={onFermer}>
-      <Message message={local.message} />
       <div className="mat-ligne">
         <Champ label={`Compté en bon état${a.unite !== "unité" ? ` (${a.unite})` : ""}`}><input inputMode="decimal" value={compte} onChange={(e) => setCompte(e.target.value)} /></Champ>
         <Champ label="Compté abîmé"><input inputMode="decimal" value={abime} onChange={(e) => setAbime(e.target.value)} /></Champ>
       </div>
       <Champ label="Pourquoi"><input value={motif} maxLength={TEXTE_MAX} onChange={(e) => setMotif(e.target.value)} placeholder="Inventaire" /></Champ>
+      <Message message={local.message} />
       <Bouton disabled={local.occupe} onClick={enregistrer}>Enregistrer la correction</Bouton>
     </Fenetre>
   );

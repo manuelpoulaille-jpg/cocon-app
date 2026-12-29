@@ -1,15 +1,15 @@
 import React, { useEffect, useState } from "react";
 import { collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "../../firebase";
-import { ajouterJours, enMs, jourMq, libelleJourLong } from "../../pointage/tempsMq";
+import { ajouterJours, enMs, libelleJourLong } from "../../pointage/tempsMq";
 import {
   annulerDemande, confirmerSortie, envoyerDemande, messageErreur, suivreArticles, suivreMesDemandes, suivreSortiesDuJour, suivreSortiesOuvertes,
 } from "../../materiel/donnees";
 import {
-  NOM_MAX, TECHNICIENS, TEXTE_MAX, chantiersDe, estEntamee, etatDemande, fmtJour, fmtMoment, fmtQte, fmtNombre, libelleChantier,
+  NOM_MAX, TECHNICIENS, TEXTE_MAX, arrondi, chantiersDe, estEntamee, etatDemande, fmtJour, fmtMoment, fmtQte, fmtNombre, libelleChantier,
   lireQuantite, norm, prenomDe, remisDe,
 } from "../../materiel/logique";
-import { Badge, Bouton, Champ, ChoixArticle, Lien, Message, Panneau, Style, useAction, useSuivi } from "./ui";
+import { Badge, Bouton, Champ, Chargement, ChoixArticle, Lien, Message, Panneau, Style, useAction, useAujourdhui, useSuivi } from "./ui";
 
 // Onglet « Matériel » du technicien : ce qu'il reçoit aujourd'hui, ses demandes, une nouvelle demande.
 // Ni prix ni quantité en stock ici.
@@ -23,7 +23,7 @@ export default function MaterielTech({ user, profil }) {
 
 function Espace({ qui, technicien }) {
   const [formulaire, setFormulaire] = useState(false);
-  const aujourdhui = jourMq(Date.now());
+  const aujourdhui = useAujourdhui();
   const articles = useSuivi(suivreArticles(db));
   const demandes = useSuivi(suivreMesDemandes(db, qui.uid));
   const ouvertes = useSuivi(suivreSortiesOuvertes(db));
@@ -48,9 +48,10 @@ function Espace({ qui, technicien }) {
   return (
     <div className="mat"><Style />
       <Message message={action.message} />
-      {miennes.filter((s) => s.jour <= aujourdhui).map((s) => <Recevoir key={s.id} sortie={s} qui={qui} action={action} />)}
+      {miennes.filter((s) => s.jour <= aujourdhui).map((s) => <Recevoir key={s.id} sortie={s} qui={qui} onFini={() => action.dire("C'est enregistré.")} />)}
       {recues.map((s) => (
-        <Panneau key={s.id} titre="Matériel du jour" droite={<Badge ton="vert">Reçu, {fmtMoment(s.confirmeLe)}</Badge>}>
+        <Panneau key={s.id} titre="Matériel du jour" droite={estEntamee(s) ? <Badge ton="vert">Reçu, {fmtMoment(s.confirmeLe)}</Badge> : <Badge ton="rouge">Rien reçu, noté {fmtMoment(s.confirmeLe)}</Badge>}>
+          {!estEntamee(s) && "Le bureau voit que tu n'as rien eu."}
           {s.lignes.filter((l) => remisDe(s, l) > 0).map((l) => <Ligne key={l.id} nom={l.nom} droite={fmtQte(remisDe(s, l), l.unite)} />)}
         </Panneau>
       ))}
@@ -60,8 +61,8 @@ function Espace({ qui, technicien }) {
         </Panneau>
       ))}
       <Panneau titre="Mes demandes" corps={false} droite={<Bouton onClick={() => { action.effacer(); setFormulaire(true); }}>+ Demander</Bouton>}>
-        {demandes.pret && !liste.length && <div className="mat-vide">Aucune demande pour le moment.</div>}
-        {liste.map((d) => <Demande key={d.id} d={d} qui={qui} action={action} />)}
+        {!demandes.pret ? <Chargement /> : !liste.length && <div className="mat-vide">Aucune demande pour le moment.</div>}
+        {liste.map((d) => <Demande key={d.id} d={d} qui={qui} />)}
       </Panneau>
     </div>
   );
@@ -73,10 +74,12 @@ const Ligne = ({ nom, droite }) => (
   </div>
 );
 
-function Demande({ d, qui, action }) {
+function Demande({ d, qui }) {
+  const action = useAction();
   const etat = etatDemande(d);
   const q = fmtQte(d.quantite, d.unite);
-  const detail = d.statut === "remise" ? `${q}, reçue le ${fmtMoment(d.remiseLe)}`
+  const manque = d.statut === "remise" ? arrondi(d.quantite - (d.quantiteRemise ?? d.quantite)) : 0;
+  const detail = d.statut === "remise" ? `${manque > 0 ? `${fmtNombre(d.quantiteRemise)} sur ${q}` : q}, reçue le ${fmtMoment(d.remiseLe)}`
     : d.statut === "commande" && d.livraisonPrevue ? `${q}, livraison prévue le ${fmtJour(d.livraisonPrevue)}`
     : d.statut === "refusee" ? `${d.refuseeNom || "Direction"} : ${d.motif}`
     : `${q}, pour le ${fmtJour(d.jour)}`;
@@ -84,24 +87,35 @@ function Demande({ d, qui, action }) {
     <div style={{ padding: "11px 14px", borderBottom: "0.5px solid #f0ede8" }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}><b style={{ fontSize: 14 }}>{d.nom}</b><Badge {...etat} /></div>
       <span className="mat-note" style={{ fontSize: 12 }}>{detail}</span>
-      {d.statut === "envoyee" && <Lien disabled={action.occupe} onClick={() => action.faire(() => annulerDemande(db, qui, d), "Demande annulée.")}>Annuler la demande</Lien>}
+      {manque > 0 && <span className="mat-note">Il en manquait {fmtQte(manque, d.unite)} : refais une demande si tu en as encore besoin.</span>}
+      {d.statut === "envoyee" && <Lien disabled={action.occupe} onClick={() => action.faire(() => annulerDemande(db, qui, d))}>Annuler la demande</Lien>}
+      <Message message={action.message} />
     </div>
   );
 }
 
 // Fiche préparée par le bureau : le technicien confirme ce qu'il a en main
-function Recevoir({ sortie, qui, action }) {
+function Recevoir({ sortie, qui, onFini }) {
+  const action = useAction();
   const [detail, setDetail] = useState(false);
   const [quantites, setQuantites] = useState({});
   const [manque, setManque] = useState("");
-  const entamee = estEntamee(sortie);   // confirmation coupée en route : on la termine
+  const [commence, setCommence] = useState(false);
+  // Confirmation coupée en route, l'application a été rechargée : ce qu'il avait tapé est perdu. On lui
+  // redemande chaque quantité au lieu de supposer qu'il a tout reçu.
+  const reprise = estEntamee(sortie) && !commence;
+  const saisie = detail || reprise;
   const aFaire = sortie.lignes.filter((l) => !remisDe(sortie, l));
+  const valeur = (l) => quantites[l.id] ?? (reprise ? "" : fmtNombre(l.quantite));
   const tout = () => Object.fromEntries(aFaire.map((l) => [l.id, l.quantite]));
-  const confirmer = (recus, texte) => action.faire(() => confirmerSortie(db, qui, sortie, recus, texte), "C'est enregistré.");
+  const confirmer = async (recus, texte) => {
+    setCommence(true);
+    if (await action.faire(() => confirmerSortie(db, qui, sortie, recus, texte))) onFini();
+  };
   const partiel = () => {
     const recus = {};
     for (const l of aFaire) {
-      const q = lireQuantite(quantites[l.id] ?? fmtNombre(l.quantite), l.unite, { zero: true });
+      const q = lireQuantite(valeur(l), l.unite, { zero: true });
       if (q === null || q > l.quantite) return action.alerter(`${l.nom} : quantité à corriger (${fmtQte(l.quantite, l.unite)} au plus).`);
       recus[l.id] = q;
     }
@@ -111,24 +125,25 @@ function Recevoir({ sortie, qui, action }) {
     <Panneau titre="Matériel du jour">
       <p style={{ margin: "0 0 8px", color: "#666" }}>{libelleJourLong(sortie.jour)}{sortie.creeNom ? `, remis par ${sortie.creeNom}` : ""}</p>
       {sortie.lignes.map((l) => (
-        <Ligne key={l.id} nom={l.nom} droite={detail && !remisDe(sortie, l)
+        <Ligne key={l.id} nom={l.nom} droite={saisie && !remisDe(sortie, l)
           ? <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <input className="court" inputMode="decimal" aria-label={`Reçu : ${l.nom}`} value={quantites[l.id] ?? fmtNombre(l.quantite)}
+              <input className="court" inputMode="decimal" aria-label={`Reçu : ${l.nom}`} value={valeur(l)}
                 onChange={(e) => setQuantites({ ...quantites, [l.id]: e.target.value })} /> sur {fmtQte(l.quantite, l.unite)}
             </span>
           : `${fmtQte(remisDe(sortie, l) || l.quantite, l.unite)}${remisDe(sortie, l) ? ", noté" : ""}`} />
       ))}
-      {detail ? (
+      {saisie ? (
         <>
-          <p style={{ margin: "10px 0", color: "#666" }}>Corrige les quantités. Mets 0 pour ce que tu n'as pas eu.</p>
+          <p style={{ margin: "10px 0", color: reprise ? "#6b4a31" : "#666" }}>{reprise ? "Ta confirmation s'est arrêtée en route. Écris ce que tu as reçu pour le reste, 0 si tu ne l'as pas eu."
+            : "Corrige les quantités. Mets 0 pour ce que tu n'as pas eu."}</p>
           <Champ label="Ce qui manque (facultatif)"><textarea value={manque} maxLength={TEXTE_MAX} onChange={(e) => setManque(e.target.value)} /></Champ>
+          <Message message={action.message} />
           <Bouton genre="large" disabled={action.occupe} onClick={partiel}>{action.occupe ? "Enregistrement…" : "Confirmer ce que j'ai reçu"}</Bouton>
-          <div style={{ height: 8 }} />
-          <Bouton genre="clair large" disabled={action.occupe} onClick={() => setDetail(false)}>Retour</Bouton>
+          {!reprise && <><div style={{ height: 8 }} /><Bouton genre="clair large" disabled={action.occupe} onClick={() => setDetail(false)}>Retour</Bouton></>}
         </>
       ) : (
         <div style={{ marginTop: 14 }}>
-          {entamee && <p style={{ color: "#6b4a31", marginBottom: 10 }}>Ta confirmation s'est arrêtée en route. Termine-la.</p>}
+          <Message message={action.message} />
           <Bouton genre="large" disabled={action.occupe} onClick={() => confirmer(tout(), "")}>{action.occupe ? "Enregistrement…" : "J'ai tout reçu"}</Bouton>
           <div style={{ height: 8 }} />
           <Bouton genre="clair large" disabled={action.occupe} onClick={() => setDetail(true)}>Il manque quelque chose</Bouton>

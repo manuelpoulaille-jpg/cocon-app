@@ -3,10 +3,10 @@ import { db } from "../../firebase";
 import { jourMq } from "../../pointage/tempsMq";
 import { messageErreur, renvoyerCommande, suivreArticles, suivreCommandes, suivreDemandesOuvertes, suivreSortiesOuvertes, validerCommande } from "../../materiel/donnees";
 import {
-  TEXTE_MAX, aCommander, demandeArrivee, equipementsDehors, fmtJour, fmtPrix, fmtQte, quantitesCommandees, quantitesPreparees,
+  BUREAU, TEXTE_MAX, aCommander, demandeArrivee, disponible, equipementsDehors, fmtJour, fmtPrix, fmtQte, quantitesCommandees, quantitesPreparees,
   retoursEnRetard, sousSeuil, totalCommande,
 } from "../../materiel/logique";
-import { Badge, Bouton, Champ, Fenetre, Message, Panneau, Style, useAction, useSuivi } from "./ui";
+import { Badge, Bouton, Champ, Chargement, Fenetre, Message, Panneau, Style, useAction, useAujourdhui, useSuivi } from "./ui";
 import Demandes from "./Demandes";
 import Commandes from "./Commandes";
 import Sorties from "./Sorties";
@@ -14,14 +14,15 @@ import Stock from "./Stock";
 
 // Matériel, côté bureau et direction. admin : validation des commandes, refus d'une demande, seuils.
 export default function MaterielEspace({ user, profil, admin = false }) {
-  const aujourdhui = jourMq(Date.now());
+  const aujourdhui = useAujourdhui();
   const annee = Number(aujourdhui.slice(0, 4));
   const nom = (profil?.prenom || "").trim() || (admin ? "Direction" : "Bureau");
   const qui = { uid: user.uid, nom, nomComplet: [profil?.prenom, profil?.nom].filter(Boolean).join(" ").trim() || nom };
 
   const [onglet, setOnglet] = useState(admin ? "accueil" : "demandes");
-  const [bonOuvert, setBonOuvert] = useState(null);   // numéro du bon affiché, « nouveau » ou null
-  const [jour, setJour] = useState(aujourdhui);
+  const [bon, setBon] = useState({ ouvert: null, attente: null });   // ouvert : numéro affiché, « nouveau » ou null
+  const [bonModifie, setBonModifie] = useState(false);                // saisie pas encore enregistrée
+  const [jourChoisi, setJour] = useState(null);                       // null : aujourd'hui, même après minuit
   const articles = useSuivi(suivreArticles(db));
   const demandes = useSuivi(suivreDemandesOuvertes(db));
   const sorties = useSuivi(suivreSortiesOuvertes(db));
@@ -30,36 +31,47 @@ export default function MaterielEspace({ user, profil, admin = false }) {
 
   const erreur = articles.erreur || demandes.erreur || sorties.erreur || commandes.erreur;
   if (erreur) return <div className="mat"><Style /><Message message={{ texte: messageErreur(erreur), erreur: true }} /></div>;
-  if (![articles, demandes, sorties, commandes].every((x) => x.pret)) return <div className="mat"><Style /><div className="mat-vide">Chargement…</div></div>;
+  if (![articles, demandes, sorties, commandes].every((x) => x.pret)) return <div className="mat"><Style /><Chargement /></div>;
 
-  const aTraiter = demandes.docs.filter((d) => d.statut === "envoyee" || demandeArrivee(d, commandes.docs));
+  const preparees = quantitesPreparees(sorties.docs);
+  const dispo = (id) => disponible(articles.docs.find((a) => a.id === id), preparees);
+  const aTraiter = demandes.docs.filter((d) => d.statut === "envoyee" || demandeArrivee(d, commandes.docs, dispo));
   const quantites = quantitesCommandees(commandes.docs);
   const aller = (o) => { action.effacer(); setOnglet(o); };
+  // Change de bon. Une saisie pas enregistrée n'est jamais perdue sans question (voir Commandes).
+  const ouvrirBon = (id, sur = false) => setBon((b) => (bonModifie && !sur && id !== b.ouvert ? { ...b, attente: { id } } : { ouvert: id, attente: null }));
   const ctx = {
     qui, admin, action, aujourdhui, annee, aTraiter, quantites,
     articles: articles.docs, demandes: demandes.docs, sorties: sorties.docs, commandes: commandes.docs,
-    preparees: quantitesPreparees(sorties.docs),
-    ouvrirBon: (id) => { setBonOuvert(id); setOnglet("commandes"); },
-    ouvrirJour: (j) => { setJour(j); setOnglet("sorties"); },
+    preparees, bonModifie,
+    ouvrirBon: (id) => { ouvrirBon(id); setOnglet("commandes"); },
+    ouvrirJour: (j) => { setJour(j === aujourdhui ? null : j); setOnglet("sorties"); },
   };
+  // Ce qui attend la personne connectée : la direction valide ; le bureau corrige un bon renvoyé et passe
+  // la commande d'un bon validé
+  const bons = commandes.docs.filter((c) => (admin ? c.statut === "a-valider" : c.statut === "validee" || (c.statut === "brouillon" && c.renvoi)));
+  const compte = (l) => (l.length ? ` (${l.length})` : "");
   const onglets = [
     ...(admin ? [["accueil", "Vue d'ensemble"]] : []),
-    ["demandes", `Demandes${aTraiter.length ? ` (${aTraiter.length})` : ""}`],
-    ["commandes", "Bons de commande"], ["sorties", "Sorties et retours"], ["stock", "Stock"],
+    ["demandes", `Demandes${compte(aTraiter)}`], ["commandes", `Bons de commande${compte(bons)}`],
+    ["sorties", "Sorties et retours"], ["stock", `Stock${compte(aCommander(articles.docs, quantites))}`],
   ];
   return (
     <div className="mat"><Style />
       <div className="mat-onglets" role="tablist">
         {onglets.map(([k, label]) => (
           <button key={k} type="button" role="tab" aria-selected={onglet === k} className={`mat-onglet ${onglet === k ? "actif" : ""}`}
-            onClick={() => { if (k === "commandes") setBonOuvert(null); aller(k); }}>{label}</button>
+            onClick={() => aller(k)}>{label}</button>
         ))}
       </div>
-      <Message message={action.message} />
+      {!(onglet === "commandes" && bon.ouvert) && <Message message={action.message} />}
       {onglet === "accueil" && <Accueil ctx={ctx} aller={aller} />}
       {onglet === "demandes" && <Demandes ctx={ctx} />}
-      {onglet === "commandes" && <Commandes ctx={ctx} ouvert={bonOuvert} setOuvert={setBonOuvert} />}
-      {onglet === "sorties" && <Sorties ctx={ctx} jour={jour} setJour={setJour} />}
+      {/* Gardé en place sous les autres onglets : un bon en cours de saisie n'est pas perdu */}
+      <div style={{ display: onglet === "commandes" ? "block" : "none" }}>
+        <Commandes ctx={ctx} bon={bon} ouvrir={ouvrirBon} rester={() => setBon({ ...bon, attente: null })} onModifie={setBonModifie} />
+      </div>
+      {onglet === "sorties" && <Sorties ctx={ctx} jour={jourChoisi || aujourdhui} setJour={(j) => setJour(j === aujourdhui ? null : j)} />}
       {onglet === "stock" && <Stock ctx={ctx} />}
     </div>
   );
@@ -89,9 +101,9 @@ function Accueil({ ctx, aller }) {
           {c.lignes.map((l) => <div key={l.id} style={{ padding: "3px 0" }}>{l.nom}, {fmtQte(l.quantite, l.unite)}</div>)}
           <p style={{ fontSize: 18, fontWeight: 700, margin: "10px 0 0" }}>{fmtPrix(totalCommande(c))} HT</p>
           <div className="mat-actions">
-            <Bouton disabled={action.occupe} onClick={() => action.faire(() => validerCommande(db, qui, c), `${c.id} est validé.`)}>Valider la commande</Bouton>
+            <Bouton disabled={action.occupe} onClick={() => action.faire(() => validerCommande(db, qui, c), `${c.id} est validé. ${BUREAU} peut l'envoyer au fournisseur.`)}>Valider la commande</Bouton>
             <Bouton genre="clair" onClick={() => ouvrirBon(c.id)}>Modifier</Bouton>
-            <Bouton genre="clair" onClick={() => { setTexte(""); setRenvoi(c); }}>Renvoyer</Bouton>
+            <Bouton genre="rouge" onClick={() => { action.effacer(); setTexte(""); setRenvoi(c); }}>Renvoyer à {BUREAU}</Bouton>
           </div>
         </Panneau>
       ))}
@@ -106,10 +118,10 @@ function Accueil({ ctx, aller }) {
         <Panneau titre="À commander">{aCommander(articles, quantites).map((a) => <div key={a.id} style={{ padding: "4px 0" }}>{a.nom} : {fmtQte(a.enStock, a.unite)} en stock, seuil {fmtQte(a.seuil, a.unite)}</div>)}</Panneau>
       )}
       {renvoi && (
-        <Fenetre titre={`Renvoyer ${renvoi.id}`} onFermer={() => setRenvoi(null)}>
-          <Message message={action.message} />
+        <Fenetre titre={`Renvoyer ${renvoi.id} à ${BUREAU}`} onFermer={() => setRenvoi(null)}>
           <Champ label="Ce qu'il faut changer"><textarea value={texte} maxLength={TEXTE_MAX} onChange={(e) => setTexte(e.target.value)} /></Champ>
-          <Bouton disabled={action.occupe || !texte.trim()} onClick={async () => { if (await action.faire(() => renvoyerCommande(db, qui, renvoi, texte), `${renvoi.id} est renvoyé au bureau.`)) setRenvoi(null); }}>Renvoyer</Bouton>
+          <Message message={action.message} />
+          <Bouton disabled={action.occupe || !texte.trim()} onClick={async () => { if (await action.faire(() => renvoyerCommande(db, qui, renvoi, texte), `${renvoi.id} est renvoyé à ${BUREAU}.`)) setRenvoi(null); }}>Renvoyer</Bouton>
         </Fenetre>
       )}
     </>

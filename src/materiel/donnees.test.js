@@ -2,14 +2,16 @@ import {
   annulerCommande, annulerDemande, annulerSortie, chargerListeDepart, cloturerCommande, confirmerSortie, corrigerStock,
   creerArticle, enregistrerCommande, enregistrerSortie, envoyerDemande, modifierArticle, noterCommandee, noterLivraison,
   noterRetours, refuserDemande, renvoyerCommande, reprendreCommande, suivreCommandes, suivreMouvements, suivreMesDemandes,
-  suivreSortiesOuvertes, validerCommande, messageErreur,
+  suivreArticles, suivreSortiesOuvertes, reglages, remettreATraiter, validerCommande, messageErreur,
 } from "./donnees";
-import { EQUIPEMENT, CONSOMMABLE, LISTE_DEPART } from "./logique";
-import { faux, lireTout, lireUn, reinitialiser, setDoc, updateDoc, deleteDoc, doc } from "./test/fauxFirestore.testutil";
+import { EQUIPEMENT, CONSOMMABLE, LISTE_DEPART, demandeArrivee, equipementsDehors } from "./logique";
+import { faux, lireTout, lireUn, reinitialiser, serverTimestamp, setDoc, updateDoc, deleteDoc, doc, writeBatch } from "./test/fauxFirestore.testutil";
 
 jest.mock("firebase/firestore", () => require("./test/fauxFirestore.testutil"));
 
 const db = {};
+reglages.attente = 0;
+const maintenant = serverTimestamp();
 const DIMITRI = { uid: "u-d", nom: "Dimitri" };
 const GEORGES = { uid: "u-g", nom: "Georges" };
 const EMILIE = { uid: "u-e", nom: "Emilie" };
@@ -132,10 +134,9 @@ test("il manque quelque chose : la ligne absente ne sort pas du stock et la dema
   comme(EMILIE);
   const s = await enregistrerSortie(db, EMILIE, null, { technicien: "Georges", jour: J, lignes: [ligne("l1", a, 4, { demande: da }), ligne("l2", b, 1.5, { demande: dbb }), ligne("l3", c, 1)] });
   comme(GEORGES);
-  await expect(confirmerSortie(db, GEORGES, lire("materielSorties", s), {})).rejects.toThrow("Rien n'est coché");
   await confirmerSortie(db, GEORGES, lire("materielSorties", s), { l1: 3, l2: 0, l3: 0 }, "Pas de raticide");
   expect([stock(a), stock(b), stock(c)]).toEqual([7, 6, 0]);
-  expect(lireUn("materielDemandes", da).statut).toBe("remise");
+  expect(lireUn("materielDemandes", da)).toMatchObject({ statut: "remise", quantite: 4, quantiteRemise: 3 });
   expect(lireUn("materielDemandes", dbb)).toMatchObject({ statut: "envoyee", sortie: "" });
   expect(lireUn("materielSorties", s)).toMatchObject({ statut: "remise", manque: "Pas de raticide", remis: { l1: 3 } });
   comme(EMILIE);
@@ -199,7 +200,7 @@ test("bon validé : plus rien ne change, même pour la direction", async () => {
   const c = lireUn("materielCommandes", id);
   for (const qui of [EMILIE, MANUEL]) {
     comme(qui);
-    const maj = { majPar: qui.uid, version: c.version + 1, majLe: { __serveur: true } };
+    const maj = { majPar: qui.uid, version: c.version + 1, majLe: maintenant };
     await refuse(updateDoc(doc(db, "materielCommandes", id), { ...maj, port: 500 }));
     await refuse(updateDoc(doc(db, "materielCommandes", id), { ...maj, statut: "commandee", lignes: [] }));
     await refuse(updateDoc(doc(db, "materielCommandes", id), { ...maj, statut: "brouillon" }));
@@ -220,7 +221,7 @@ test("le bureau ne peut pas créer un bon déjà validé, ni refuser une demande
   await refuse(modifierArticle(db, lire("materielArticles", a), { seuil: 4 }));
   await refuse(creerArticle(db, EMILIE, { nom: "X", categorie: CONSOMMABLE, unite: "unité", seuil: 2 }));
   await modifierArticle(db, lire("materielArticles", a), { nom: "Gants nitrile" });
-  const base = { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBC("l1", a, 1, 1)], recu: {}, version: 1, creeNom: "", creePar: "u-e", majPar: "u-e", creeLe: { __serveur: true }, majLe: { __serveur: true } };
+  const base = { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBC("l1", a, 1, 1)], recu: {}, version: 1, creeNom: "", creePar: "u-e", majPar: "u-e", creeLe: maintenant, majLe: maintenant };
   await refuse(setDoc(doc(db, "materielCommandes", "BC-2027-001"), { ...base, statut: "validee" }));
   await refuse(setDoc(doc(db, "materielCommandes", "BC-2027-001"), { ...base, statut: "a-valider", valideePar: "u-m" }));
   await refuse(setDoc(doc(db, "materielCommandes", "commande"), { ...base, statut: "brouillon" }));
@@ -284,9 +285,8 @@ test("livraison : jamais plus que commandé ; un bon livré en partie se clôtur
 test("liste de départ : ajoutée une seule fois, stock à zéro", async () => {
   comme(EMILIE);
   await creerArticle(db, EMILIE, { nom: "  gants ", categorie: CONSOMMABLE, unite: "paire", seuil: 0 });
-  const connus = lireTout("materielArticles");
-  expect(await chargerListeDepart(db, EMILIE, connus)).toBe(LISTE_DEPART.length - 1);
-  expect(await chargerListeDepart(db, EMILIE, lireTout("materielArticles"))).toBe(0);
+  expect(await chargerListeDepart(db, EMILIE)).toBe(LISTE_DEPART.length - 1);
+  expect(await chargerListeDepart(db, EMILIE)).toBe(0);
   expect(lireTout("materielArticles").every((x) => x.enStock === 0)).toBe(true);
 });
 
@@ -299,6 +299,276 @@ test("le stock ne bouge pas sans une ligne du journal qui lui correspond", async
   const m = lireTout("materielMouvements")[0];
   await refuse(updateDoc(doc(db, "materielMouvements", m.id), { delta: 1 }));
   await refuse(deleteDoc(doc(db, "materielMouvements", m.id)));
-  await refuse(setDoc(doc(db, "materielMouvements", "seul"), { ...m, id: "seul", par: "u-e", creeLe: { __serveur: true } }));
+  await refuse(setDoc(doc(db, "materielMouvements", "seul"), { ...m, id: "seul", par: "u-e", creeLe: maintenant }));
   await refuse(corrigerStock(db, EMILIE, lire("materielArticles", a), { delta: 1, motif: "ok" }));
+});
+
+// ── Défauts trouvés à la relecture du 29/12/2026 ──────────────────────────────
+const suivant = (coll, id, qui) => ({ version: lireUn(coll, id).version + 1, majLe: maintenant, majPar: qui.uid });
+async function bonCommande(lignes, statut = "commandee", plus = {}) {
+  comme(EMILIE);
+  const id = await enregistrerCommande(db, EMILIE, null, { fournisseur: "F", livraisonPrevue: "2027-01-22", port: 0, lignes, ...plus }, { annee: 2027, envoyer: true });
+  if (statut === "a-valider") return id;
+  comme(MANUEL);
+  await validerCommande(db, MANUEL, lire("materielCommandes", id));
+  comme(EMILIE);
+  if (statut === "commandee") await noterCommandee(db, EMILIE, lire("materielCommandes", id), "2027-01-22");
+  return id;
+}
+async function sortie(technicien, lignes) {
+  comme(EMILIE);
+  return enregistrerSortie(db, EMILIE, null, { technicien, jour: J, lignes });
+}
+const enPanneApres = (nb) => { let k = 0; faux.coupure = () => { k += 1; if (k > nb) throw Object.assign(new Error("panne"), { code: "unavailable" }); }; };
+
+test("rien reçu du tout : la fiche se ferme, le message reste, la demande revient au bureau", async () => {
+  const a = await article("Harnais", 1, { categorie: EQUIPEMENT });
+  const d = await demande(GEORGES, a, 1);
+  const s = await sortie("Georges", [ligne("l1", a, 1, { demande: d })]);
+  comme(GEORGES);
+  await confirmerSortie(db, GEORGES, lire("materielSorties", s), { l1: 0 }, "Pas de harnais au dépôt");
+  expect(stock(a)).toBe(1);
+  expect(lireUn("materielSorties", s)).toMatchObject({ statut: "rendue", remis: {}, manque: "Pas de harnais au dépôt" });
+  expect(lireUn("materielDemandes", d)).toMatchObject({ statut: "envoyee", sortie: "" });
+});
+
+test("livraison ou retours coupés par le réseau : le deuxième appui ne compte rien deux fois", async () => {
+  const [a, b] = [await article("Gants"), await article("Masques")];
+  const id = await bonCommande([ligneBC("l1", a, 10, 2), ligneBC("l2", b, 5, 1)]);
+  const vu = lire("materielCommandes", id);
+  enPanneApres(1);
+  await expect(noterLivraison(db, EMILIE, vu, { l1: 4, l2: 5 })).rejects.toMatchObject({ code: "unavailable" });
+  faux.coupure = null;
+  await noterLivraison(db, EMILIE, vu, { l1: 4, l2: 5 });
+  expect([stock(a), stock(b), lireUn("materielCommandes", id).statut]).toEqual([4, 5, "commandee"]);
+  // Le reste arrive : le bon se termine, et un appui de trop ne change rien
+  const reste = lire("materielCommandes", id);
+  await noterLivraison(db, EMILIE, reste, { l1: 6 });
+  await noterLivraison(db, EMILIE, reste, { l1: 6 });
+  expect([stock(a), lireUn("materielCommandes", id).statut]).toEqual([10, "recue"]);
+  // Un autre écran a noté autre chose entre-temps : refus
+  await expect(noterLivraison(db, EMILIE, vu, { l1: 3 })).rejects.toThrow("vient de changer");
+
+  const r = await article("Rallonge", 4, { categorie: EQUIPEMENT });
+  const s = await sortie("Georges", [ligne("l1", r, 4), ligne("l2", b, 2)]);
+  await confirmerSortie(db, EMILIE, lire("materielSorties", s), { l1: 4, l2: 2 });
+  const dehors = lire("materielSorties", s);
+  enPanneApres(1);
+  await expect(noterRetours(db, EMILIE, dehors, { l1: { rendu: 2 }, l2: { rendu: 0 } })).rejects.toMatchObject({ code: "unavailable" });
+  faux.coupure = null;
+  await noterRetours(db, EMILIE, dehors, { l1: { rendu: 2 }, l2: { rendu: 0 } });
+  expect(stock(r)).toBe(2);
+  expect(lireUn("materielSorties", s)).toMatchObject({ statut: "remise", retours: { l1: { rendu: 2, n: 1 }, l2: { n: 1 } } });
+  expect(equipementsDehors([lire("materielSorties", s)], "2027-01-13")).toHaveLength(1);
+});
+
+test("réponse perdue : rejoué par Firestore, rien n'est créé en double", async () => {
+  const a = await article("Gants", 9);
+  comme(DIMITRI);
+  faux.rejouer = 1;
+  await envoyerDemande(db, DIMITRI, { technicien: "Dimitri", jour: J, lignes: [{ article: a, nom: "Gants", unite: "unité", quantite: 1 }, { article: "", nom: "Lampe", unite: "unité", quantite: 1 }] });
+  expect(lireTout("materielDemandes")).toHaveLength(2);
+  comme(EMILIE);
+  faux.rejouer = 1;
+  await enregistrerSortie(db, EMILIE, null, { technicien: "Dimitri", jour: J, lignes: [ligne("l1", a, 1)] });
+  expect(lireTout("materielSorties")).toHaveLength(1);
+  const contenu = { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBC("l1", a, 3, 2)] };
+  faux.rejouer = 1;
+  expect(await enregistrerCommande(db, EMILIE, null, contenu, { annee: 2027 })).toBe("BC-2027-001");
+  expect(await enregistrerCommande(db, EMILIE, null, contenu, { annee: 2027 })).toBe("BC-2027-002");
+  expect(lireTout("materielCommandes")).toHaveLength(2);
+  faux.rejouer = 1;
+  await chargerListeDepart(db, EMILIE);
+  expect(lireTout("materielArticles")).toHaveLength(LISTE_DEPART.length);
+});
+
+test("deux techniciens confirment le même article en même temps : le second passe quand même", async () => {
+  const a = await article("Gants", 10);
+  const s = await sortie("Georges", [ligne("l1", a, 3)]);
+  comme(GEORGES);
+  let k = 0;
+  faux.coupure = () => { k += 1; if (k === 1) faux.docs.set(`materielArticles/${a}`, { ...lireUn("materielArticles", a), enStock: 8, dernierMouvement: "autre" }); };
+  await confirmerSortie(db, GEORGES, lire("materielSorties", s), { l1: 3 });
+  faux.coupure = null;
+  expect(stock(a)).toBe(5);
+});
+
+test("beaucoup de demandes sur une fiche ou un bon : les limites de Firestore sont respectées", async () => {
+  const a = await article("Gants", 40);
+  const demandes = [];
+  for (let i = 0; i < 12; i += 1) demandes.push(await demande(DIMITRI, a, 1));
+  const etats = () => [...new Set(demandes.map((d) => lireUn("materielDemandes", d).statut))];
+  const parDemande = demandes.map((d, i) => ligne(`l${i + 1}`, a, 1, { demande: d }));
+  comme(EMILIE);
+  await expect(enregistrerSortie(db, EMILIE, null, { technicien: "Dimitri", jour: J, lignes: parDemande })).rejects.toThrow("en plusieurs fois");
+  const s = await enregistrerSortie(db, EMILIE, null, { technicien: "Dimitri", jour: J, lignes: parDemande.slice(0, 8) });
+  await enregistrerSortie(db, EMILIE, lire("materielSorties", s), { technicien: "Dimitri", jour: J, lignes: parDemande });
+  await annulerSortie(db, EMILIE, lire("materielSorties", s));
+  expect(etats()).toEqual(["envoyee"]);
+
+  const contenu = (n) => ({ fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBC("l1", a, 12, 1, demandes.slice(0, n))] });
+  const bon = async () => {
+    comme(EMILIE);
+    const id = await enregistrerCommande(db, EMILIE, null, contenu(8), { annee: 2027 });
+    await enregistrerCommande(db, EMILIE, lire("materielCommandes", id), contenu(12), { envoyer: true });
+    comme(MANUEL);
+    await validerCommande(db, MANUEL, lire("materielCommandes", id));
+    await noterCommandee(db, MANUEL, lire("materielCommandes", id), "2027-01-22");
+    return id;
+  };
+  const b1 = await bon();
+  expect(demandes.every((d) => lireUn("materielDemandes", d).livraisonPrevue === "2027-01-22")).toBe(true);
+  await annulerCommande(db, MANUEL, lire("materielCommandes", b1));
+  expect(etats()).toEqual(["envoyee"]);
+  const b2 = await bon();
+  await noterLivraison(db, MANUEL, lire("materielCommandes", b2), { l1: 5 });
+  await cloturerCommande(db, MANUEL, lire("materielCommandes", b2));
+  expect(etats()).toEqual(["envoyee"]);
+
+  comme(EMILIE);
+  const s2 = await enregistrerSortie(db, EMILIE, null, { technicien: "Dimitri", jour: J, lignes: parDemande.slice(0, 8) });
+  await enregistrerSortie(db, EMILIE, lire("materielSorties", s2), { technicien: "Dimitri", jour: J, lignes: parDemande });
+  comme(DIMITRI);
+  const recus = Object.fromEntries(parDemande.map((l) => [l.id, 1]));
+  enPanneApres(13);   // 12 lignes et le premier lot de demandes passent, pas la fin
+  await expect(confirmerSortie(db, DIMITRI, lire("materielSorties", s2), recus)).rejects.toMatchObject({ code: "unavailable" });
+  faux.coupure = null;
+  expect(lireUn("materielSorties", s2).statut).toBe("preparee");
+  await confirmerSortie(db, DIMITRI, lire("materielSorties", s2), recus);
+  expect([lireUn("materielSorties", s2).statut, stock(a), etats()]).toEqual(["remise", 33, ["remise"]]);
+});
+
+test("bon clôturé sans tout recevoir, ou article parti ailleurs : la demande redevient à traiter", async () => {
+  const [a, h] = [await article("Gants"), await article("Harnais", 0, { categorie: EQUIPEMENT })];
+  const [dg, dh] = [await demande(DIMITRI, a, 2), await demande(GEORGES, h, 1)];
+  const id = await bonCommande([ligneBC("l1", a, 6, 2, [dg]), ligneBC("l2", h, 1, 95, [dh])]);
+  await noterLivraison(db, EMILIE, lire("materielCommandes", id), { l1: 4 });
+  const arrivee = (d, dispo) => demandeArrivee(lire("materielDemandes", d), lireTout("materielCommandes"), () => dispo);
+  expect([arrivee(dg, 4), arrivee(dg, 1), arrivee(dh, 0)]).toEqual([true, false, false]);
+  await cloturerCommande(db, EMILIE, lire("materielCommandes", id));
+  for (const d of [dg, dh]) expect(lireUn("materielDemandes", d)).toMatchObject({ statut: "envoyee", commande: "", livraisonPrevue: "" });
+
+  const id2 = await bonCommande([ligneBC("l1", h, 1, 95, [dh])]);
+  await noterLivraison(db, EMILIE, lire("materielCommandes", id2), { l1: 1 });
+  expect(arrivee(dh, 0)).toBe(true);
+  await remettreATraiter(db, EMILIE, lire("materielDemandes", dh));
+  expect(lireUn("materielDemandes", dh)).toMatchObject({ statut: "envoyee", commande: "" });
+});
+
+test("bon annulé pendant que la demande est dans une fiche : la fiche annulée la remet à traiter", async () => {
+  const a = await article("Gants", 5);
+  const d = await demande(DIMITRI, a, 2);
+  const id = await bonCommande([ligneBC("l1", a, 6, 2, [d])], "a-valider");
+  const s = await sortie("Dimitri", [ligne("l1", a, 2, { demande: d })]);
+  await annulerCommande(db, EMILIE, lire("materielCommandes", id));
+  expect(lireUn("materielDemandes", d)).toMatchObject({ statut: "prete", sortie: s, commande: "" });
+  await annulerSortie(db, EMILIE, lire("materielSorties", s));
+  expect(lireUn("materielDemandes", d)).toMatchObject({ statut: "envoyee", commande: "", sortie: "" });
+});
+
+test("bon renvoyé puis corrigé : l'ancien message s'efface à l'envoi", async () => {
+  const a = await article("Gants");
+  const id = await bonCommande([ligneBC("l1", a, 6, 2)], "a-valider");
+  comme(MANUEL);
+  await renvoyerCommande(db, MANUEL, lire("materielCommandes", id), "Trop cher");
+  comme(EMILIE);
+  await refuse(updateDoc(doc(db, "materielCommandes", id), { ...suivant("materielCommandes", id, EMILIE), renvoi: "OK pour moi", renvoiNom: "Manuel" }));
+  const { fournisseur, livraisonPrevue, port, lignes } = lireUn("materielCommandes", id);
+  await enregistrerCommande(db, EMILIE, lire("materielCommandes", id), { fournisseur, livraisonPrevue, port, lignes }, { envoyer: true });
+  await reprendreCommande(db, EMILIE, lire("materielCommandes", id));
+  expect(lireUn("materielCommandes", id)).toMatchObject({ statut: "brouillon", renvoi: "", renvoiNom: "" });
+});
+
+test("bon validé : la date demandée au fournisseur ne bouge plus, et un prix illisible bloque la validation", async () => {
+  const a = await article("Gants");
+  const id = await bonCommande([ligneBC("l1", a, 6, 2)]);
+  await noterCommandee(db, EMILIE, lire("materielCommandes", id), "2027-02-05");
+  expect(lireUn("materielCommandes", id)).toMatchObject({ livraisonPrevue: "2027-02-05", livraisonSouhaitee: "2027-01-22" });
+  const id2 = await bonCommande([ligneBC("l1", a, 6, 2)], "a-valider");
+  faux.docs.set(`materielCommandes/${id2}`, { ...lireUn("materielCommandes", id2), lignes: [ligneBC("l1", a, 10, "950")] });
+  comme(MANUEL);
+  await expect(validerCommande(db, MANUEL, lire("materielCommandes", id2))).rejects.toThrow("prix à corriger");
+  await refuse(updateDoc(doc(db, "materielCommandes", id2), { ...suivant("materielCommandes", id2, MANUEL), statut: "validee", valideeLe: maintenant, valideePar: "u-m", valideeNom: "Manuel", livraisonSouhaitee: "2026-01-01" }));
+});
+
+// Écritures directes, sans passer par l'application
+test("le journal ne peut pas mentir sur l'article, la personne ou le type de mouvement", async () => {
+  const a = await article("Perforateur", 3, { categorie: EQUIPEMENT });
+  const s = await sortie("Dimitri", [ligne("l1", a, 1)]);
+  const essai = (qui, mouvement, fiche = {}) => {
+    comme(qui);
+    const b = writeBatch(db);
+    b.set(doc(db, "materielMouvements", "m1"), { type: "sortie", article: a, nom: "Perforateur", unite: "unité", delta: -1, deltaAbime: 0, sortie: s, ligne: "l1", rang: 0, technicien: "Dimitri", par: qui.uid, parNom: qui.nom, creeLe: maintenant, ...mouvement });
+    b.update(doc(db, "materielArticles", a), { enStock: 2, dernierMouvement: "m1" });
+    b.update(doc(db, "materielSorties", s), { "remis.l1": 1, dernierMouvement: "m1", ...suivant("materielSorties", s, qui), ...fiche });
+    return b.commit();
+  };
+  for (const faussaire of [{ nom: "Gants" }, { unite: "boîte" }, { technicien: "Georges" }, { parNom: "Emilie" }, { perdu: 5 }, { commande: "BC-2027-001" }, { motif: "Pris par Georges" }]) {
+    await refuse(essai(DIMITRI, faussaire));
+  }
+  await essai(DIMITRI, {});
+  const fin = (nom) => updateDoc(doc(db, "materielSorties", s), { ...suivant("materielSorties", s, DIMITRI), statut: "remise", confirmeLe: maintenant, confirmePar: "u-d", confirmeNom: nom, manque: "" });
+  await refuse(fin("Emilie"));
+  await fin("Dimitri");
+  // Un équipement pas rendu ne se solde pas par un retour vide
+  comme(EMILIE);
+  await refuse(noterRetours(db, EMILIE, lire("materielSorties", s), { l1: { rendu: 0 } }));
+  await refuse(creerArticle(db, { uid: "u-e", nom: "Manuel" }, { nom: "X", categorie: CONSOMMABLE, unite: "unité", seuil: 0 }));
+});
+
+test("une demande ne se ferme pas sans remise, et les dates de suivi sont celles du serveur", async () => {
+  const a = await article("Gants", 5);
+  const d = await demande(DIMITRI, a, 2);
+  const changer = (qui, champs) => { comme(qui); return updateDoc(doc(db, "materielDemandes", d), { majLe: maintenant, majPar: qui.uid, ...champs }); };
+  await refuse(changer(EMILIE, { statut: "remise", remiseLe: maintenant, quantiteRemise: 2 }));
+  await refuse(changer(EMILIE, { statut: "commande", commande: "plus tard" }));
+  await refuse(changer(EMILIE, { statut: "prete" }));
+  const s = await sortie("Dimitri", [ligne("l1", a, 2, { demande: d })]);
+  await refuse(changer(EMILIE, { statut: "remise", remiseLe: "hier", quantiteRemise: 2 }));
+  await refuse(changer(DIMITRI, { statut: "commande", sortie: "" }));
+  await refuse(changer(DIMITRI, { statut: "remise", remiseLe: maintenant, quantiteRemise: 2, sortie: "autre" }));
+  expect(lireUn("materielDemandes", d)).toMatchObject({ statut: "prete", sortie: s });
+
+  const id = await bonCommande([ligneBC("l1", a, 6, 2)]);
+  const bon = (champs) => updateDoc(doc(db, "materielCommandes", id), { ...suivant("materielCommandes", id, EMILIE), ...champs });
+  await refuse(bon({ commandeeLe: "2020" }));
+  await refuse(bon({ commandeeLe: maintenant }));
+  await refuse(bon({ statut: "recue", recueLe: "hier" }));
+  await refuse(bon({ statut: "recue", recueLe: maintenant, cloture: true }));   // rien n'est livré
+  await refuse(modifierArticle(db, lire("materielArticles", a), { unite: "boîte" }));
+});
+
+test("l'unité d'un article change pendant une commande : la livraison est refusée", async () => {
+  const a = await article("Gants", 0, { unite: "boîte" });
+  const id = await bonCommande([ligneBC("l1", a, 6, 2)]);
+  await modifierArticle(db, lire("materielArticles", a), { unite: "unité" });
+  await refuse(noterLivraison(db, EMILIE, lire("materielCommandes", id), { l1: 6 }));
+  expect(stock(a)).toBe(0);
+});
+
+test("lecture : une ligne illisible ne bloque pas l'écran, une liste vide du cache n'est pas annoncée", async () => {
+  comme(EMILIE);
+  faux.docs.set("materielCommandes/BC-2027-001", { fournisseur: "F", statut: "brouillon", lignes: [null, { id: "l1", article: "a", demandes: "x" }] });
+  const vu = [];
+  suivreCommandes(db, 2027)((l) => vu.push(l), () => {});
+  await Promise.resolve();
+  expect(vu[0][0].lignes).toEqual([{ id: "l1", article: "a", demandes: [] }]);
+  faux.horsLigne = true;
+  const listes = [];
+  suivreArticles(db)((l) => listes.push(l), () => {});
+  await Promise.resolve();
+  expect(listes).toEqual([]);
+});
+
+test("les règles restent loin de la limite de calcul de Firestore", async () => {
+  // Plus grosse écriture de l'application : la fin du parcours de livraison et de retour
+  const a = await article("Gants", 5);
+  const id = await bonCommande([ligneBC("l1", a, 6, 2)]);
+  await noterLivraison(db, EMILIE, lire("materielCommandes", id), { l1: 6 });
+  const s = await sortie("Dimitri", [ligne("l1", a, 2)]);
+  comme(DIMITRI);
+  await confirmerSortie(db, DIMITRI, lire("materielSorties", s), { l1: 2 });
+  comme(EMILIE);
+  await noterRetours(db, EMILIE, lire("materielSorties", s), { l1: { rendu: 1 } });
+  expect(faux.expressions).toBeLessThan(900);
 });

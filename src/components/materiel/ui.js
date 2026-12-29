@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { messageErreur } from "../../materiel/donnees";
-import { CATEGORIES, CONSOMMABLE, NOM_MAX, UNITES, fmtQte, parNom } from "../../materiel/logique";
+import { CATEGORIES, CONSOMMABLE, NOM_MAX, UNITES, accord, disponible, fmtNombre, fmtQte, parNom } from "../../materiel/logique";
+import { jourMq } from "../../pointage/tempsMq";
 
 // Éléments communs aux écrans « Matériel » (technicien, bureau, direction)
 const CSS = `
@@ -33,7 +34,7 @@ const CSS = `
 .mat-champ>span{display:block;font-size:12px;color:#666;font-weight:500;margin-bottom:4px}
 .mat input:not([type=checkbox]),.mat select,.mat textarea{width:100%;padding:9px 10px;font-size:14px;border:1px solid #ddd;border-radius:8px;background:white;color:#1a1a1a;font-family:inherit}
 .mat textarea{min-height:60px;resize:vertical}
-.mat .court{width:90px}
+.mat input.court{width:90px;flex:none}
 .mat-ligne{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
 .mat-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .mat-msg{padding:10px 14px;border-radius:8px;margin-bottom:12px;background:#e1f5ee;color:#0e6b50}
@@ -73,14 +74,39 @@ export const Champ = ({ label, children }) => <label className="mat-champ"><span
 export const Bouton = ({ genre = "", ...p }) => <button type="button" className={`mat-btn ${genre}`} {...p} />;
 export const Lien = (p) => <button type="button" className="mat-lien" {...p} />;
 
-export function Fenetre({ titre, onFermer, children }) {
+export function Fenetre({ titre, onFermer, fermer = "Fermer", children }) {
   return (
     <div className="mat-voile" role="dialog" aria-label={titre}>
       <div className="mat-fenetre"><h3>{titre}</h3>{children}
-        <div className="mat-actions"><Bouton genre="clair" onClick={onFermer}>Fermer</Bouton></div>
+        <div className="mat-actions"><Bouton genre="clair" onClick={onFermer}>{fermer}</Bouton></div>
       </div>
     </div>
   );
+}
+
+export const Chargement = () => <div className="mat-vide">Chargement… Si ça dure, vérifie le réseau.</div>;
+
+// Si l'écran Matériel plante, seul cet onglet affiche un message : le reste de l'application continue
+export class Garde extends React.Component {
+  state = { plante: false };
+  static getDerivedStateFromError() { return { plante: true }; }
+  componentDidCatch(e) { console.warn("Matériel :", e); }
+  render() {
+    if (!this.state.plante) return this.props.children;
+    return <div className="mat"><Style /><Panneau>Cette page n'a pas pu s'afficher. <Lien onClick={() => window.location.reload()}>Recharger l'application</Lien></Panneau></div>;
+  }
+}
+
+// Jour en cours en Martinique. Suit le passage de minuit, même si l'application est restée ouverte.
+export function useAujourdhui() {
+  const [jour, setJour] = useState(() => jourMq(Date.now()));
+  useEffect(() => {
+    const voir = () => setJour(jourMq(Date.now()));
+    const minuterie = setInterval(voir, 60000);
+    document.addEventListener("visibilitychange", voir);
+    return () => { clearInterval(minuterie); document.removeEventListener("visibilitychange", voir); };
+  }, []);
+  return jour;
 }
 
 // Suivi en direct d'une liste. cle : la lecture recommence quand elle change.
@@ -113,21 +139,27 @@ export function useAction() {
     } finally { enCours.current = false; setOccupe(false); }
   };
   const alerter = (texte) => { setMessage({ texte, erreur: true }); return false; };
-  return { occupe, message, faire, alerter, effacer: () => setMessage(null) };
+  return { occupe, message, faire, alerter, dire: (texte) => setMessage({ texte }), effacer: () => setMessage(null) };
 }
 export const Message = ({ message }) => (message
   ? <div className={`mat-msg ${message.erreur ? "erreur" : ""}`} role={message.erreur ? "alert" : "status"}>{message.texte}</div> : null);
 
 export const actifs = (articles) => articles.filter((a) => a.actif !== false).sort(parNom);
-// Liste des articles en usage. avecStock : quantité affichée à côté du nom (bureau seulement).
-export function ChoixArticle({ articles, value, onChange, avecStock, libre, label = "Article" }) {
+const enStock = (a, preparees) => {
+  const libre = disponible(a, preparees);
+  return libre === a.enStock ? `${fmtQte(a.enStock, a.unite)} en stock`
+    : `${fmtNombre(Math.max(0, libre))} ${accord("disponible", libre)} sur ${fmtQte(a.enStock, a.unite)}`;
+};
+// Liste des articles en usage. preparees : le stock s'affiche à côté du nom (bureau seulement), moins ce
+// qui attend déjà dans une fiche de sortie.
+export function ChoixArticle({ articles, value, onChange, preparees, libre, label = "Article" }) {
   return (
     <select aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
       <option value="">Choisir un article</option>
       {CATEGORIES.map((c) => (
         <optgroup key={c} label={c === CONSOMMABLE ? "Consommables" : "Équipement"}>
           {actifs(articles).filter((a) => a.categorie === c).map((a) => (
-            <option key={a.id} value={a.id}>{a.nom}{avecStock ? ` (${fmtQte(a.enStock, a.unite)} en stock)` : ""}</option>
+            <option key={a.id} value={a.id}>{a.nom}{preparees ? ` (${enStock(a, preparees)})` : ""}</option>
           ))}
         </optgroup>
       ))}

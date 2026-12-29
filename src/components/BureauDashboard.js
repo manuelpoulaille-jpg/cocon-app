@@ -3,6 +3,7 @@ import DevisModule from "./DevisModule";
 import PlanningDashboard from "./PlanningDashboard";
 import PointageCarte from "./PointageCarte";
 import MaterielEspace from "./materiel/MaterielEspace";
+import { Garde } from "./materiel/ui";
 
 // Espace « bureau » (rôle users/{uid}.role === "bureau") : accueil téléphonique.
 // Saisie des demandes de devis et consultation du planning, sans montants ni facturation.
@@ -17,6 +18,7 @@ const ONGLET_POINTAGE = { key: "pointage", label: "Pointage", icon: "⏱️" };
 
 export default function BureauDashboard({ user, onLogout, profil = null }) {
   const [view, setView] = useState("devis");
+  const [materielVu, setMaterielVu] = useState(false);   // onglet Matériel déjà ouvert une fois
   const onglets = profil?.salarie ? [...ONGLETS, ONGLET_POINTAGE] : ONGLETS;
   const prenom = (user?.displayName || "").split(" ")[0] || user?.email || "";
 
@@ -32,7 +34,7 @@ export default function BureauDashboard({ user, onLogout, profil = null }) {
           {onglets.map(({ key, label, icon }) => {
             const actif = view === key;
             return (
-              <button key={key} onClick={() => setView(key)} style={{
+              <button key={key} onClick={() => { setView(key); if (key === "materiel") setMaterielVu(true); }} style={{
                 padding: "6px 12px", borderRadius: 8, cursor: "pointer", fontSize: 12, fontWeight: actif ? 600 : 400,
                 border: actif ? "none" : "0.5px solid rgba(255,255,255,0.15)",
                 background: actif ? "#35B499" : "transparent",
@@ -51,11 +53,15 @@ export default function BureauDashboard({ user, onLogout, profil = null }) {
       <main style={{ flex: 1, overflow: "auto" }}>
         {view === "pointage"
           ? <div style={{ maxWidth: 520, margin: "0 auto", padding: 16 }}><PointageCarte user={user} profil={profil} /></div>
-          : view === "materiel"
-          ? <MaterielEspace user={user} profil={profil} />
           : view === "devis"
           ? <DevisModule mode="bureau" />
-          : <PlanningDashboard user={user} isAdmin={false} masquerMontants />}
+          : view === "planning" && <PlanningDashboard user={user} isAdmin={false} masquerMontants />}
+        {/* Gardé en place sous les autres onglets : un bon de commande en cours de saisie n'est pas perdu */}
+        {materielVu && (
+          <div style={{ display: view === "materiel" ? "block" : "none" }}>
+            <Garde><MaterielEspace user={user} profil={profil} /></Garde>
+          </div>
+        )}
       </main>
     </div>
   );

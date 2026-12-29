@@ -18,7 +18,9 @@ export async function construireCommande(c) {
   police(10); p.text(dateLongue(jourMq(c.valideeLe)), d, 34, { align: "right" });
   police(12, true); p.text(c.fournisseur, g, 64);
   police(10);
-  if (c.livraisonPrevue) p.text(`Livraison souhaitée avant le ${dateLongue(c.livraisonPrevue)}`, g, 71);
+  // Date demandée au moment de la validation : elle ne change plus, même si le fournisseur en annonce une autre
+  const souhaitee = c.livraisonSouhaitee ?? c.livraisonPrevue;
+  if (souhaitee) p.text(`Livraison souhaitée avant le ${dateLongue(souhaitee)}`, g, 71);
 
   let y = 82;
   const X = { qte: 128, prix: 160, total: d };

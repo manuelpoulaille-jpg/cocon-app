@@ -4,8 +4,8 @@ import { db } from "../../firebase";
 import { ajouterJours, heureMq, jourMq, libelleJourLong } from "../../pointage/tempsMq";
 import { annulerSortie, confirmerSortie, enregistrerSortie, noterRetours, suivreSortiesDuJour } from "../../materiel/donnees";
 import {
-  EQUIPEMENT, LIGNES_MAX, TECHNICIENS, arrondi, chantiersDe, consommeDe, disponible, estEntamee, fmtJour, fmtNombre, fmtQte, idLigne,
-  libelleChantier, ligneSoldee, lireQuantite, manqueDe, nombre, remisDe, resteDehors, retourDe, retoursEnRetard, sortieSoldee,
+  EQUIPEMENT, LIGNES_MAX, TECHNICIENS, accord, arrondi, chantierDuJour, chantiersDe, consommeDe, disponible, estEntamee, fmtJour, fmtNombre, fmtQte, idLigne,
+  ligneSoldee, lireQuantite, manqueDe, nombre, remisDe, resteDehors, retourDe, retoursEnRetard, sortieSoldee,
 } from "../../materiel/logique";
 import { Badge, Bouton, Champ, ChoixArticle, Fenetre, Lien, Message, Panneau, Table, useAction, useSuivi } from "./ui";
 
@@ -44,11 +44,11 @@ export default function Sorties({ ctx, jour, setJour }) {
         {duJour.pret && !visibles.length ? <div className="mat-vide">Aucune sortie ce jour-là.</div> : "Une fiche par technicien. Le stock baisse quand il confirme."}
       </Panneau>
       {TECHNICIENS.flatMap((t) => visibles.filter((s) => s.technicien === t)).map((s) => (
-        <Fiche key={s.id} s={s} ctx={ctx} chantiers={chantiersDe(bons, s.technicien, jour).map(libelleChantier)}
+        <Fiche key={s.id} s={s} ctx={ctx} chantiers={chantiersDe(bons, s.technicien, jour).map(chantierDuJour)}
           onModifier={() => { action.effacer(); setFiche(s); }} onRetour={() => { action.effacer(); setRetour(s); }} />
       ))}
       {fiche && <Preparer ctx={ctx} fiche={fiche} onFermer={() => setFiche(null)} />}
-      {retour && <Retours ctx={ctx} s={visibles.find((x) => x.id === retour.id) || retour} onFermer={() => setRetour(null)} />}
+      {retour && <Retours ctx={ctx} s={retour} onFermer={() => setRetour(null)} />}
     </>
   );
 }
@@ -58,13 +58,16 @@ function Fiche({ s, ctx, chantiers, onModifier, onRetour }) {
   const [aLaPlace, setALaPlace] = useState(false);
   const [annule, setAnnule] = useState(false);
   const etat = s.statut === "preparee" ? <Badge ton="marron">{estEntamee(s) ? "Confirmation à terminer" : "En attente de sa confirmation"}</Badge>
+    : !estEntamee(s) ? <Badge ton="rouge">Rien reçu</Badge>
     : <Badge ton="vert">Reçu, confirmé {s.confirmeNom && s.confirmeNom !== s.technicien ? `par ${s.confirmeNom} ` : ""}{s.confirmeLe ? `${jourMq(s.confirmeLe) !== s.jour ? `le ${fmtJour(jourMq(s.confirmeLe))} ` : ""}à ${heureMq(s.confirmeLe).replace(":", "h")}` : ""}</Badge>;
   const manquants = s.statut === "preparee" ? [] : s.lignes.filter((l) => manqueDe(s, l) > 0);
-  const confirmer = () => action.faire(() => confirmerSortie(db, qui, s, Object.fromEntries(s.lignes.map((l) => [l.id, l.quantite]))), "Sortie confirmée, le stock est à jour.");
+  // Confirmation du technicien coupée en route : il reste des lignes dont on ne sait rien
+  const reste = estEntamee(s) ? s.lignes.filter((l) => !remisDe(s, l)) : [];
+  const confirmer = (recu) => action.faire(() => confirmerSortie(db, qui, s, recu ? Object.fromEntries(s.lignes.map((l) => [l.id, l.quantite])) : {}), "Sortie confirmée, le stock est à jour.");
   return (
     <Panneau titre={s.technicien} droite={etat} corps={false}>
       {(chantiers.length > 0 || manquants.length > 0 || s.manque) && (
-        <div style={{ padding: "10px 14px 0", color: "#666" }}>{chantiers.join("   ")}
+        <div style={{ padding: "10px 14px 0", color: "#666" }}>{chantiers.map((c) => <div key={c}>{c}</div>)}
           {(manquants.length > 0 || s.manque) && <div style={{ color: "#b03a2e", marginTop: 4 }}>Il manquait : {[manquants.map((l) => `${l.nom} (${fmtQte(manqueDe(s, l), l.unite)})`).join(", "), s.manque].filter(Boolean).join(". ")}</div>}
         </div>
       )}
@@ -77,15 +80,19 @@ function Fiche({ s, ctx, chantiers, onModifier, onRetour }) {
           return (
             <tr key={l.id}><td>{l.nom}</td><td>{fmtQte(s.statut === "preparee" ? l.quantite : remisDe(s, l), l.unite)}</td>
               <td>{pasSorti ? "" : r.n ? fmtQte(arrondi(r.rendu + r.abime), l.unite) : <span className="mat-note" style={{ display: "inline" }}>au retour</span>}</td>
-              <td>{l.categorie === EQUIPEMENT ? (r.n && attente ? `${fmtQte(resteDehors(s, l), l.unite)} pas rendu` : "matériel") : conso === null ? "" : fmtQte(conso, l.unite)}</td>
-              <td>{r.n > 0 && [r.rendu > 0 && l.categorie === EQUIPEMENT && "Bon", r.abime > 0 && `${fmtNombre(r.abime)} abîmé`, r.perdu > 0 && `${fmtNombre(r.perdu)} perdu`].filter(Boolean).join(", ")}</td></tr>
+              <td>{l.categorie === EQUIPEMENT ? (r.n && attente ? `${fmtQte(resteDehors(s, l), l.unite)} pas ${accord("rendu", resteDehors(s, l), l.unite)}` : "matériel") : conso === null ? "" : fmtQte(conso, l.unite)}</td>
+              <td>{r.n > 0 && [r.rendu > 0 && l.categorie === EQUIPEMENT && "Bon", r.abime > 0 && `${fmtNombre(r.abime)} ${accord("abîmé", r.abime, l.unite)}`, r.perdu > 0 && `${fmtNombre(r.perdu)} ${accord("perdu", r.perdu, l.unite)}`].filter(Boolean).join(", ")}</td></tr>
           );
         })}
       </Table>
       <div className="mat-actions" style={{ padding: "0 14px 14px" }}>
         {s.statut === "preparee" && !estEntamee(s) && <Bouton genre="clair" onClick={onModifier}>Modifier</Bouton>}
         {s.statut === "preparee" && s.jour <= ctx.aujourdhui && (aLaPlace
-          ? <Bouton disabled={action.occupe} onClick={confirmer}>Oui, {s.technicien} a tout reçu</Bouton>
+          ? <>
+              {reste.length > 0 && <span style={{ alignSelf: "center" }}>{s.technicien} a-t-il eu : {reste.map((l) => `${l.nom} (${fmtQte(l.quantite, l.unite)})`).join(", ")} ?</span>}
+              <Bouton disabled={action.occupe} onClick={() => confirmer(true)}>Oui, {s.technicien} a tout reçu</Bouton>
+              {reste.length > 0 && <Bouton genre="clair" disabled={action.occupe} onClick={() => confirmer(false)}>Non, il ne l'a pas eu</Bouton>}
+            </>
           : <Bouton genre="clair" onClick={() => setALaPlace(true)}>Confirmer à sa place</Bouton>)}
         {s.statut === "preparee" && !estEntamee(s) && (annule
           ? <Bouton genre="rouge" disabled={action.occupe} onClick={() => action.faire(() => annulerSortie(db, qui, s), "Sortie annulée.")}>Oui, annuler cette sortie</Bouton>
@@ -111,7 +118,7 @@ function Preparer({ ctx, fiche, onFermer }) {
   const enregistrer = async () => {
     if (!technicien) return local.alerter("Choisis le technicien.");
     if (!lignes.length) return local.alerter("Ajoute au moins un article.");
-    if (!jour || (jour < aujourdhui && jour !== fiche.jour)) return local.alerter("Choisis un jour à partir d'aujourd'hui.");
+    if (!jour || (jour < jourMq(Date.now()) && !(fiche.id && jour === fiche.jour))) return local.alerter("Choisis un jour à partir d'aujourd'hui.");
     const lues = [];
     for (const { qte, ...l } of lignes) {
       const quantite = lireQuantite(qte, l.unite);
@@ -123,16 +130,15 @@ function Preparer({ ctx, fiche, onFermer }) {
       const somme = (liste) => liste.filter((l) => l.article === id).reduce((t, l) => t + nombre(l.quantite), 0);
       const a = articles.find((x) => x.id === id);
       const dispo = arrondi(disponible(a || { id, enStock: 0 }, preparees) + (fiche.id ? somme(fiche.lignes) : 0));
-      if (arrondi(somme(lues)) > dispo) return local.alerter(`${lues.find((l) => l.article === id).nom} : ${fmtQte(Math.max(0, dispo), a?.unite)} disponible. Si le stock est faux, corrige-le d'abord.`);
+      if (arrondi(somme(lues)) > dispo) return local.alerter(`${lues.find((l) => l.article === id).nom}, stock libre : ${fmtQte(Math.max(0, dispo), a?.unite)}. Si le stock est faux, corrige-le d'abord.`);
     }
     const existante = !fiche.id && sorties.find((s) => s.statut === "preparee" && s.technicien === technicien && s.jour === jour && !estEntamee(s));
     if (existante) return local.alerter(`${technicien} a déjà une fiche ce jour-là : modifie-la.`);
-    if (await local.faire(() => enregistrerSortie(db, qui, fiche.id ? fiche : null, { technicien, jour, lignes: lues }))) { onFermer(); ctx.action.faire(async () => {}, "Sortie préparée."); }
+    if (await local.faire(() => enregistrerSortie(db, qui, fiche.id ? fiche : null, { technicien, jour, lignes: lues }))) { onFermer(); ctx.action.dire("Sortie préparée."); }
     return true;
   };
   return (
     <Fenetre titre={fiche.id ? `Sortie de ${fiche.technicien}` : "Nouvelle sortie"} onFermer={onFermer}>
-      <Message message={local.message} />
       <div className="mat-ligne">
         {!fiche.id && <Champ label="Technicien"><select value={technicien} onChange={(e) => setTechnicien(e.target.value)}><option value="">Choisir</option>{TECHNICIENS.map((t) => <option key={t}>{t}</option>)}</select></Champ>}
         <Champ label="Jour"><input type="date" min={aujourdhui} value={jour} onChange={(e) => setJour(e.target.value)} /></Champ>
@@ -144,43 +150,45 @@ function Preparer({ ctx, fiche, onFermer }) {
           <Lien onClick={() => setLignes(lignes.filter((_, k) => k !== i))}>Retirer</Lien>
         </div>
       ))}
-      <Champ label="+ Ajouter un article"><ChoixArticle articles={articles} value="" onChange={ajouter} avecStock label="Ajouter un article" /></Champ>
+      <Champ label="+ Ajouter un article"><ChoixArticle articles={articles} value="" onChange={ajouter} preparees={preparees} label="Ajouter un article" /></Champ>
+      <Message message={local.message} />
       <Bouton disabled={local.occupe} onClick={enregistrer}>Enregistrer la sortie</Bouton>
     </Fenetre>
   );
 }
 
-// Retours : ce qui n'est pas rendu est consommé (consommable) ou reste dehors (équipement)
+// Retours : ce qui n'est pas rendu est consommé (consommable) ou reste dehors (équipement). s est la fiche à
+// l'ouverture de la fenêtre. Un consommable laissé vide n'est pas noté : le technicien l'a encore.
 function Retours({ ctx, s, onFermer }) {
   const lignes = s.lignes.filter((l) => !ligneSoldee(s, l));
   const [v, setV] = useState({});
   const local = useAction();
-  const de = (l) => ({ rendu: l.categorie === EQUIPEMENT ? fmtNombre(resteDehors(s, l)) : "0", abime: "0", perdu: "0", ...v[l.id] });
+  const de = (l) => ({ rendu: l.categorie === EQUIPEMENT ? fmtNombre(resteDehors(s, l)) : "", abime: "0", perdu: "0", ...v[l.id] });
   const mettre = (l, champs) => setV({ ...v, [l.id]: { ...v[l.id], ...champs } });
   const enregistrer = async () => {
     const retours = {};
     for (const l of lignes) {
       const x = de(l);
+      if (l.categorie !== EQUIPEMENT && !x.rendu.trim()) continue;
       const [rendu, abime, perdu] = [x.rendu, x.abime, x.perdu].map((q) => lireQuantite(q || "0", l.unite, { zero: true }));
       if ([rendu, abime, perdu].includes(null)) return local.alerter(`${l.nom} : quantité à corriger.`);
       if (arrondi(rendu + abime + perdu) > resteDehors(s, l)) return local.alerter(`${l.nom} : ${fmtQte(resteDehors(s, l), l.unite)} au plus en tout.`);
       // Équipement sans rien à noter : il reste dehors, on n'écrit rien
       if (l.categorie !== EQUIPEMENT || rendu + abime + perdu > 0) retours[l.id] = { rendu, abime, perdu };
     }
-    if (!Object.keys(retours).length) return local.alerter("Rien à enregistrer.");
-    if (await local.faire(() => noterRetours(db, ctx.qui, s, retours))) { onFermer(); ctx.action.faire(async () => {}, "Retours notés, le stock est à jour."); }
+    if (!Object.keys(retours).length) return local.alerter("Rien à enregistrer : écris ce qui est rendu, ou 0 si tout est consommé.");
+    if (await local.faire(() => noterRetours(db, ctx.qui, s, retours))) { onFermer(); ctx.action.dire("Retours notés, le stock est à jour."); }
     return true;
   };
   return (
     <Fenetre titre={`Retours de ${s.technicien}, ${fmtJour(s.jour)}`} onFermer={onFermer}>
-      <Message message={local.message} />
       {!lignes.length && <p>Tout est noté.</p>}
       {lignes.map((l) => {
         const x = de(l);
         const champ = (cle, label) => <Champ label={label}><input inputMode="decimal" aria-label={`${label} ${l.nom}`} value={x[cle]} onChange={(e) => mettre(l, { [cle]: e.target.value })} /></Champ>;
         return (
           <div key={l.id} style={{ borderBottom: "0.5px solid #f0ede8", marginBottom: 10 }}>
-            <b>{l.nom}</b>, {fmtQte(resteDehors(s, l), l.unite)} {l.categorie === EQUIPEMENT ? "à rendre" : "sorti"}
+            <b>{l.nom}</b>, {fmtQte(resteDehors(s, l), l.unite)} {l.categorie === EQUIPEMENT ? "à rendre" : accord("sorti", resteDehors(s, l), l.unite)}
             <div className="mat-ligne" style={{ marginTop: 6 }}>
               {champ("rendu", l.categorie === EQUIPEMENT ? "Rendu en bon état" : "Rendu")}
               {l.categorie === EQUIPEMENT && champ("abime", "Rendu abîmé")}
@@ -189,7 +197,8 @@ function Retours({ ctx, s, onFermer }) {
           </div>
         );
       })}
-      <p className="mat-note" style={{ marginBottom: 12 }}>Consommable : ce qui n'est pas rendu est compté comme consommé. Équipement : ce qui n'est pas rendu reste à rendre.</p>
+      <p className="mat-note" style={{ marginBottom: 12 }}>Consommable : écris ce qui est rendu, 0 si tout est consommé. Laisse vide si {s.technicien} s'en sert encore. Équipement : ce qui n'est pas rendu reste à rendre.</p>
+      <Message message={local.message} />
       {lignes.length > 0 && <Bouton disabled={local.occupe} onClick={enregistrer}>Enregistrer les retours</Bouton>}
     </Fenetre>
   );

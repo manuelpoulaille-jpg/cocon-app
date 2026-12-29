@@ -3,6 +3,9 @@
 import { heureMq, jourMq } from "../pointage/tempsMq";
 
 export const TECHNICIENS = ["Dimitri", "Georges"];
+// Qui fait quoi, pour les boutons : le bureau prépare, la direction valide
+export const BUREAU = "Emilie";
+export const DIRECTION = "Manuel";
 export const CONSOMMABLE = "Consommable";
 export const EQUIPEMENT = "Équipement";
 export const CATEGORIES = [CONSOMMABLE, EQUIPEMENT];
@@ -36,6 +39,12 @@ export const LISTE_DEPART = [
   { nom: "Ruban adhésif", categorie: CONSOMMABLE, unite: "rouleau" },
 ];
 
+// Articles de la liste de départ qui n'existent pas encore
+export const manquantsDepart = (articles) => {
+  const connus = new Set(articles.map((a) => norm(a.nom)));
+  return LISTE_DEPART.filter((a) => !connus.has(norm(a.nom)));
+};
+
 // ── Nombres ───────────────────────────────────────────────────────────────────
 export const nombre = (x) => (typeof x === "number" && Number.isFinite(x) ? x : 0);
 // 1,5 kg − 0,1 kg : on garde trois décimales, sans les restes de calcul
@@ -57,6 +66,8 @@ export function lirePrix(texte) {
   return p === null || p > PRIX_MAX ? null : p;
 }
 const PLURIELS = { "boîte": "boîtes", paire: "paires", tube: "tubes", rouleau: "rouleaux", litre: "litres", kg: "kg" };
+// « 2 abîmés », « 1 boîte abîmée » : accord avec la quantité et l'unité écrite devant
+export const accord = (mot, q, unite) => `${mot}${["boîte", "paire"].includes(unite) ? "e" : ""}${Math.abs(q) >= 2 ? "s" : ""}`;
 export const fmtNombre = (q) => String(arrondi(q)).replace(".", ",");
 export function fmtQte(q, unite) {
   if (!unite || unite === "unité") return fmtNombre(q);
@@ -90,14 +101,18 @@ export function etatDemande(d) {
     default: return { label: "Envoyée", ton: "gris" };
   }
 }
-// Une demande en commande est arrivée quand la ligne de son bon est reçue (ou le bon clôturé)
-export function demandeArrivee(d, commandes) {
+const ligneCommande = (d, commandes) => (commandes.find((c) => c.id === d.commande)?.lignes || []).find((l) => (l.demandes || []).includes(d.id));
+// Article du stock visé par une demande. Écrit à la main par le technicien : celui du bon où le bureau l'a rangé.
+export const articleDemande = (d, commandes) => d.article || ligneCommande(d, commandes)?.article || "";
+// Une demande en commande est à traiter quand la ligne de son bon est reçue (ou le bon terminé), ou quand
+// une livraison partielle suffit et que le stock libre la couvre. dispo : article → stock libre.
+export function demandeArrivee(d, commandes, dispo = () => Infinity) {
   if (d.statut !== "commande") return false;
   const c = commandes.find((x) => x.id === d.commande);
-  if (!c) return false;
-  if (c.statut === "recue") return true;
-  const l = (c.lignes || []).find((x) => (x.demandes || []).includes(d.id));
-  return !!l && c.statut === "commandee" && resteARecevoir(c, l) <= 0;
+  const l = ligneCommande(d, commandes);
+  if (!c || !l || c.statut === "recue") return true;   // sans bon, elle ne serait plus jamais traitée
+  if (c.statut !== "commandee") return false;
+  return resteARecevoir(c, l) <= 0 || (recuDe(c, l) >= d.quantite && dispo(l.article) >= d.quantite);
 }
 
 // ── Bons de commande ──────────────────────────────────────────────────────────
@@ -146,9 +161,11 @@ export function erreurCommande(c, envoi) {
   const lignes = c.lignes || [];
   if (envoi && !lignes.length) return "Ajoute au moins un article.";
   if (lignes.length > LIGNES_MAX) return `${LIGNES_MAX} articles au plus par bon.`;
+  if (typeof (c.port ?? 0) !== "number") return "Frais de port à corriger.";
   for (const l of lignes) {
-    if (!(l.quantite > 0)) return `${l.nom} : quantité à corriger.`;
-    if (l.prixHT !== null && !(l.prixHT >= 0)) return `${l.nom} : prix à corriger.`;
+    if (!l) return "Une ligne est illisible : renvoie le bon.";
+    if (typeof l.quantite !== "number" || !(l.quantite > 0)) return `${l.nom} : quantité à corriger.`;
+    if (l.prixHT !== null && (typeof l.prixHT !== "number" || !(l.prixHT >= 0))) return `${l.nom} : prix à corriger.`;
     if (envoi && l.prixHT === null) return `${l.nom} : il manque le prix HT.`;
   }
   return "";
@@ -225,8 +242,8 @@ export function libelleMouvement(m) {
   const signe = (q) => (m.type === "correction" ? (q > 0 ? " en plus" : " en moins") : "");
   if (m.type === "retour" && !m.delta && !m.deltaAbime && !m.perdu) return "rien de rendu, tout est consommé";
   if (m.delta) morceaux.push(fmtQte(Math.abs(m.delta), m.unite) + signe(m.delta));
-  if (m.deltaAbime) morceaux.push(`${fmtQte(Math.abs(m.deltaAbime), m.unite)} abîmé${signe(m.deltaAbime)}`);
-  if (m.perdu) morceaux.push(`${fmtQte(m.perdu, m.unite)} perdu`);
+  if (m.deltaAbime) morceaux.push(`${fmtQte(Math.abs(m.deltaAbime), m.unite)} ${accord("abîmé", m.deltaAbime, m.unite)}${signe(m.deltaAbime)}`);
+  if (m.perdu) morceaux.push(`${fmtQte(m.perdu, m.unite)} ${accord("perdu", m.perdu, m.unite)}`);
   return morceaux.join(", ");
 }
 
@@ -235,8 +252,11 @@ export const villeDe = (b) => {
   const m = (b?.adresseIntervention || b?.clientAdresse || "").match(/972\d{2}\s+([^,\n]+)/i);
   return m ? m[1].trim() : "";
 };
-export const libelleChantier = (b) =>
-  [b.type || (b.types || []).join(", "), villeDe(b), (b.heurePrevue || "").replace(/^0/, "").replace(":", "h")].filter(Boolean).join(", ").slice(0, TEXTE_MAX);
+const typeDe = (b) => b.type || (b.types || []).join(", ");
+const heureDe = (b) => (b.heurePrevue || "").replace(/^0/, "").replace(":", "h");
+// « Toiture, Le Robert, 8h00 » (choix du technicien) et « 8h00 Le Robert, toiture » (fiche du jour)
+export const libelleChantier = (b) => [typeDe(b), villeDe(b), heureDe(b)].filter(Boolean).join(", ").slice(0, TEXTE_MAX);
+export const chantierDuJour = (b) => [heureDe(b), [villeDe(b), typeDe(b).toLowerCase()].filter(Boolean).join(", ")].filter(Boolean).join(" ");
 export const chantiersDe = (bons, technicien, jour) => bons
   .filter((b) => b.datePrevue <= jour && (b.dateFinPrevue || b.datePrevue) >= jour
     && [norm(technicien), "equipe"].includes(norm(b.techNom)))

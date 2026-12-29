@@ -187,6 +187,8 @@ const famille = (x) => (typeof x === "string" ? "string" : Array.isArray(x) ? "l
 
 // ── Exécution ─────────────────────────────────────────────────────────────────
 // contexte : { request, resource, avant(chemin), apres(chemin), acces: Set des documents relus }
+// acces compte à part exists, get et getAfter du même document : c'est la lecture la plus prudente des
+// limites de Firestore. expressions : nombre d'éléments calculés (Firestore s'arrête à 1 000).
 export function autorise(racine, op, chemin, contexte) {
   const segments = ["databases", "(default)", "documents", ...chemin.split("/")];
   const essais = [];
@@ -221,6 +223,7 @@ const comparables = (x, y) => ((typeof x === "number" && typeof y === "number") 
 const brut = (x) => (estTemps(x) ? x.toMillis() : x);
 
 function evaluer(n, portee, ctx, prof) {
+  ctx.expressions = (ctx.expressions || 0) + 1;
   const ev = (x) => evaluer(x, portee, ctx, prof);
   const bool = (x) => { const v = ev(x); return typeof v === "boolean" ? v : echec("booléen attendu"); };
   switch (n.k) {
@@ -269,7 +272,7 @@ function evaluer(n, portee, ctx, prof) {
       const { nom } = n.f;
       if (["get", "getAfter", "exists", "existsAfter"].includes(nom)) {
         const c = ev(n.args[0]);
-        ctx.acces.add(c);
+        ctx.acces.add(`${nom} ${c}`);
         const d = (nom.endsWith("After") ? ctx.apres : ctx.avant)(c);
         if (nom.startsWith("exists")) return !!d;
         return d ? { data: d } : echec(`document absent : ${c}`);
