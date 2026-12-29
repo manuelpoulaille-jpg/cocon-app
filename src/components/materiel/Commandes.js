@@ -114,7 +114,8 @@ function Editeur({ ctx, bon: enDirect, fermer, onModifie, onCree }) {
   const reprendre = () => { setBon(enDirect); setF(champsDe(enDirect)); };
   useEffect(() => {
     if (!ailleurs) return;
-    if (enDirect.statut === envoye.current?.statut && contenuDe(enDirect) === envoye.current.saisi) setBon(enDirect);   // notre propre enregistrement : ce qui est tapé depuis reste
+    const modifiable = admin || enDirect.statut === "brouillon";
+    if (modifiable && enDirect.statut === envoye.current?.statut && contenuDe(enDirect) === envoye.current.saisi) setBon(enDirect);   // notre propre enregistrement : ce qui est tapé depuis reste
     else if (!change || saisi === contenuDe(enDirect)) reprendre();
   }, [enDirect?.version, saisi]);
   useEffect(() => { onModifie(change); return () => onModifie(false); }, [change]);
@@ -123,7 +124,7 @@ function Editeur({ ctx, bon: enDirect, fermer, onModifie, onCree }) {
     if (probleme) return action.alerter(probleme);
     let id = null;
     envoye.current = { saisi, statut: envoyer ? "a-valider" : "brouillon" };
-    const ok = await action.faire(async () => { id = await enregistrerCommande(db, qui, bon, lu, { envoyer, annee, connues: commandes, essai: essai.current }); },
+    const ok = await action.faire(async () => { id = await enregistrerCommande(db, qui, bon, lu, { envoyer, annee, connues: commandes, essai: essai.current, admin }); },
       envoyer ? (admin ? "Bon enregistré, prêt à être validé." : `Bon envoyé à ${DIRECTION} pour validation.`) : "Brouillon enregistré.");
     if (ok && !bon) onCree(id);
     return ok;

@@ -15,6 +15,7 @@ export const faux = {
   expressions: 0,         // plus gros calcul demandé aux règles pour une seule écriture
   rejouer: 0,             // nombre de transactions écrites dont la réponse se perd : Firestore les rejoue
   perdre: 0,              // nombre d'écritures acceptées dont la réponse n'arrive jamais : erreur « unavailable »
+  retenir: false,         // vrai : les listes en direct prennent du retard, jusqu'à livrer()
   horsLigne: false,       // vrai : les listes arrivent vides du cache, sans réponse du serveur
 };
 const abonnes = new Set();
@@ -32,7 +33,7 @@ export const serverTimestamp = () => SERVEUR;
 
 export function reinitialiser(uid = null, docs = {}) {
   faux.docs = new Map(Object.entries(docs));
-  faux.uid = uid; faux.coupure = null; faux.ecritures = 0; faux.derniersRefus = []; faux.expressions = 0; faux.horsLigne = false; faux.rejouer = 0; faux.perdre = 0;
+  faux.uid = uid; faux.coupure = null; faux.ecritures = 0; faux.derniersRefus = []; faux.expressions = 0; faux.horsLigne = false; faux.rejouer = 0; faux.perdre = 0; faux.retenir = false;
   abonnes.clear();
 }
 export const lireTout = (coll) => [...faux.docs].filter(([c]) => c.startsWith(`${coll}/`)).map(([c, d]) => ({ id: c.slice(coll.length + 1), ...d }));
@@ -142,8 +143,9 @@ function valider(ecritures) {
   if (total > 20) throw new Error(`${total} documents relus par les règles (20 au plus par transaction)`);
   faux.docs = apres;
   faux.ecritures += 1;
-  [...abonnes].forEach((f) => f());
+  if (!faux.retenir) livrer();
 }
+export const livrer = () => { faux.retenir = false; [...abonnes].forEach((f) => f()); };
 const ajout = (l) => ({
   set: (ref, data) => { l.push({ op: "set", chemin: ref.chemin, data }); },
   update: (ref, data) => { l.push({ op: "update", chemin: ref.chemin, data }); },

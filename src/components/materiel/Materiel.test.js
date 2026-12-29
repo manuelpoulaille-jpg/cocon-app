@@ -8,7 +8,7 @@ import {
 } from "../../materiel/donnees";
 import { CONSOMMABLE, EQUIPEMENT } from "../../materiel/logique";
 import { ajouterJours, jourMq } from "../../pointage/tempsMq";
-import { faux, lireTout, lireUn, reinitialiser } from "../../materiel/test/fauxFirestore.testutil";
+import { faux, lireTout, lireUn, livrer, reinitialiser } from "../../materiel/test/fauxFirestore.testutil";
 
 jest.mock("../../firebase", () => ({ db: {} }));
 jest.mock("firebase/firestore", () => require("../../materiel/test/fauxFirestore.testutil"));
@@ -680,4 +680,47 @@ test("droits pas encore publiés : l'écran propose de recharger", async () => {
   await ouvrir("u-e");
   expect(texte()).toContain("Refusé par la base");
   expect(boutons("Recharger l'application")).toHaveLength(1);
+});
+
+test("listes en retard : ni éditeur bloqué, ni refus qui disparaît", async () => {
+  const [a, b] = [await article("Gants", 10), await article("Masques", 10)];
+  const arriver = async () => { await act(async () => livrer()); await attendre(); };
+  // Emilie envoie son brouillon et tape encore avant que la nouvelle version n'arrive
+  faux.uid = "u-e";
+  const id = await enregistrerCommande(db, E, null, { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBon("l1", a, 6)] }, { annee });
+  await ouvrir("u-e");
+  await cliquer("Bons de commande");
+  await cliquer("Ouvrir");
+  faux.retenir = true;
+  await cliquer("Envoyer à Manuel pour validation");
+  await remplir('[aria-label="Quantité Gants"]', "7");
+  await arriver();
+  expect(boutons("Renvoyer à Emilie")).toHaveLength(0);
+  await cliquer("Afficher la nouvelle version");
+  expect(boutons("Reprendre pour modifier")).toHaveLength(1);
+  expect(lireUn("materielCommandes", id)).toMatchObject({ statut: "a-valider", lignes: [{ quantite: 6 }] });
+  // Nouveau bon parti sans réponse, puis corrigé : le message dit où il est
+  await cliquer("+ Nouveau bon");
+  await remplir(champ("Fournisseur"), "G");
+  await remplir('[aria-label="Ajouter une ligne"]', b);
+  await remplir('[aria-label="Prix HT Masques"]', "2");
+  faux.perdre = 1;
+  await cliquer("Envoyer à Manuel pour validation");
+  await remplir('[aria-label="Quantité Masques"]', "5");
+  await cliquer("Envoyer à Manuel pour validation");
+  expect(texte()).toContain(`c'est BC-${annee}-002, déjà à valider`);
+  expect(lireTout("materielCommandes")).toHaveLength(2);
+
+  // Emilie confirme à la place de Dimitri, dont le téléphone montre encore l'ancienne fiche
+  const s = await preparer("Dimitri", [ligneDe("l1", a, 4), ligneDe("l2", b, 3)]);
+  await ouvrir("u-d");
+  await cliquer("Il manque quelque chose");
+  await remplir('[aria-label="Reçu : Masques"]', "0");
+  faux.retenir = true;
+  await ailleurs("u-e", () => confirmerSortie(db, E, lire("materielSorties", s), { l1: 4, l2: 3 }));
+  await cliquer("Confirmer ce que j'ai reçu");
+  await arriver();
+  expect(boutons("Confirmer ce que j'ai reçu")).toHaveLength(0);
+  expect(texte()).toContain("confirmée par quelqu'un d'autre");
+  expect([stock(a), stock(b)]).toEqual([6, 7]);
 });

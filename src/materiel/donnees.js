@@ -258,7 +258,7 @@ const contenuCommande = (c) => ({
 });
 // Nouveau bon (commande null) ou bon à compléter. envoyer : part à la validation de la direction, et le
 // message d'un renvoi précédent s'efface. essai : voir reprendreEssai. Rend le numéro du bon.
-export function enregistrerCommande(db, qui, commande, contenu, { envoyer = false, annee, connues = [], essai = {} } = {}) {
+export function enregistrerCommande(db, qui, commande, contenu, { envoyer = false, annee, connues = [], essai = {}, admin = false } = {}) {
   const cle = JSON.stringify([contenuCommande(contenu), envoyer]);
   // Ce que cet écran a pu écrire sous essai.numero, avec ou sans réponse du serveur
   const noter = (id, version) => { essai.numero = id; essai.ecrits = [...(essai.ecrits || []), { version, cle, fournisseur: contenu.fournisseur.trim() }]; };
@@ -272,6 +272,9 @@ export function enregistrerCommande(db, qui, commande, contenu, { envoyer = fals
       const d = s.exists() ? s.data() : {};
       const siens = d.creePar === qui.uid ? essai.ecrits.filter((e) => e.version === d.version && e.fournisseur === d.fournisseur) : [];
       if (siens.some((e) => e.cle === cle)) return essai.numero;
+      if (siens.length && d.statut === "a-valider" && !admin) {
+        throw new Refus(`Le premier envoi était passé : c'est ${essai.numero}, déjà à valider. Ferme ce bon, ouvre ${essai.numero} et choisis « Reprendre pour modifier ».`);
+      }
       if (siens.length) connu = { id: essai.numero, version: d.version };
     }
     if (connu) {

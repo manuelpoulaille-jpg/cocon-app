@@ -3,7 +3,7 @@ import { collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "../../firebase";
 import { ajouterJours, enMs, libelleJourLong } from "../../pointage/tempsMq";
 import {
-  annulerDemande, confirmerSortie, envoyerDemande, suivreArticles, suivreMesDemandes, suivreSortiesDuJour, suivreSortiesOuvertes,
+  Refus, annulerDemande, confirmerSortie, envoyerDemande, suivreArticles, suivreMesDemandes, suivreSortiesDuJour, suivreSortiesOuvertes,
 } from "../../materiel/donnees";
 import {
   NOM_MAX, TECHNICIENS, TEXTE_MAX, arrondi, chantiersDe, estEntamee, etatDemande, fmtJour, fmtMoment, fmtQte, fmtNombre, libelleChantier,
@@ -56,7 +56,7 @@ function Espace({ qui, technicien }) {
   return (
     <div className="mat"><Style />
       <Message message={action.message} />
-      {miennes.filter((s) => s.jour <= aujourdhui).map((s) => <Recevoir key={s.id} sortie={s} qui={qui} onFini={() => action.dire("C'est enregistré.")} />)}
+      {miennes.filter((s) => s.jour <= aujourdhui).map((s) => <Recevoir key={s.id} sortie={s} qui={qui} onFini={() => action.dire("C'est enregistré.")} onRefus={action.alerter} />)}
       {recues.map((s) => (
         <Panneau key={s.id} titre="Matériel du jour" droite={estEntamee(s) ? <Badge ton="vert">Reçu, {fmtMoment(s.confirmeLe)}</Badge> : <Badge ton="rouge">Rien reçu, noté {fmtMoment(s.confirmeLe)}</Badge>}>
           {!estEntamee(s) && "Le bureau voit que tu n'as rien eu."}
@@ -103,7 +103,7 @@ function Demande({ d, qui }) {
 }
 
 // Fiche préparée par le bureau : le technicien confirme ce qu'il a en main
-function Recevoir({ sortie, qui, onFini }) {
+function Recevoir({ sortie, qui, onFini, onRefus }) {
   const action = useAction();
   const [detail, setDetail] = useState(false);
   const [quantites, setQuantites] = useState({});
@@ -118,7 +118,11 @@ function Recevoir({ sortie, qui, onFini }) {
   const tout = () => Object.fromEntries(aFaire.map((l) => [l.id, l.quantite]));
   const confirmer = async (recus, texte) => {
     if (!reprise) setCommence(true);   // reprise : la saisie reste ouverte jusqu'au bout
-    if (await action.faire(() => confirmerSortie(db, qui, sortie, recus, texte))) onFini();
+    const envoi = () => confirmerSortie(db, qui, sortie, recus, texte).catch((e) => {
+      if (e instanceof Refus) onRefus(e.message);   // la fiche a changé : ce panneau va disparaître, pas le message
+      throw e;
+    });
+    if (await action.faire(envoi)) onFini();
   };
   const partiel = () => {
     const recus = {};
