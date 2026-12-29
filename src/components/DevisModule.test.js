@@ -84,13 +84,50 @@ test("bureau, demande planifiée : adresse, e-mail et notes restent visibles et 
   expect(texte()).toContain("1 rue Exemple, 97200 Fort-de-France");
   expect(texte()).toContain("paule@exemple.test");
   expect(texte()).toContain("Question pour le bureau");
+  expect(texte()).toContain("Celles du rendez-vous sont dans l'onglet Planning");
   await cliquer(bouton("Modifier"));
   expect(texte()).toContain("une correction faite ici ne change pas le bon");
   await ecrire(champ("clientEmail"), "nouveau@exemple.test");
   await cliquer(bouton("Enregistrer"));
-  const [ecrit] = mockEcrits;
-  expect(ecrit).toMatchObject({ op: "update", chemin: "devis/d1", data: { ...FICHE, clientEmail: "nouveau@exemple.test" } });
-  ["statut", "montant", "bonId", "dateValidation"].forEach((k) => expect(ecrit.data).not.toHaveProperty(k));
+  expect(mockEcrits).toEqual([{ op: "update", chemin: "devis/d1", data: { clientEmail: "nouveau@exemple.test" } }]);
+  expect(texte()).toContain("nouveau@exemple.test");
+});
+
+test("demande planifiée : rien ne dit que le texte sera recopié sur le bon (il est déjà créé)", async () => {
+  mockDevis.push({ id: "d1", data: { ...FICHE, statut: "planifié", bonId: "b1" } });
+  await monter({ mode: "bureau" });
+  await cliquer(bouton("Planifiés"));
+  await cliquer(ligne("EXEMPLE"));
+  expect(texte()).not.toMatch(/recopiée sur le bon/i);
+  await cliquer(bouton("Modifier"));
+  expect(texte()).not.toMatch(/recopiée sur le bon/i);
+  expect(texte()).toContain("un ajout fait ici n'y sera pas");
+});
+
+test("« Modifier » n'écrit que ce qui a changé : la saisie faite entre-temps sur l'autre poste reste", async () => {
+  // Écran ouvert avant que l'admin ne remplisse e-mail, prénom et adresse
+  mockDevis.push({ id: "d1", data: { clientNom: "EXEMPLE", type: "Dératisation", source: "Email", statut: "demande", lignes: ["Ligne 1"] } });
+  await monter({ mode: "bureau" });
+  await cliquer(ligne("EXEMPLE"));
+  await cliquer(bouton("Modifier"));
+  await ecrire(champ("notesInternes"), "À rappeler");
+  await cliquer(bouton("Enregistrer"));
+  expect(mockEcrits).toEqual([{ op: "update", chemin: "devis/d1", data: { notesInternes: "À rappeler" } }]);
+});
+
+test("« Modifier » sans rien changer : aucune écriture ; une ligne ajoutée est bien enregistrée", async () => {
+  mockDevis.push({ id: "d1", data: { ...FICHE, statut: "demande", lignes: ["Ligne 1"] } });
+  await monter({ mode: "bureau" });
+  await cliquer(ligne("EXEMPLE"));
+  await cliquer(bouton("Modifier"));
+  await cliquer(bouton("Enregistrer"));
+  expect(mockEcrits).toEqual([]);
+  expect(bouton("Modifier")).toBeTruthy();
+  await cliquer(bouton("Modifier"));
+  await ecrire(conteneur.querySelector('input[placeholder*="igne"], input:not([id])'), "Ligne 1 bis");
+  await cliquer(bouton("Enregistrer"));
+  expect(mockEcrits).toHaveLength(1);
+  expect(Object.keys(mockEcrits[0].data)).toEqual(["lignes"]);
 });
 
 test("admin, planifier : le bon reçoit la demande du client, jamais les notes internes", async () => {
@@ -140,6 +177,7 @@ test("ancienne demande, sans les nouveaux champs : s'ouvre et se modifie sans er
   await cliquer(ligne("ANCIEN"));
   expect(texte()).not.toContain("undefined");
   await cliquer(bouton("Modifier"));
+  await ecrire(champ("adresseIntervention"), "3 rue Neuve");
   await cliquer(bouton("Enregistrer"));
-  expect(Object.values(mockEcrits[0].data)).not.toContain(undefined);
+  expect(mockEcrits[0].data).toEqual({ adresseIntervention: "3 rue Neuve" });
 });

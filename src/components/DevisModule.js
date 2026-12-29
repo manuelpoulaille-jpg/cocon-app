@@ -136,7 +136,7 @@ function ChampsClient({ valeurs, onChange }) {
 }
 
 // Les deux zones de texte : ce que le client lira sur le bon, et ce qui reste au bureau
-function ChampsNotes({ valeurs, onChange }) {
+function ChampsNotes({ valeurs, onChange, planifie = false }) {
   return (
     <>
       <div style={{ marginBottom:12 }}>
@@ -144,7 +144,11 @@ function ChampsNotes({ valeurs, onChange }) {
         <textarea id="devis-notes" value={valeurs.notes || ""} onChange={e => onChange("notes", e.target.value)} rows={4}
           placeholder="Problème, depuis quand, où, accès, disponibilités…"
           style={{ ...fieldStyle, resize:"vertical" }}/>
-        <p style={aideStyle}>Recopiée sur le bon d'intervention : le client la lit et la signe.</p>
+        <p style={aideStyle}>
+          {planifie
+            ? "Le bon est déjà créé : un ajout fait ici n'y sera pas."
+            : "Recopiée sur le bon d'intervention : le client la lit et la signe."}
+        </p>
       </div>
       <div>
         <label htmlFor="devis-notesInternes" style={labelStyle}>Notes internes</label>
@@ -259,10 +263,17 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
   };
 
   const saveEdit = async () => {
+    // Seuls les champs changés ici sont écrits : la fiche peut dater d'avant une saisie de l'autre
+    // poste (admin ou bureau), et tout réécrire effacerait cette saisie sans le dire.
+    const avant = champsModifiables(selected);
+    const changes = Object.fromEntries(
+      Object.entries(editForm).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(avant[k]))
+    );
+    if (Object.keys(changes).length === 0) { setEditMode(false); return; }
     setSaving(true);
     try {
-      await updateDoc(doc(db, "devis", selected.id), editForm);
-      setSelected(s => ({ ...s, ...editForm }));
+      await updateDoc(doc(db, "devis", selected.id), changes);
+      setSelected(s => ({ ...s, ...changes }));
       setEditMode(false);
       await fetchDevis();
     } catch(e) { alert("Erreur : " + (e?.message || e)); }
@@ -473,12 +484,16 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
           <h2 style={{ margin:0, fontSize:16, fontWeight:700, color:"#1a1a1a" }}>Modifier la demande</h2>
         </div>
 
+        {selected.statut === "planifié" && (
+          <p style={{ margin:"0 0 14px", padding:"10px 12px", borderRadius:8, background:"#fff4e6", border:"0.5px solid #e8c9b8", fontSize:12, color:"#8B6A4E", lineHeight:1.5 }}>
+            Rendez-vous déjà planifié : une correction faite ici ne change pas le bon d'intervention.
+            {bureau ? " Prévenir aussi l'administrateur." : " Corriger aussi le bon."}
+          </p>
+        )}
+
         <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
           <p style={{ fontSize:10, fontWeight:600, color:"#888", textTransform:"uppercase", letterSpacing:"0.8px", margin:"0 0 12px" }}>Contact</p>
           <ChampsClient valeurs={editForm} onChange={(k, v) => setEditForm(f => ({ ...f, [k]:v }))}/>
-          {selected.statut === "planifié" && (
-            <p style={aideStyle}>L'intervention est déjà planifiée : une correction faite ici ne change pas le bon.</p>
-          )}
         </div>
 
         <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
@@ -490,7 +505,7 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
               {TYPES.map(t => <option key={t} value={t}>{t}</option>)}
             </select>
           </div>
-          <ChampsNotes valeurs={editForm} onChange={(k, v) => setEditForm(f => ({ ...f, [k]:v }))}/>
+          <ChampsNotes valeurs={editForm} planifie={selected.statut === "planifié"} onChange={(k, v) => setEditForm(f => ({ ...f, [k]:v }))}/>
         </div>
 
         <div style={{ background:"white", borderRadius:10, border:"0.5px solid #e0ddd8", padding:16, marginBottom:14 }}>
@@ -568,9 +583,12 @@ export default function DevisModule({ onPlanifier, mode = "admin" }) {
               <b style={{ color:"#1a1a1a", textAlign:"right", marginLeft:12, overflowWrap:"anywhere" }}>{val}</b>
             </div>
           ))}
+          {selected.statut === "planifié" && (
+            <p style={aideStyle}>Coordonnées notées à la demande. Celles du rendez-vous sont dans l'onglet Planning.</p>
+          )}
           {selected.notes && (
             <div style={{ paddingTop:10, fontSize:13, color:"#555", lineHeight:1.6, whiteSpace:"pre-line", overflowWrap:"anywhere" }}>
-              <span style={labelStyle}>Demande du client (recopiée sur le bon)</span>
+              <span style={labelStyle}>{selected.statut === "planifié" ? "Demande du client" : "Demande du client (recopiée sur le bon)"}</span>
               {selected.notes}
             </div>
           )}
