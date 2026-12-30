@@ -27,14 +27,14 @@ export default function Stock({ ctx }) {
             <Bouton disabled={action.occupe} onClick={() => action.faire(() => chargerListeDepart(db, qui), "Liste ajoutée. Compte maintenant chaque article avec « Corriger ».")}>Ajouter la liste de départ ({manquants} {accord("article", manquants)})</Bouton></div>
         )}
         {visibles.length > 0 && (
-          <Table colonnes={["Article", "En stock", "Seuil", "En commande", "", ""]}>
+          <Table colonnes={["Article", "En stock", "Seuil", "Achat accepté", "", ""]}>
             {visibles.map((a) => {
               const etat = etatStock(a, quantites);
               const notes = [...dehors(a), nombre(a.abime) > 0 && `${fmtNombre(a.abime)} ${accord("abîmé", a.abime, a.unite)}, à réparer`, a.actif === false && "plus utilisé"].filter(Boolean);
-              const enCommande = quantites.commande.get(a.id);
+              const accepte = quantites.accepte.get(a.id);
               return (
                 <tr key={a.id} style={a.actif === false ? { opacity: 0.55 } : undefined}>
-                  <td>{a.nom}</td><td>{fmtQte(a.enStock, a.unite)}</td><td>{a.seuil ? fmtNombre(a.seuil) : ""}</td><td>{enCommande ? fmtQte(enCommande, a.unite) : ""}</td>
+                  <td>{a.nom}</td><td>{fmtQte(a.enStock, a.unite)}</td><td>{a.seuil ? fmtNombre(a.seuil) : ""}</td><td>{accepte ? fmtQte(accepte, a.unite) : ""}</td>
                   <td>{a.actif !== false && etat && <Badge {...etat} />}{notes.map((n) => <span key={n} className="mat-note">{n}</span>)}</td>
                   <td style={{ whiteSpace: "nowrap" }}><Lien onClick={() => ouvrir("correction", a)}>Corriger</Lien>{"  "}<Lien onClick={() => ouvrir("article", a)}>Modifier</Lien></td>
                 </tr>
@@ -49,7 +49,7 @@ export default function Stock({ ctx }) {
         {mouvements.docs.map((m) => (
           <div key={m.id} style={{ display: "flex", gap: 12, alignItems: "center", padding: "9px 14px", borderBottom: "0.5px solid #f0ede8" }}>
             <span style={{ width: 84, flexShrink: 0 }}><Badge {...TYPES_MOUVEMENT[m.type]} /></span>
-            <span>{m.nom}, {libelleMouvement(m)}<span className="mat-note">{[m.technicien, m.commande && `Livraison ${m.commande}`, fmtMoment(m.creeLe), m.parNom && m.parNom !== m.technicien && `par ${m.parNom}`, m.motif].filter(Boolean).join(", ")}</span></span>
+            <span>{m.nom}, {libelleMouvement(m)}<span className="mat-note">{[m.technicien, m.achat && "achat arrivé", fmtMoment(m.creeLe), m.parNom && m.parNom !== m.technicien && `par ${m.parNom}`, m.motif].filter(Boolean).join(", ")}</span></span>
           </div>
         ))}
         <p className="mat-note" style={{ padding: 14 }}>Chaque ligne garde le nom et l'heure. Une erreur se corrige par une nouvelle ligne, jamais en effaçant.</p>
@@ -61,14 +61,14 @@ export default function Stock({ ctx }) {
 }
 
 function FicheArticle({ ctx, a, onFermer }) {
-  const { admin, qui, articles, sorties, commandes } = ctx;
+  const { admin, qui, articles, sorties, achats } = ctx;
   const [v, setV] = useState(a ? { nom: a.nom, categorie: a.categorie, unite: a.unite } : { nom: "", categorie: CONSOMMABLE, unite: "unité" });
   const [seuil, setSeuil] = useState(a?.seuil ? fmtNombre(a.seuil) : "");
   const [actif, setActif] = useState(a ? a.actif !== false : true);
   const local = useAction();
-  // L'unité ne change plus dès que l'article a du stock, ou figure sur une fiche ou un bon en cours
+  // L'unité ne change plus dès que l'article a du stock, ou figure sur une fiche ou un achat en cours
   const utilise = a && (nombre(a.enStock) !== 0 || nombre(a.abime) !== 0 || sorties.some((s) => s.lignes.some((l) => l.article === a.id))
-    || commandes.some((c) => !["recue", "annulee"].includes(c.statut) && c.lignes.some((l) => l.article === a.id)));
+    || achats.some((x) => x.article === a.id));
   const enregistrer = async () => {
     const s = seuil.trim() ? lireQuantite(seuil, v.unite, { zero: true }) : 0;
     if (!v.nom.trim()) return local.alerter("Écris le nom de l'article.");
@@ -85,7 +85,7 @@ function FicheArticle({ ctx, a, onFermer }) {
   return (
     <Fenetre titre={a ? a.nom : "Nouvel article"} onFermer={onFermer}>
       <ChampsArticle v={v} onChange={setV} uniteFixe={!!utilise} />
-      {admin && <Champ label="Seuil : en dessous, l'article est à commander (vide = pas d'alerte)"><input inputMode="decimal" value={seuil} onChange={(e) => setSeuil(e.target.value)} /></Champ>}
+      {admin && <Champ label="Seuil : en dessous, l'article est à acheter (vide = pas d'alerte)"><input inputMode="decimal" value={seuil} onChange={(e) => setSeuil(e.target.value)} /></Champ>}
       {a && <label style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 14 }}><input type="checkbox" checked={!actif} onChange={(e) => setActif(!e.target.checked)} /> Ne plus utiliser cet article</label>}
       <Message message={local.message} />
       <Bouton disabled={local.occupe} onClick={enregistrer}>Enregistrer</Bouton>

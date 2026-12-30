@@ -1,19 +1,21 @@
-// Matériel : lectures et écritures Firestore. Chaque écriture respecte firestore-regles-materiel.rules
+// Matériel : lectures et écritures Firestore. Chaque écriture respecte firestore-regles-bon-interne.rules
 // (copie de test : regles.testutil.js).
-// Le stock ne bouge jamais seul : article, mouvement et fiche (ou bon) sont écrits dans la même
+// Le stock ne bouge jamais seul : article, mouvement et fiche (ou achat) sont écrits dans la même
 // transaction, un article à la fois (les règles limitent le nombre de documents relus). Une opération
 // coupée en route se reprend : les lignes déjà faites ne sont pas refaites.
 import {
-  collection, doc, documentId, getDocsFromServer, limit, onSnapshot, orderBy, query, runTransaction, serverTimestamp, where,
+  collection, doc, getDoc, getDocsFromServer, limit, onSnapshot, orderBy, query, runTransaction, serverTimestamp, where,
 } from "firebase/firestore";
 import {
-  DEMANDE_OUVERTE, arrondi, erreurCommande, estEntamee, manquantsDepart, nombre, numero, numeroSuivant, rangDe, recuDe, remisDe, resteARecevoir,
-  resteDehors, retourDe, sortieSoldee, toutRecu,
+  ACHAT_OUVERT, BUREAU, DEMANDE_OUVERTE, arrondi, bonIntact, estEntamee, manquantsDepart, nombre, numero, remisDe, resteDehors, retourDe, sortieSoldee,
 } from "./logique";
 
 export const ARTICLES = "materielArticles";
-export const DEMANDES = "materielDemandes";
-export const COMMANDES = "materielCommandes";
+export const BONS = "materielBons";              // le bon signé : ne change plus
+export const DEMANDES = "materielDemandes";      // un document par article du bon : où il en est
+export const SIGNATURES = "materielSignatures";  // à part, pour ne pas les charger avec chaque liste
+export const COMPTEURS = "materielCompteurs";    // dernier numéro de bon, un document par année
+export const ACHATS = "materielAchats";
 export const SORTIES = "materielSorties";
 export const MOUVEMENTS = "materielMouvements";
 
@@ -32,13 +34,12 @@ const CHANGE_FENETRE = "Cette fiche vient de changer. Ferme cette fenêtre, vér
 // ── Lectures en direct ────────────────────────────────────────────────────────
 // Chaque fonction rend celle qui arrête le suivi. cb reçoit la liste, err l'erreur Firestore.
 // Sans réseau, Firestore rend d'abord une liste vide sortie du cache : elle n'est pas transmise, sinon
-// l'écran afficherait « aucune demande » à tort.
+// l'écran afficherait « aucun bon » à tort.
 // Une ligne illisible (jamais écrite par l'app) est écartée plutôt que de bloquer tout l'écran.
 const lisible = ({ id, data }) => {
   const d = { id, ...data };
   if ("lignes" in d) {
-    d.lignes = (Array.isArray(d.lignes) ? d.lignes : []).filter((l) => l && typeof l === "object" && typeof l.id === "string")
-      .map((l) => ("demandes" in l && !Array.isArray(l.demandes) ? { ...l, demandes: [] } : l));
+    d.lignes = (Array.isArray(d.lignes) ? d.lignes : []).filter((l) => l && typeof l === "object" && typeof (l.id || l.demande) === "string");
   }
   return d;
 };
@@ -50,6 +51,14 @@ const suivre = (q, cb, err) => onSnapshot(q, { includeMetadataChanges: true }, (
 export const suivreArticles = (db) => (cb, err) => suivre(collection(db, ARTICLES), cb, err);
 export const suivreDemandesOuvertes = (db) => (cb, err) =>
   suivre(query(collection(db, DEMANDES), where("statut", "in", DEMANDE_OUVERTE)), cb, err);
+// Pour les bons terminés depuis peu
+export const suivreDemandesDepuis = (db, jour) => (cb, err) =>
+  suivre(query(collection(db, DEMANDES), where("jour", ">=", jour)), cb, err);
+export const suivreMesBons = (db, uid) => (cb, err) =>
+  suivre(query(collection(db, BONS), where("par", "==", uid)), cb, err);
+// Bons dont le mail au bureau n'est pas parti
+export const suivreBonsSansMail = (db) => (cb, err) =>
+  suivre(query(collection(db, BONS), where("mail", "==", false)), cb, err);
 export const suivreMesDemandes = (db, uid) => (cb, err) =>
   suivre(query(collection(db, DEMANDES), where("par", "==", uid)), cb, err);
 // Fiches pas encore terminées, tous jours confondus
@@ -57,11 +66,10 @@ export const suivreSortiesOuvertes = (db) => (cb, err) =>
   suivre(query(collection(db, SORTIES), where("statut", "in", ["preparee", "remise"])), cb, err);
 export const suivreSortiesDuJour = (db, jour) => (cb, err) =>
   suivre(query(collection(db, SORTIES), where("jour", "==", jour)), cb, err);
-// Bons de cette année et de la précédente (prix et numéros repris)
-export const suivreCommandes = (db, annee) => (cb, err) =>
-  suivre(query(collection(db, COMMANDES), where(documentId(), ">=", `BC-${annee - 1}-`)), cb, err);
-export const suivreAValider = (db) => (cb, err) =>
-  suivre(query(collection(db, COMMANDES), where("statut", "==", "a-valider")), cb, err);
+export const suivreAchatsOuverts = (db) => (cb, err) =>
+  suivre(query(collection(db, ACHATS), where("statut", "in", ACHAT_OUVERT)), cb, err);
+export const suivreADecider = (db) => (cb, err) =>
+  suivre(query(collection(db, ACHATS), where("statut", "==", "a-decider")), cb, err);
 export const suivreMouvements = (db, combien = 50) => (cb, err) =>
   suivre(query(collection(db, MOUVEMENTS), orderBy("creeLe", "desc"), limit(combien)), cb, err);
 
@@ -94,7 +102,7 @@ async function transaction(db, action) {
   }
 }
 // Les règles relisent la fiche users à chaque document écrit, et Firestore limite ces lectures à 20 par
-// transaction : pas plus de 8 documents en plus de la fiche ou du bon.
+// transaction : pas plus de 8 documents en plus de la fiche.
 export const LOT = 8;
 const enLots = (liste) => Array.from({ length: Math.ceil(liste.length / LOT) }, (_, i) => liste.slice(i * LOT, (i + 1) * LOT));
 // Essai gardé par l'écran d'un appui à l'autre. « Pas de réseau » alors que l'envoi était passé : le
@@ -168,22 +176,36 @@ export const corrigerStock = (db, qui, article, { delta = 0, deltaAbime = 0, mot
   });
 };
 
-// ── Demandes ──────────────────────────────────────────────────────────────────
-// lignes : [{ article: id ou "", nom, unite, quantite }], une demande par article
-export const envoyerDemande = (db, qui, { technicien, lignes, jour, chantier = "", remarque = "" }, essai) =>
-  creerListe(db, DEMANDES, lignes.map((l) => ({
-    technicien, article: l.article || "", nom: l.nom.trim(), unite: l.unite, quantite: l.quantite,
-    jour, chantier: chantier.trim(), remarque: remarque.trim(),
-  })), (demande) => ({
-    ...demande, statut: "envoyee", commande: "", sortie: "", livraisonPrevue: "", motif: "",
-    par: qui.uid, creeLe: serverTimestamp(), ...maj(qui),
-  }), essai);
-export const annulerDemande = (db, qui, demande) => transaction(db, async (tx) => {
-  const ref = doc(db, DEMANDES, demande.id);
-  const d = await lireTx(tx, ref);
-  if (d.statut === "annulee") return;
-  if (d.statut !== "envoyee") throw new Refus("Emilie a déjà commencé à la traiter : appelle le bureau.");
-  tx.update(ref, { statut: "annulee", ...maj(qui) });
+// ── Bons de commande internes ─────────────────────────────────────────────────
+// Le bon signé, sa signature, son numéro et ses articles partent d'un bloc : jamais un bon sans signature
+// ni un article sans bon. lignes : [{ article: id ou "", nom, unite, quantite }]. Rend le numéro du bon.
+export function envoyerBon(db, qui, { technicien, lignes, jour, chantier = "", remarque = "", signature }, { annee, essai = {} }) {
+  const commun = { technicien, jour, chantier: chantier.trim(), remarque: remarque.trim() };
+  const contenu = lignes.map((l) => ({ article: l.article || "", nom: l.nom.trim(), unite: l.unite, quantite: l.quantite }));
+  const refs = reprendreEssai(essai, { commun, contenu }, () => lignes.map(() => nouveau(db, DEMANDES)));
+  const signe = { par: qui.uid, creeLe: serverTimestamp() };
+  return transaction(db, async (tx) => {
+    const deja = await tx.get(refs[0]);
+    if (deja.exists()) return deja.data().bon;   // l'envoi était passé, la réponse s'était perdue
+    const compteur = doc(db, COMPTEURS, String(annee));
+    const c = await tx.get(compteur);
+    const n = (c.exists() ? c.data().n : 0) + 1;
+    const bon = numero(annee, n);
+    tx.set(compteur, { n, dernier: bon });
+    tx.set(doc(db, BONS, bon), {
+      ...commun, lignes: contenu.map((l, i) => ({ demande: refs[i].id, ...l })), nom: qui.nomComplet || qui.nom, mail: false, ...signe,
+    });
+    tx.set(doc(db, SIGNATURES, bon), { objet: "bon", image: signature, ...signe });
+    contenu.forEach((l, i) => tx.set(refs[i], { ...commun, ...l, bon, rang: i, statut: "envoyee", achat: "", sortie: "", motif: "", ...signe, ...maj(qui) }));
+    return bon;
+  });
+}
+// Annulé par le technicien, en entier, tant que personne n'y a touché
+export const annulerBon = (db, qui, demandes) => transaction(db, async (tx) => {
+  const l = await Promise.all(demandes.map((d) => lireTx(tx, doc(db, DEMANDES, d.id))));
+  if (l.every((d) => d.statut === "annulee")) return;
+  if (!bonIntact(l)) throw new Refus(`${BUREAU} a déjà commencé à le préparer : appelle le bureau.`);
+  l.forEach((d) => tx.update(doc(db, DEMANDES, d.id), { statut: "annulee", ...maj(qui) }));
 });
 export const refuserDemande = (db, qui, demande, motif) => transaction(db, async (tx) => {
   const ref = doc(db, DEMANDES, demande.id);
@@ -192,40 +214,45 @@ export const refuserDemande = (db, qui, demande, motif) => transaction(db, async
   if (d.statut !== "envoyee") throw new Refus(CHANGE_FENETRE);
   tx.update(ref, { statut: "refusee", motif: motif.trim(), refuseeNom: qui.nom || "", ...maj(qui) });
 });
-
-// Demande sortie de son bon : l'app la compare de nouveau au stock
-const LIBRE = { commande: "", livraisonPrevue: "" };
-// Article livré, mais parti entre-temps avec un autre technicien : la demande redevient à traiter
-export const remettreATraiter = (db, qui, demande) => transaction(db, async (tx) => {
-  const ref = doc(db, DEMANDES, demande.id);
-  const d = await lireTx(tx, ref);
-  if (d.statut === "envoyee" && d.majPar === qui.uid) return;
-  if (d.statut !== "commande") throw new Refus(CHANGE);
-  tx.update(ref, { statut: "envoyee", ...LIBRE, ...maj(qui) });
+export const noterMail = (db, id) => transaction(db, async (tx) => {
+  const ref = doc(db, BONS, id);
+  if ((await lireTx(tx, ref)).mail) return;
+  tx.update(ref, { mail: true, mailLe: serverTimestamp() });
 });
+// Tout ce qu'il faut pour le PDF : le bon, ses signatures, et ce qui a été remis (une remise par fiche)
+export async function lireBon(db, id) {
+  const lire = async (coll, cle) => { const s = await getDoc(doc(db, coll, cle)); return s.exists() ? { id: cle, ...s.data() } : null; };
+  const image = async (cle) => (await lire(SIGNATURES, cle))?.image || "";
+  const bon = await lire(BONS, id);
+  if (!bon) throw new Refus("Bon introuvable.");
+  const [signature, demandes] = await Promise.all([image(id), Promise.all(bon.lignes.map((l) => lire(DEMANDES, l.demande)))]);
+  const fiches = [...new Set(demandes.filter((d) => d?.statut === "remise").map((d) => d.sortie))];
+  const remises = await Promise.all(fiches.map(async (f) => ({ ...(await lire(SORTIES, f)), signature: await image(f) })));
+  return { ...bon, signature, demandes, remises: remises.filter((s) => s.confirmeLe) };
+}
 
-// Demandes liées à une fiche ou à un bon, ajoutées et retirées par un enregistrement. Lectures
+// Demandes liées à une fiche de sortie, ajoutées et retirées par un enregistrement. Lectures
 // d'abord (obligation des transactions), écritures dans la fonction rendue.
-const listeDemandes = (lignes) => (lignes || []).flatMap((l) => l.demandes || (l.demande ? [l.demande] : []));
+const listeDemandes = (lignes) => (lignes || []).flatMap((l) => (l.demande ? [l.demande] : []));
 const demandesDe = (lignes) => new Set(listeDemandes(lignes));
 async function relier(db, tx, qui, avant, apres, { attendus, versAjout, versRetrait }) {
   const [a, b] = [demandesDe(avant), demandesDe(apres)];
   const [plus, moins] = [[...b].filter((id) => !a.has(id)), [...a].filter((id) => !b.has(id))];
   // Ajoutée en même temps sur un autre écran, ou par un premier appui : elle compterait deux fois
-  if (listeDemandes(apres).length !== b.size) throw new Refus("Cette demande y est déjà : rien n'a été ajouté. Ferme cette fenêtre.");
-  if (plus.length + moins.length > LOT) throw new Refus(`Plus de ${LOT} demandes changées d'un coup : enregistre en plusieurs fois.`);
+  if (listeDemandes(apres).length !== b.size) throw new Refus("Cet article y est déjà : rien n'a été ajouté.");
+  if (plus.length + moins.length > LOT) throw new Refus(`Plus de ${LOT} articles demandés changés d'un coup : enregistre en plusieurs fois.`);
   const lire = (ids) => Promise.all(ids.map((id) => lireTx(tx, doc(db, DEMANDES, id))));
   const ajoutees = await lire(plus);
   const retirees = await lire(moins);
   const perdue = ajoutees.find((d) => !attendus.includes(d.statut));
-  if (perdue) throw new Refus(`La demande « ${perdue.nom} » vient de changer. Vérifie-la puis recommence.`);
+  if (perdue) throw new Refus(`L'article « ${perdue.nom} » vient de changer. Vérifie-le puis recommence.`);
   return () => {
     ajoutees.forEach((d) => tx.update(doc(db, DEMANDES, d.id), { ...versAjout(d), ...maj(qui) }));
     retirees.forEach((d) => { const c = versRetrait(d); if (c) tx.update(doc(db, DEMANDES, d.id), { ...c, ...maj(qui) }); });
   };
 }
-// Un changement qui touche toutes les demandes d'une fiche ou d'un bon : par lots, la fiche avec le
-// dernier. Coupé en route, le même bouton finit le travail : la fiche n'a pas encore changé, et les
+// Un changement qui touche toutes les demandes d'une fiche : par lots, la fiche avec le dernier.
+// Coupé en route, le même bouton finit le travail : la fiche n'a pas encore changé, et les
 // demandes déjà passées ne sont plus concernées.
 // lire(tx, rejoue) rend la fiche, ou null s'il n'y a plus rien à faire ; changer(d, fiche) rend les champs ou null.
 async function avecDemandes(db, qui, ids, { lire, changer, finir }) {
@@ -241,141 +268,80 @@ async function avecDemandes(db, qui, ids, { lire, changer, finir }) {
   }
 }
 
-// ── Bons de commande ──────────────────────────────────────────────────────────
-const refCommande = (db, id) => doc(db, COMMANDES, id);
-const liensCommande = (id) => ({
-  attendus: ["envoyee"],
-  versAjout: () => ({ statut: "commande", commande: id }),
-  // déjà dans une fiche de sortie : elle y reste, mais n'attend plus ce bon
-  versRetrait: (d) => (d.commande !== id ? null : d.statut === "commande" ? { statut: "envoyee", ...LIBRE } : d.statut === "prete" ? LIBRE : null),
-});
-const contenuCommande = (c) => ({
-  fournisseur: c.fournisseur.trim(), livraisonPrevue: c.livraisonPrevue || "", port: nombre(c.port),
-  lignes: c.lignes.map((l) => ({
-    id: l.id, article: l.article, nom: l.nom, unite: l.unite, reference: (l.reference || "").trim(), pour: l.pour || "",
-    quantite: l.quantite, prixHT: l.prixHT, demandes: l.demandes || [],
-  })),
-});
-// Nouveau bon (commande null) ou bon à compléter. envoyer : part à la validation de la direction, et le
-// message d'un renvoi précédent s'efface. essai : voir reprendreEssai. Rend le numéro du bon.
-export function enregistrerCommande(db, qui, commande, contenu, { envoyer = false, annee, connues = [], essai = {}, admin = false } = {}) {
-  const cle = JSON.stringify([contenuCommande(contenu), envoyer]);
-  // Ce que cet écran a pu écrire sous essai.numero, avec ou sans réponse du serveur
-  const noter = (id, version) => { essai.numero = id; essai.ecrits = [...(essai.ecrits || []), { version, cle, fournisseur: contenu.fournisseur.trim() }]; };
-  return transaction(db, async (tx, rejoue) => {
-    const statut = envoyer ? "a-valider" : "brouillon";
-    const envoi = envoyer ? { envoyeeLe: serverTimestamp() } : {};
-    let connu = commande;
-    if (!connu && essai.numero) {
-      // Bon déjà créé par cet écran sans qu'il l'ait su : le même contenu est enregistré, un autre le complète
-      const s = await tx.get(refCommande(db, essai.numero));
-      const d = s.exists() ? s.data() : {};
-      const siens = d.creePar === qui.uid ? essai.ecrits.filter((e) => e.version === d.version && e.fournisseur === d.fournisseur) : [];
-      if (siens.some((e) => e.cle === cle)) return essai.numero;
-      if (siens.length && d.statut === "a-valider" && !admin) {
-        throw new Refus(`Le premier envoi était passé : c'est ${essai.numero}, déjà à valider. Ferme ce bon, ouvre ${essai.numero} et choisis « Reprendre pour modifier ».`);
-      }
-      if (siens.length) connu = { id: essai.numero, version: d.version };
-    }
-    if (connu) {
-      const avant = await lireAJour(tx, refCommande(db, connu.id), connu, ["brouillon", "a-valider"], { qui, rejoue });
-      if (!avant) return connu.id;
-      const ecrire = await relier(db, tx, qui, avant.lignes, contenu.lignes, liensCommande(connu.id));
-      tx.update(refCommande(db, connu.id), {
-        ...contenuCommande(contenu), statut, ...envoi, ...(envoyer && avant.renvoi ? { renvoi: "", renvoiNom: "" } : {}), ...suite(avant, qui),
-      });
-      ecrire();
-      if (!commande) noter(connu.id, avant.version + 1);
-      return connu.id;
-    }
-    // Premier numéro libre : deux bons créés en même temps n'ont jamais le même
-    let n = rangDe(numeroSuivant(connues, annee));
-    while ((await tx.get(refCommande(db, numero(annee, n)))).exists()) n += 1;
-    const id = numero(annee, n);
-    const ecrire = await relier(db, tx, qui, [], contenu.lignes, liensCommande(id));
-    tx.set(refCommande(db, id), { ...contenuCommande(contenu), statut, recu: {}, version: 1, ...envoi, ...cree(qui), ...maj(qui) });
-    ecrire();
-    noter(id, 1);
-    return id;
-  });
+// ── Achats ────────────────────────────────────────────────────────────────────
+const refAchat = (db, id) => doc(db, ACHATS, id);
+const decision = (qui) => ({ decideLe: serverTimestamp(), decidePar: qui.uid, decideNom: qui.nom || "" });
+// La demande liée à un achat, si elle l'attend toujours
+async function demandeDe(db, tx, achat) {
+  const d = achat.demande ? await lireTx(tx, doc(db, DEMANDES, achat.demande)) : null;
+  return d && d.statut === "achat" && d.achat === achat.id ? d : null;
 }
-
-const changerCommande = (db, qui, commande, statuts, champs, texte) => transaction(db, async (tx, rejoue) => {
-  const avant = await lireAJour(tx, refCommande(db, commande.id), commande, statuts, { qui, rejoue, texte });
-  if (avant) tx.update(refCommande(db, commande.id), { ...champs, ...suite(avant, qui) });
-});
-// Emilie reprend un bon envoyé pour le changer
-export const reprendreCommande = (db, qui, c) => changerCommande(db, qui, c, ["a-valider"], { statut: "brouillon" });
-export const renvoyerCommande = (db, qui, c, texte) =>
-  changerCommande(db, qui, c, ["a-valider"], { statut: "brouillon", renvoi: texte.trim(), renvoiNom: qui.nom || "" }, CHANGE_FENETRE);
-// La date de livraison demandée est figée avec le bon : c'est elle qui est imprimée sur le PDF
-export const validerCommande = (db, qui, commande) => transaction(db, async (tx, rejoue) => {
-  const avant = await lireAJour(tx, refCommande(db, commande.id), commande, ["a-valider"], { qui, rejoue });
-  if (!avant) return;
-  const probleme = erreurCommande(avant, true);
-  if (probleme) throw new Refus(probleme);
-  tx.update(refCommande(db, commande.id), {
-    statut: "validee", valideeLe: serverTimestamp(), valideePar: qui.uid, valideeNom: qui.nomComplet || qui.nom || "",
-    livraisonSouhaitee: avant.livraisonPrevue || "", ...suite(avant, qui),
-  });
-});
-
-// Le bon est parti chez le fournisseur, ou sa date de livraison change : la date suit sur les demandes
-export const noterCommandee = (db, qui, commande, livraisonPrevue) => avecDemandes(db, qui, [...demandesDe(commande.lignes)], {
-  lire: (tx, rejoue) => lireAJour(tx, refCommande(db, commande.id), commande, ["validee", "commandee"], { qui, rejoue }),
-  changer: (d) => (["commande", "prete"].includes(d.statut) && d.commande === commande.id && d.livraisonPrevue !== livraisonPrevue ? { livraisonPrevue } : null),
-  finir: (tx, avant) => tx.update(refCommande(db, commande.id), {
-    ...(avant.statut === "validee" ? { statut: "commandee", commandeeLe: serverTimestamp() } : {}), livraisonPrevue, ...suite(avant, qui),
-  }),
-});
-// Les demandes d'un bon annulé, ou d'un article qui n'arrivera pas, redeviennent à traiter
-export const annulerCommande = (db, qui, commande) => avecDemandes(db, qui, [...demandesDe(commande.lignes)], {
-  lire: (tx, rejoue) => lireAJour(tx, refCommande(db, commande.id), commande, ["brouillon", "a-valider", "validee", "commandee"], { qui, rejoue }),
-  changer: liensCommande(commande.id).versRetrait,
-  finir: (tx, avant) => tx.update(refCommande(db, commande.id), { statut: "annulee", annuleeLe: serverTimestamp(), ...suite(avant, qui) }),
-});
-export const cloturerCommande = (db, qui, commande) =>
-  avecDemandes(db, qui, [...demandesDe(commande.lignes.filter((l) => resteARecevoir(commande, l) > 0))], {
-    lire: (tx, rejoue) => lireAJour(tx, refCommande(db, commande.id), commande, ["commandee"], { qui, rejoue }),
-    changer: liensCommande(commande.id).versRetrait,
-    finir: (tx, avant) => tx.update(refCommande(db, commande.id), { statut: "recue", recueLe: serverTimestamp(), cloture: true, ...suite(avant, qui) }),
-  });
-
-// recus : { l1: quantité livrée aujourd'hui }. Une transaction par article ; le bon passe à « reçu »
-// avec la dernière ligne. commande est le bon tel qu'il était à l'ouverture de la fenêtre : une ligne déjà
-// notée par un essai coupé est reconnue et n'entre pas deux fois en stock. La même quantité notée par
-// quelqu'un d'autre est peut-être une autre livraison : refus, à vérifier.
-export async function noterLivraison(db, qui, commande, recus) {
-  for (const l of commande.lignes.filter((x) => nombre(recus[x.id]) > 0)) {
-    await transaction(db, async (tx) => {
-      const c = await lireTx(tx, refCommande(db, commande.id));
-      const rang = c.lignes.findIndex((x) => x?.id === l.id);
-      const ligne = c.lignes[rang];
-      const q = recus[l.id];
-      const recu = arrondi(recuDe(commande, l) + q);
-      if (ligne && recuDe(c, ligne) === recu && c.majPar === qui.uid) return;
-      if (c.statut !== "commandee" || !ligne || recuDe(c, ligne) !== recuDe(commande, l)) throw new Refus(CHANGE_FENETRE);
-      if (q > resteARecevoir(c, ligne)) throw new Refus(`${l.nom} : plus que la quantité commandée.`);
-      const a = await lireTx(tx, doc(db, ARTICLES, l.article));
-      const m = bouger(db, tx, qui, a, { type: "entree", delta: q, commande: c.id, ligne: l.id, rang });
-      const fini = toutRecu({ ...c, recu: { ...c.recu, [l.id]: recu } });
-      tx.update(refCommande(db, c.id), {
-        [`recu.${l.id}`]: recu, dernierMouvement: m, ...(fini ? { statut: "recue", recueLe: serverTimestamp() } : {}), ...suite(c, qui),
-      });
+// Article à acheter, pour une demande ou parce que le stock est bas. Ajouté par la direction, il est déjà
+// accepté. Rend l'identifiant de l'achat.
+export function mettreAuxAchats(db, qui, { article, quantite, demande = null }, { admin = false, essai = {} } = {}) {
+  const [ref] = reprendreEssai(essai, { a: article.id, quantite, d: demande?.id || "" }, () => [nouveau(db, ACHATS)]);
+  return transaction(db, async (tx) => {
+    if ((await tx.get(ref)).exists()) return ref.id;
+    const d = demande ? await lireTx(tx, doc(db, DEMANDES, demande.id)) : null;
+    if (d && d.statut !== "envoyee") throw new Refus(CHANGE_FENETRE);
+    tx.set(ref, {
+      article: article.id, nom: article.nom, unite: article.unite, quantite, recu: 0,
+      demande: d?.id || "", bon: d?.bon || "", technicien: d?.technicien || "", jour: d?.jour || "",
+      statut: admin ? "accepte" : "a-decider", motif: "", ...(admin ? decision(qui) : {}), version: 1, ...cree(qui), ...maj(qui),
     });
-  }
+    if (d) tx.update(doc(db, DEMANDES, d.id), { statut: "achat", achat: ref.id, article: article.id, ...maj(qui) });
+    return ref.id;
+  });
 }
+export const accepterAchat = (db, qui, achat) => transaction(db, async (tx, rejoue) => {
+  const a = await lireAJour(tx, refAchat(db, achat.id), achat, ["a-decider"], { qui, rejoue });
+  if (a) tx.update(refAchat(db, achat.id), { statut: "accepte", ...decision(qui), ...suite(a, qui) });
+});
+// Refusé par la direction : le technicien lit le motif. Possible aussi après l'accord, tant que rien n'est arrivé.
+export const refuserAchat = (db, qui, achat, motif) => transaction(db, async (tx, rejoue) => {
+  const a = await lireAJour(tx, refAchat(db, achat.id), achat, ACHAT_OUVERT, { qui, rejoue, texte: CHANGE_FENETRE });
+  if (!a) return;
+  if (nombre(a.recu) > 0) throw new Refus(CHANGE_FENETRE);
+  const d = await demandeDe(db, tx, a);
+  tx.update(refAchat(db, a.id), { statut: "refuse", motif: motif.trim(), ...decision(qui), ...suite(a, qui) });
+  if (d) tx.update(doc(db, DEMANDES, d.id), { statut: "refusee", motif: motif.trim(), refuseeNom: qui.nom || "", ...maj(qui) });
+});
+// Mis là par erreur, ou trouvé en stock entre-temps : la demande redevient à traiter
+export const retirerAchat = (db, qui, achat) => transaction(db, async (tx, rejoue) => {
+  const a = await lireAJour(tx, refAchat(db, achat.id), achat, ["a-decider"], { qui, rejoue });
+  if (!a) return;
+  const d = await demandeDe(db, tx, a);
+  tx.update(refAchat(db, a.id), { statut: "annule", ...suite(a, qui) });
+  if (d) tx.update(doc(db, DEMANDES, d.id), { statut: "envoyee", achat: "", ...maj(qui) });
+});
+// Le matériel acheté est arrivé : le stock monte de ce qui est vraiment là, même si c'est plus que prévu.
+// achat est tel qu'il était à l'ouverture de la fenêtre : une entrée déjà notée par un essai coupé est
+// reconnue et ne compte pas deux fois. fini : le reste n'arrivera pas.
+// La demande redevient à traiter dès qu'il y a de quoi la servir, et garde l'achat : « arrivé au dépôt ».
+export const noterEntree = (db, qui, achat, quantite, fini = false) => transaction(db, async (tx) => {
+  const c = await lireTx(tx, refAchat(db, achat.id));
+  const recu = arrondi(nombre(achat.recu) + quantite);
+  if (c.version === achat.version + 1 && c.majPar === qui.uid && c.recu === recu) return;
+  if (c.version !== achat.version || c.statut !== "accepte") throw new Refus(CHANGE_FENETRE);
+  const a = await lireTx(tx, doc(db, ARTICLES, c.article));
+  if (a.unite !== c.unite) throw new Refus(`${c.nom} se compte maintenant en « ${a.unite} ». Cet achat est à refuser, puis à refaire.`);
+  const d = await demandeDe(db, tx, c);
+  const complet = fini || recu >= c.quantite;
+  const m = quantite > 0 ? bouger(db, tx, qui, a, { type: "entree", delta: quantite, achat: c.id }) : null;
+  tx.update(refAchat(db, c.id), { ...(m ? { recu, dernierMouvement: m } : {}), ...(complet ? { statut: "recu", recuLe: serverTimestamp() } : {}), ...suite(c, qui) });
+  if (d && (complet || recu >= d.quantite)) tx.update(doc(db, DEMANDES, d.id), { statut: "envoyee", ...maj(qui) });
+});
 
 // ── Fiches de sortie ──────────────────────────────────────────────────────────
 const refSortie = (db, id) => doc(db, SORTIES, id);
-const retourDemande = (d) => ({ statut: d.commande ? "commande" : "envoyee", sortie: "" });
+const RETOUR = { statut: "envoyee", sortie: "" };
 const liensSortie = (id) => ({
-  attendus: ["envoyee", "commande"],
+  attendus: ["envoyee"],
   versAjout: () => ({ statut: "prete", sortie: id }),
-  versRetrait: (d) => (d.sortie === id && d.statut === "prete" ? retourDemande(d) : null),
+  versRetrait: (d) => (d.sortie === id && d.statut === "prete" ? RETOUR : null),
 });
 const lignesSortie = (lignes) => lignes.map((l) => ({
-  id: l.id, article: l.article, nom: l.nom, unite: l.unite, categorie: l.categorie, quantite: l.quantite, demande: l.demande || "",
+  id: l.id, article: l.article, nom: l.nom, unite: l.unite, categorie: l.categorie, quantite: l.quantite, demande: l.demande || "", bon: l.bon || "",
 }));
 // Nouvelle fiche (sortie null) ou fiche préparée à changer. Rend son id.
 export function enregistrerSortie(db, qui, sortie, { technicien, jour, lignes }) {
@@ -408,9 +374,9 @@ export const annulerSortie = (db, qui, sortie) => avecDemandes(db, qui, [...dema
 });
 
 // Le technicien confirme (ou le bureau à sa place). recus : { l1: quantité reçue }, 0 si elle manque ;
-// manque : ce qu'il signale. Le stock baisse ligne par ligne, puis la fiche passe à « remise ». S'il n'a
-// rien reçu du tout, elle se ferme et ses demandes redeviennent à traiter.
-export async function confirmerSortie(db, qui, sortie, recus, manque = "") {
+// manque : ce qu'il signale. Le stock baisse ligne par ligne, puis la fiche passe à « remise », avec sa
+// signature. S'il n'a rien reçu du tout, elle se ferme sans signature et ses demandes redeviennent à traiter.
+export async function confirmerSortie(db, qui, sortie, recus, manque = "", signature = "") {
   const ref = refSortie(db, sortie.id);
   for (const l of sortie.lignes.filter((x) => !remisDe(sortie, x) && nombre(recus[x.id]) > 0)) {
     await transaction(db, async (tx) => {
@@ -439,12 +405,15 @@ export async function confirmerSortie(db, qui, sortie, recus, manque = "") {
     changer: (d, s) => {
       if (d.statut !== "prete" || d.sortie !== s.id) return null;
       const q = remisDe(s, s.lignes.find((l) => l.demande === d.id));
-      return q > 0 ? { statut: "remise", remiseLe: serverTimestamp(), quantiteRemise: q } : retourDemande(d);
+      return q > 0 ? { statut: "remise", remiseLe: serverTimestamp(), quantiteRemise: q } : RETOUR;
     },
-    finir: (tx, s) => tx.update(ref, {
-      statut: estEntamee(s) ? "remise" : "rendue", confirmeLe: serverTimestamp(), confirmePar: qui.uid, confirmeNom: qui.nom || "",
-      manque: manque.trim(), ...suite(s, qui),
-    }),
+    finir: (tx, s) => {
+      if (signature && estEntamee(s)) tx.set(doc(db, SIGNATURES, s.id), { objet: "sortie", image: signature, par: qui.uid, creeLe: serverTimestamp() });
+      tx.update(ref, {
+        statut: estEntamee(s) ? "remise" : "rendue", confirmeLe: serverTimestamp(), confirmePar: qui.uid, confirmeNom: qui.nom || "",
+        manque: manque.trim(), ...suite(s, qui),
+      });
+    },
   });
 }
 

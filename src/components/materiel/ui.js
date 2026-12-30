@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { messageErreur } from "../../materiel/donnees";
-import { CATEGORIES, CONSOMMABLE, NOM_MAX, UNITES, accord, disponible, fmtNombre, fmtQte, parNom } from "../../materiel/logique";
+import { CATEGORIES, CONSOMMABLE, NOM_MAX, SIGNATURE_MAX, UNITES, accord, disponible, fmtNombre, fmtQte, parNom } from "../../materiel/logique";
 import { jourMq } from "../../pointage/tempsMq";
 
 // Éléments communs aux écrans « Matériel » (technicien, bureau, direction)
@@ -49,6 +49,7 @@ const CSS = `
 .mat-pas{display:flex;align-items:center;gap:8px}
 .mat-pas button{width:44px;height:44px;border-radius:10px;border:1px solid #ddd;background:white;font-size:20px;cursor:pointer;flex-shrink:0}
 .mat-pas input{text-align:center}
+.mat-signature{display:block;width:100%;height:170px;border:1.5px dashed #b9b4ab;border-radius:10px;background:white;touch-action:none;cursor:crosshair}
 `;
 export const Style = () => <style>{CSS}</style>;
 
@@ -182,3 +183,55 @@ export const ChampsArticle = ({ v, onChange, uniteFixe }) => (
     </div>
   </>
 );
+
+// Signature au doigt ou à la souris. onChange reçoit l'image, ou "" tant qu'il n'y a pas de vrai trait :
+// un appui par erreur ne compte pas comme une signature.
+const [LARGEUR, HAUTEUR, TRAIT_MINI] = [600, 220, 80];
+export function Signature({ onChange, disabled }) {
+  const zone = useRef(null);
+  const trait = useRef({ dernier: null, longueur: 0 });
+  const vider = () => {
+    const c = zone.current.getContext("2d");
+    c.fillStyle = "white"; c.fillRect(0, 0, LARGEUR, HAUTEUR);
+    c.lineWidth = 3.5; c.lineCap = "round"; c.lineJoin = "round"; c.strokeStyle = "#1a1a1a";
+    trait.current = { dernier: null, longueur: 0 };
+  };
+  useEffect(vider, []);
+  const point = (e) => {
+    const b = zone.current.getBoundingClientRect();
+    return [((e.clientX - b.left) * LARGEUR) / (b.width || LARGEUR), ((e.clientY - b.top) * HAUTEUR) / (b.height || HAUTEUR)];
+  };
+  const debut = (e) => {
+    if (disabled) return;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    trait.current.dernier = point(e);
+  };
+  const bouge = (e) => {
+    const { dernier } = trait.current;
+    if (!dernier) return;
+    const [x, y] = point(e);
+    const c = zone.current.getContext("2d");
+    c.beginPath(); c.moveTo(...dernier); c.lineTo(x, y); c.stroke();
+    trait.current.longueur += Math.hypot(x - dernier[0], y - dernier[1]);
+    trait.current.dernier = [x, y];
+  };
+  const fin = () => {
+    if (!trait.current.dernier) return;
+    trait.current.dernier = null;
+    if (trait.current.longueur >= TRAIT_MINI) onChange(imageLegere(zone.current));
+  };
+  return (
+    <div className="mat-champ">
+      <span>Ta signature</span>
+      <canvas ref={zone} className="mat-signature" width={LARGEUR} height={HAUTEUR} aria-label="Ta signature"
+        onPointerDown={debut} onPointerMove={bouge} onPointerUp={fin} onPointerCancel={fin} />
+      <Lien disabled={disabled} onClick={() => { vider(); onChange(""); }}>Effacer</Lien>
+    </div>
+  );
+}
+// Les règles d'accès limitent la taille de l'image : on baisse la qualité d'une signature très chargée
+function imageLegere(canevas) {
+  const image = [0.6, 0.4, 0.2, 0.1].map((q) => () => canevas.toDataURL("image/jpeg", q));
+  for (const essai of image) { const i = essai(); if (i.length <= SIGNATURE_MAX) return i; }
+  return "";
+}

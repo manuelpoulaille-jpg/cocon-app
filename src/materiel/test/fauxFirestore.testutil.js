@@ -78,8 +78,10 @@ function executer(q) {
     if (f.type === "orderBy") l = l.filter((d) => lire(d) !== undefined).sort((x, y) => (lire(x) < lire(y) ? -1 : 1) * (f.sens === "desc" ? -1 : 1));
     if (f.type === "limit") l = l.slice(0, f.k);
   });
-  // Liste vide : les droits sont vérifiés sur un document fictif
-  (l.length ? l : [{ id: "aucun" }]).forEach(({ id, ...d }) => verifierLecture("list", `${q.coll}/${id}`, d));
+  // Comme en ligne, la liste est refusée si ses filtres ne suffisent pas à prouver le droit, même quand tous
+  // les documents trouvés seraient lisibles : on vérifie aussi un document qui n'a que les champs filtrés
+  const prouve = Object.fromEntries(q.filtres.filter((f) => f.type === "where" && f.op === "==").map((f) => [f.champ, f.v]));
+  [{ id: "aucun", ...prouve }, ...l].forEach(({ id, ...d }) => verifierLecture("list", `${q.coll}/${id}`, d));
   const docs = faux.horsLigne ? [] : l.map(({ id, ...d }) => photo(id, d));
   return { docs, size: docs.length, empty: !docs.length, forEach: (fn) => docs.forEach(fn), metadata: { fromCache: faux.horsLigne } };
 }
