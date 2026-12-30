@@ -9,18 +9,38 @@ import {
 const geoDuNavigateur = () => (typeof navigator !== "undefined" ? navigator.geolocation : undefined);
 const documentDuNavigateur = () => (typeof document !== "undefined" ? document : null);
 
+// Suivi de la page dès l'appui sur le bouton, avant la relecture du réglage (relecture du
+// 11/12/2026) : masquee() est vrai dès que l'app est passée en arrière-plan depuis (téléphone
+// verrouillé pendant la relecture…), même revenue au premier plan ensuite. arreter() retire
+// l'écoute : à appeler dans tous les cas.
+export function suivrePage(page = documentDuNavigateur()) {
+  const cachee = () => !!page && page.visibilityState === "hidden";
+  let masquee = cachee();
+  const surVisibilite = () => { if (cachee()) masquee = true; };
+  if (page) page.addEventListener("visibilitychange", surVisibilite);
+  return {
+    masquee: () => masquee || cachee(),
+    arreter: () => { if (page) page.removeEventListener("visibilitychange", surVisibilite); },
+  };
+}
+
 // Technicien : UN SEUL relevé, après le pointage (déjà enregistré). Rend seulement le statut :
 // 'dans', 'hors', 'incertain', 'refus' ou 'indispo'. Jamais d'échec.
 //   zone : { lat, lng, rayon }, ou une fonction qui la rend au moment de la réponse (dernier réglage)
-// Jamais en arrière-plan (relecture du 10/12/2026) : si l'app n'est pas au premier plan au départ,
-// ou passe en arrière-plan pendant le relevé (téléphone verrouillé…), « indisponible » sans attendre.
-// Une réponse arrivée plus de 30 s après la demande (horloge du téléphone : les minuteries, elles,
-// s'arrêtent pendant la veille) est ignorée : la position ne serait plus celle du pointage.
-export function verifierPosition(zone, geo = geoDuNavigateur(), page = documentDuNavigateur()) {
+//   depuisMs : heure du pointage (horloge du téléphone, en ms) ; par défaut, le début du relevé
+//   masquee  : vrai si l'app est passée en arrière-plan depuis le pointage (suivrePage)
+// Le relevé est celui du moment du pointage (relectures du 10 et du 11/12/2026). Jamais en
+// arrière-plan : si l'app n'est pas au premier plan au départ, y est passée depuis le pointage, ou
+// y passe pendant le relevé (téléphone verrouillé…), « indisponible » sans attendre. Un relevé
+// commencé, ou une réponse (position ou erreur) arrivée, plus de 30 s après le pointage (horloge
+// du téléphone : les minuteries, elles, s'arrêtent pendant la veille) donne aussi « indisponible » :
+// la position ne serait plus celle du pointage.
+export function verifierPosition(zone, geo = geoDuNavigateur(), page = documentDuNavigateur(), { depuisMs, masquee } = {}) {
   return new Promise((resoudre) => {
-    const cachee = () => !!page && page.visibilityState === "hidden";
-    if (!geo || typeof geo.getCurrentPosition !== "function" || cachee()) { resoudre("indispo"); return; }
-    const t0 = Date.now();
+    const origine = typeof depuisMs === "number" && Number.isFinite(depuisMs) ? depuisMs : Date.now();
+    const cachee = () => (!!page && page.visibilityState === "hidden") || (typeof masquee === "function" && masquee());
+    const tardive = () => Date.now() - origine > GARDE_RELEVE_MS;
+    if (!geo || typeof geo.getCurrentPosition !== "function" || cachee() || tardive()) { resoudre("indispo"); return; }
     let termine = false;
     let garde = null;
     const surVisibilite = () => { if (cachee()) finir("indispo"); };
@@ -33,15 +53,16 @@ export function verifierPosition(zone, geo = geoDuNavigateur(), page = documentD
     }
     if (page) page.addEventListener("visibilitychange", surVisibilite);
     // Le délai de 20 s ne court qu'après l'autorisation : sans réponse du tout, « indisponible »
-    garde = setTimeout(() => finir("indispo"), GARDE_RELEVE_MS);
+    // 30 s après le pointage (la relecture du réglage, 3 s au plus, est comprise dedans)
+    garde = setTimeout(() => finir("indispo"), Math.min(GARDE_RELEVE_MS, Math.max(0, origine + GARDE_RELEVE_MS - Date.now())));
     try {
       geo.getCurrentPosition(
         (pos) => {
-          if (Date.now() - t0 > GARDE_RELEVE_MS || cachee()) { finir("indispo"); return; }
+          if (tardive() || cachee()) { finir("indispo"); return; }
           const z = typeof zone === "function" ? zone() : zone;
           finir(statutPosition(pos ? pos.coords : null, z));
         },
-        (e) => finir(statutErreur(e)),
+        (e) => finir(tardive() || cachee() ? "indispo" : statutErreur(e)),
         { ...OPTIONS_RELEVE },
       );
     } catch (e) {

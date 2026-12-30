@@ -4,6 +4,7 @@ import PointageCarte from "./PointageCarte";
 import { instantMq } from "../pointage/tempsMq";
 import { lieuOk } from "../pointage/reglesLieu.testutil";
 import { resultatZoneOk } from "../pointage/reglesZone.testutil";
+import { DELAI_REGLAGE_MS } from "../pointage/zone";
 
 const act = React.act || require("react-dom/test-utils").act;
 
@@ -520,5 +521,164 @@ test("file locale : un résultat de plus de 7 jours (ou laissé par un autre com
   aHeure("7:00", "2026-12-15");
   await cliquer("↻");
   expect(fileZone()).toEqual([]);
+  expect(zones()).toHaveLength(0);
+});
+
+// ── Relecture du 11/12/2026 : le relevé est celui du moment du pointage ──────
+
+// Écoutes de visibilitychange posées sur document depuis l'appel et pas encore retirées
+const ecoutesPage = () => {
+  const poser = jest.spyOn(document, "addEventListener");
+  const retirer = jest.spyOn(document, "removeEventListener");
+  const f = (spy) => spy.mock.calls.filter(([type]) => type === "visibilitychange").map(([, fn]) => fn);
+  return () => {
+    const retirees = new Set(f(retirer));
+    return f(poser).filter((fn) => !retirees.has(fn)).length;
+  };
+};
+// Relecture du réglage et de la fiche retenue : chaque lecture attend relacher()
+const retenirRelecture = () => {
+  const fs = require("firebase/firestore");
+  const lire = fs.getDoc;
+  const attente = [];
+  jest.spyOn(fs, "getDoc").mockImplementation((ref) => new Promise((ok) => attente.push(() => ok(lire(ref)))));
+  return async () => { await act(async () => { attente.splice(0).forEach((f) => f()); }); await vider(); };
+};
+const avancer = async (ms) => { await act(async () => { jest.advanceTimersByTime(ms); }); await vider(); };
+
+test("téléphone verrouillé pendant la relecture du réglage, même rouvert aussitôt : « Position indisponible », aucun relevé", async () => {
+  await monter();
+  const ecoutes = ecoutesPage();
+  retenirRelecture();   // le serveur ne répond pas : la relecture attend ses 3 s
+  await debutAu();
+  expect(pointages()).toHaveLength(1);
+  expect(texte()).toContain("C'est noté : début de journée à 7:00 (Dépôt Kerlys).");
+  expect(ecoutes()).toBe(1);   // page suivie dès l'appui, avant la fin de la relecture
+  await premierPlan("hidden");
+  await premierPlan("visible");
+  await avancer(DELAI_REGLAGE_MS);
+  // derniers réglage et fiche connus : contrôle actif, note remise ; le résultat part comme les autres
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).toContain("📍 Position indisponible");
+  expect(zones().map((z) => z.data)).toEqual([{ statut: "indispo", lieu: "depot-kerlys", nature: "debut", jour: J, par: "u-paul", creeLe: "serveur" }]);
+  expect(fileZone()).toEqual([]);
+  expect(ecoutes()).toBe(0);
+});
+
+test("page suspendue pendant la relecture, rouverte 40 min plus tard (chez lui) : « Position indisponible », aucun relevé", async () => {
+  await monter();
+  const ecoutes = ecoutesPage();
+  retenirRelecture();
+  await debutAu();
+  // Veille sans notification : l'horloge avance, les minuteries sont arrêtées
+  aHeure("7:40");
+  await avancer(DELAI_REGLAGE_MS);
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).toContain("📍 Position indisponible");
+  expect(texte()).not.toContain("Hors de la zone");
+  expect(zones().map((z) => z.data.statut)).toEqual(["indispo"]);
+  expect(ecoutes()).toBe(0);
+});
+
+test("réponse du téléphone arrivée plus de 30 s après le pointage (relecture de 3 s comprise) : « Position indisponible »", async () => {
+  await monter();
+  retenirRelecture();
+  await debutAu();
+  await avancer(DELAI_REGLAGE_MS);
+  expect(geo.appels).toHaveLength(1);
+  expect(texte()).toContain("📍 Vérification de la position…");
+  // 28 s de veille : 28 s après la demande, mais 31 s après le pointage
+  jest.setSystemTime(instantMq(J, "7:00") + 31000);
+  await repondre(HORS);
+  expect(texte()).toContain("📍 Position indisponible");
+  expect(texte()).not.toContain("Hors de la zone");
+  expect(zones().map((z) => z.data.statut)).toEqual(["indispo"]);
+});
+
+test("verrouillé pendant la relecture, contrôle désactivé entre-temps : rien n'est gardé ni affiché, écoute retirée", async () => {
+  await monter();
+  const ecoutes = ecoutesPage();
+  const relacher = retenirRelecture();
+  await debutAu();
+  await premierPlan("hidden");
+  mockEtat.reglage = { ...ACTIF, actif: false };
+  await relacher();
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).not.toContain("📍");
+  expect(zones()).toHaveLength(0);
+  expect(fileZone()).toEqual([]);
+  expect(ecoutes()).toBe(0);
+  await premierPlan("visible");
+});
+
+test("cas nominal : relecture de 2 s, réponse 10 s plus tard : « Au Dépôt Kerlys » ; aucune écoute laissée", async () => {
+  await monter();
+  const ecoutes = ecoutesPage();
+  const relacher = retenirRelecture();
+  await debutAu();
+  await avancer(2000);
+  await relacher();
+  expect(geo.appels).toHaveLength(1);
+  expect(texte()).toContain("📍 Vérification de la position…");
+  await avancer(10000);
+  await repondre(DANS);
+  expect(texte()).toContain("📍 Au Dépôt Kerlys");
+  expect(zones().map((z) => z.data.statut)).toEqual(["dans"]);
+  expect(ecoutes()).toBe(0);
+});
+
+test("« Vérification de la position… » affichée dès l'appui, pendant la relecture du réglage (garder l'app ouverte)", async () => {
+  await monter();
+  const relacher = retenirRelecture();
+  await debutAu();
+  // la relecture n'a pas encore répondu : aucun relevé demandé, mais la ligne est déjà là
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).toContain("C'est noté : début de journée à 7:00 (Dépôt Kerlys).");
+  expect(texte()).toContain("📍 Vérification de la position…");
+  await avancer(2000);
+  await relacher();
+  expect(geo.appels).toHaveLength(1);
+  expect(texte()).toContain("📍 Vérification de la position…");
+  await repondre(DANS);
+  expect(texte()).toContain("📍 Au Dépôt Kerlys");
+  expect(zones().map((z) => z.data.statut)).toEqual(["dans"]);
+});
+
+test("ligne affichée dès l'appui puis effacée : contrôle désactivé entre-temps, appris par la relecture", async () => {
+  await monter();
+  const relacher = retenirRelecture();
+  mockEtat.reglage = { ...ACTIF, actif: false };
+  await debutAu();
+  expect(texte()).toContain("📍 Vérification de la position…");   // dernier réglage connu : actif
+  await relacher();
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).toContain("C'est noté : début de journée à 7:00 (Dépôt Kerlys).");
+  expect(texte()).not.toContain("📍");
+  expect(texte()).not.toContain(MENTION);
+  expect(zones()).toHaveLength(0);
+});
+
+test("ligne affichée dès l'appui puis effacée : note retirée par l'admin, apprise par la relecture", async () => {
+  await monter();
+  const relacher = retenirRelecture();
+  mockEtat.note = undefined;
+  await debutAu();
+  expect(texte()).toContain("📍 Vérification de la position…");   // dernière fiche connue : note remise
+  await relacher();
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).not.toContain("📍");
+  expect(zones()).toHaveLength(0);
+});
+
+test("dernier réglage connu désactivé : rien ne s'affiche à l'appui, ni pendant ni après la relecture", async () => {
+  await monter({}, { ...ACTIF, actif: false });
+  const relacher = retenirRelecture();
+  await debutAu();
+  expect(texte()).toContain("C'est noté : début de journée à 7:00 (Dépôt Kerlys).");
+  expect(texte()).not.toContain("📍");
+  await relacher();
+  expect(geo.appels).toHaveLength(0);
+  expect(texte()).not.toContain("📍");
+  expect(texte()).not.toContain(MENTION);
   expect(zones()).toHaveLength(0);
 });

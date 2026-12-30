@@ -4,7 +4,7 @@ import {
   resultatEnFile, documentZone, jourLimitePurge, aPurger, zonesParId, aVerifierZones, texteResultat, libelleDepot,
   TEXTE_VERIFICATION, MENTION_ZONE, AIDE_IPHONE, STATUTS_AIDE, noteValide, candidatZone, resultatPerime, libelleNatureZone,
 } from "./zone";
-import { verifierPosition, mesurerCentre } from "./position";
+import { verifierPosition, mesurerCentre, suivrePage } from "./position";
 import { reglageZoneOk, resultatZoneOk, modifierZoneOk, supprimerZoneOk } from "./reglesZone.testutil";
 import { instantMq } from "./tempsMq";
 
@@ -348,6 +348,90 @@ describe("relevés de position", () => {
     await Promise.resolve();
     expect(fini).toBe("indispo");
     expect(g.appels).toHaveLength(1);
+  });
+  // Relecture du 11/12/2026 : le relevé est celui du moment du pointage (depuisMs), pas du début du relevé
+  test("relevé commencé plus de 30 s après le pointage (page suspendue pendant la relecture) : « indisponible », aucun relevé demandé", async () => {
+    const pointage = Date.now();
+    jest.setSystemTime(pointage + 40 * 60 * 1000);   // 40 min de veille pendant la relecture du réglage
+    const g = faux();
+    await expect(verifierPosition(KERLYS, g, null, { depuisMs: pointage })).resolves.toBe("indispo");
+    expect(g.appels).toHaveLength(0);
+    // juste sous la limite : le relevé est demandé
+    const g2 = faux();
+    const p2 = verifierPosition(KERLYS, g2, null, { depuisMs: Date.now() - GARDE_RELEVE_MS });
+    expect(g2.appels).toHaveLength(1);
+    g2.appels[0].ok({ coords: coords(KERLYS.lat, KERLYS.lng, 8) });
+    await expect(p2).resolves.toBe("dans");
+  });
+  test("réponse arrivée plus de 30 s après le pointage (et non après la demande) : « indisponible », position ou erreur", async () => {
+    // relecture de 3 s, puis 28 s de veille : 28 s après la demande, mais 31 s après le pointage
+    const pointage = Date.now();
+    jest.setSystemTime(pointage + 3000);
+    let g = faux();
+    let fini = null;
+    verifierPosition(KERLYS, g, null, { depuisMs: pointage }).then((s) => { fini = s; });
+    expect(g.appels).toHaveLength(1);
+    jest.setSystemTime(pointage + 31000);
+    g.appels[0].ok({ coords: coords(KERLYS.lat, KERLYS.lng, 8) });
+    await Promise.resolve();
+    expect(fini).toBe("indispo");
+    // refus tardif (fenêtre d'autorisation restée ouverte pendant la veille) : ignoré aussi
+    g = faux();
+    const p = verifierPosition(KERLYS, g, null, { depuisMs: Date.now() });
+    jest.setSystemTime(Date.now() + 10 * 60 * 1000);
+    g.appels[0].err({ code: 1 });
+    await expect(p).resolves.toBe("indispo");
+  });
+  test("sans réponse : « indisponible » 30 s après le pointage, relecture comprise", async () => {
+    const g = faux();
+    let fini = null;
+    verifierPosition(KERLYS, g, null, { depuisMs: Date.now() - 3000 }).then((s) => { fini = s; });
+    jest.advanceTimersByTime(GARDE_RELEVE_MS - 3000 - 1);
+    await Promise.resolve();
+    expect(fini).toBeNull();
+    jest.advanceTimersByTime(1);
+    await Promise.resolve();
+    expect(fini).toBe("indispo");
+  });
+  test("app passée en arrière-plan entre le pointage et le relevé, puis revenue : « indisponible », aucun relevé demandé", async () => {
+    const page = new EventTarget();
+    page.visibilityState = "visible";
+    const veille = suivrePage(page);
+    expect(veille.masquee()).toBe(false);
+    // téléphone verrouillé pendant la relecture du réglage, déverrouillé plus tard
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+    page.visibilityState = "visible";
+    page.dispatchEvent(new Event("visibilitychange"));
+    expect(veille.masquee()).toBe(true);
+    const g = faux();
+    await expect(verifierPosition(KERLYS, g, page, { depuisMs: Date.now(), masquee: veille.masquee })).resolves.toBe("indispo");
+    expect(g.appels).toHaveLength(0);
+    veille.arreter();
+    // restée au premier plan : relevé normal
+    const veille2 = suivrePage(page);
+    const g2 = faux();
+    const p2 = verifierPosition(KERLYS, g2, page, { depuisMs: Date.now(), masquee: veille2.masquee });
+    g2.appels[0].ok({ coords: coords(KERLYS.lat, KERLYS.lng, 8) });
+    await expect(p2).resolves.toBe("dans");
+    veille2.arreter();
+  });
+  test("suivi de la page : l'écoute est retirée par arreter()", () => {
+    const ecoutes = new Set();
+    const page = {
+      visibilityState: "visible",
+      addEventListener: (type, f) => { if (type === "visibilitychange") ecoutes.add(f); },
+      removeEventListener: (type, f) => { if (type === "visibilitychange") ecoutes.delete(f); },
+    };
+    const veille = suivrePage(page);
+    expect(ecoutes.size).toBe(1);
+    veille.arreter();
+    expect(ecoutes.size).toBe(0);
+    expect(veille.masquee()).toBe(false);
+    // sans page (pas de navigateur) : rien à suivre, jamais d'échec
+    const sans = suivrePage(null);
+    expect(sans.masquee()).toBe(false);
+    sans.arreter();
   });
   test("« Mesurer ici » : relevés successifs pendant 15 s, un à la fois, puis moyenne pondérée", async () => {
     const g = faux();
