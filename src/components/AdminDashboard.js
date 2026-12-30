@@ -11,7 +11,7 @@ import TachesModule from "./TachesModule";
 import PlanningDashboard from "./PlanningDashboard";
 import DevisModule from "./DevisModule";
 import PrestationsEditor from "./PrestationsEditor";
-import { suivreAValider } from "../materiel/donnees";
+import { suivreADecider } from "../materiel/donnees";
 
 // Pointage (RH) et Matériel : chargés seulement à l'ouverture du menu
 const PointageAdmin = lazy(() => import("./PointageAdmin"));
@@ -177,9 +177,9 @@ export default function AdminDashboard({ user, onLogout, profil = null }) {
     const id="ca-scoped-styles";
     if(!document.getElementById(id)){const el=document.createElement("style");el.id=id;el.textContent=SCOPED_CSS;document.head.appendChild(el);}
   },[]);
-  // Bons de commande de matériel à valider (pastille du menu) ; rien si la lecture est refusée
-  const [aValider,setAValider]=useState(0);
-  useEffect(()=>suivreAValider(db)(l=>setAValider(l.length),()=>setAValider(0)),[]);
+  // Achats de matériel à décider (pastille du menu) ; rien si la lecture est refusée
+  const [aDecider,setADecider]=useState(0);
+  useEffect(()=>suivreADecider(db)(l=>setADecider(l.length),()=>setADecider(0)),[]);
   useEffect(()=>{fetchBons();fetchTachesHome();fetchContratsHome();fetchDevisHome();},[]);
 
   const fetchBons=async()=>{const q=query(collection(db,"bons"),orderBy("createdAt","desc"));const snap=await getDocs(q);setBons(snap.docs.map(d=>({id:d.id,...d.data()})));};
@@ -810,7 +810,7 @@ export default function AdminDashboard({ user, onLogout, profil = null }) {
           <div className="ca-nav-sec">Opérations</div>
           <button className={`ca-nav-item${view==="contrats"?" active":""}`} onClick={()=>setView("contrats")}>{view==="contrats"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"#8B6A4E"}}/> Contrats</button>
           <button className={`ca-nav-item${view==="taches"?" active":""}`} onClick={()=>setView("taches")}>{view==="taches"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"rgba(192,57,43,0.7)"}}/> Tâches{taches.filter(t=>t.statut!=="faite"&&t.echeance<=today).length>0&&<span className="ca-nav-badge" style={{background:"#c0392b"}}>{taches.filter(t=>t.statut!=="faite"&&t.echeance<=today).length}</span>}</button>
-          <button className={`ca-nav-item${view==="materiel"?" active":""}`} onClick={()=>navigate("materiel")}>{view==="materiel"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"#D9A441"}}/> Matériel{aValider>0&&<span className="ca-nav-badge" style={{background:"#D9A441"}}>{aValider}</span>}</button>
+          <button className={`ca-nav-item${view==="materiel"?" active":""}`} onClick={()=>navigate("materiel")}>{view==="materiel"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"#D9A441"}}/> Matériel{aDecider>0&&<span className="ca-nav-badge" style={{background:"#D9A441"}}>{aDecider}</span>}</button>
           <button className={`ca-nav-item${view==="carburant"?" active":""}`} onClick={()=>setView("carburant")}>{view==="carburant"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"rgba(255,255,255,0.25)"}}/> Carburant</button>
           <button className={`ca-nav-item${view==="planning"?" active":""}`} onClick={()=>navigate("planning")}>{view==="planning"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"#5C8EE8"}}/> Planning</button>
           <button className={`ca-nav-item${view==="facturation"?" active":""}`} onClick={()=>navigate("facturation")}>{view==="facturation"&&<div className="ca-nav-bar"/>}<div className="ca-nav-pip" style={{background:"rgba(255,255,255,0.25)"}}/> Facturation</button>

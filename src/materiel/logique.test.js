@@ -1,60 +1,58 @@
 import {
-  CONSOMMABLE, EQUIPEMENT, LISTE_DEPART, aCommander, accord, arrondi, articleDemande, chantierDuJour, chantiersDe, demandeArrivee, derniereLigne, disponible, equipementsDehors, erreurCommande,
-  etatStock, fmtPrix, fmtQte, idLigne, libelleChantier, libelleMouvement, lirePrix, lireQuantite, manquantsDepart, numeroSuivant, quantitesCommandees,
-  quantitesPreparees, resteDehors, retoursEnRetard, sortieSoldee, totalCommande, totalLigne,
+  CONSOMMABLE, EQUIPEMENT, LISTE_DEPART, aAcheter, accord, arrondi, bonIntact, chantierDuJour, chantiersDe, disponible, equipementsDehors, etatBon, etatDemande,
+  etatStock, fmtQte, idLigne, libelleChantier, libelleMouvement, lireQuantite, manquantsDepart, numero, parBon, quantitesAchats,
+  quantitesPreparees, recuDe, resteAchat, resteDehors, retoursEnRetard, sortieSoldee,
 } from "./logique";
 
-test("quantités et prix tapés au clavier", () => {
+test("quantités tapées au clavier", () => {
   expect(lireQuantite("1,5", "kg")).toBe(1.5);
   expect(lireQuantite("1,5", "boîte")).toBeNull();
   expect([lireQuantite("0", "kg"), lireQuantite("0", "kg", { zero: true })]).toEqual([null, 0]);
   expect(["", "-2", "abc", "1e3", "20000"].map((t) => lireQuantite(t, "litre"))).toEqual([null, null, null, null, null]);
-  expect([lirePrix("1 234,50"), lirePrix("9.5"), lirePrix("9,555"), lirePrix("")]).toEqual([1234.5, 9.5, null, null]);
   expect([fmtQte(1, "boîte"), fmtQte(2, "boîte"), fmtQte(0.5, "kg"), fmtQte(1.5, "litre"), fmtQte(4, "unité")]).toEqual(["1 boîte", "2 boîtes", "0,5 kg", "1,5 litre", "4"]);
-  expect([fmtPrix(271), fmtPrix(12345.6), fmtPrix(0)]).toEqual(["271,00 €", "12 345,60 €", "0,00 €"]);
   expect(arrondi(6.3 - 0.1)).toBe(6.2);
 });
 
-test("bon de commande : totaux au centime, numéros, contrôles", () => {
-  const c = { fournisseur: "A", port: 35, lignes: [{ nom: "G", quantite: 6, prixHT: 9.5 }, { nom: "H", quantite: 1, prixHT: 95 }, { nom: "C", quantite: 20, prixHT: 4.2 }] };
-  expect(totalCommande(c)).toBe(271);
-  expect(totalLigne({ quantite: 3, prixHT: 0.335 })).toBe(1.01);
-  expect(numeroSuivant([{ id: "BC-2026-014" }, { id: "BC-2027-009" }], 2027)).toBe("BC-2027-010");
-  expect(numeroSuivant([], 2027)).toBe("BC-2027-001");
+test("bons de commande : numéro, articles dans l'ordre signé, état", () => {
+  expect([numero(2027, 1), numero(2027, 14), numero(2027, 1000)]).toEqual(["BC-2027-001", "BC-2027-014", "BC-2027-1000"]);
   expect(idLigne([{ id: "l1" }, { id: "l4" }])).toBe("l5");
-  expect(erreurCommande(c, true)).toBe("");
-  expect(erreurCommande({ ...c, fournisseur: " " }, false)).toMatch(/fournisseur/);
-  expect(erreurCommande({ ...c, lignes: [] }, true)).toMatch(/au moins un article/);
-  expect(erreurCommande({ ...c, lignes: [{ nom: "G", quantite: 6, prixHT: null }] }, true)).toMatch(/prix HT/);
-  expect(erreurCommande({ ...c, lignes: [{ nom: "G", quantite: 6, prixHT: null }] }, false)).toBe("");
-  expect(erreurCommande({ ...c, lignes: [{ nom: "G", quantite: 6, prixHT: NaN }] }, false)).toMatch(/prix à corriger/);
-  expect(erreurCommande({ ...c, lignes: [{ nom: "G", quantite: 6, prixHT: "950" }] }, true)).toMatch(/prix à corriger/);
-  expect(erreurCommande({ ...c, lignes: [null] }, true)).toMatch(/illisible/);
-  expect(erreurCommande({ ...c, livraisonPrevue: "0027-02-05" }, false)).toMatch(/année en entier/);
+  const d = (id, bon, rang, statut, plus = {}) => ({ id, bon, rang, statut, technicien: "Dimitri", jour: "2027-01-14", ...plus });
+  const [b1, b2] = parBon([d("x", "BC-2027-002", 1, "envoyee"), d("y", "BC-2027-001", 0, "prete"), d("z", "BC-2027-002", 0, "envoyee")]);
+  expect([b1.id, b1.demandes.map((x) => x.id), b2.id]).toEqual(["BC-2027-002", ["z", "x"], "BC-2027-001"]);
+  const etat = (...statuts) => etatBon(statuts.map((s) => ({ statut: s }))).label;
+  expect(etat("envoyee", "envoyee")).toBe("Envoyé");
+  expect(etat("prete", "envoyee")).toBe("En partie prêt");
+  expect(etat("prete", "remise", "refusee")).toBe("Prêt au dépôt");
+  expect(etat("remise", "achat")).toBe("Reçu en partie");
+  expect(etat("envoyee", "achat")).toBe("À acheter");
+  expect(etat("remise", "refusee", "annulee")).toBe("Reçu");
+  expect(etat("refusee", "annulee")).toBe("Refusé");
+  expect(etat("annulee")).toBe("Annulé");
+  expect([bonIntact([{ statut: "envoyee" }]), bonIntact([{ statut: "envoyee", achat: "h" }]), bonIntact([{ statut: "envoyee" }, { statut: "prete" }]), bonIntact([])]).toEqual([true, false, false, false]);
+  expect([etatDemande({ statut: "envoyee" }).label, etatDemande({ statut: "envoyee", achat: "h" }).label]).toEqual(["Envoyé", "Arrivé au dépôt"]);
 });
 
-test("dernier prix : chez le même fournisseur d'abord, puis le plus récent", () => {
-  const bon = (id, fournisseur, prixHT, statut = "recue") => ({ id, fournisseur, statut, lignes: [{ article: "a", prixHT, reference: id }] });
-  const liste = [bon("BC-2026-001", "Alpha", 5), bon("BC-2026-002", "Béta", 6), bon("BC-2026-003", "Béta", 7, "annulee")];
-  expect(derniereLigne(liste, "a", "alpha").prixHT).toBe(5);
-  expect(derniereLigne(liste, "a", "").prixHT).toBe(6);
-  expect(derniereLigne(liste, "b", "")).toBeNull();
-});
-
-test("stock : réservé, en commande, sous le seuil", () => {
+test("stock : réservé, achats, sous le seuil", () => {
   const a = { id: "a", enStock: 6, seuil: 10, unite: "unité" };
   const sorties = [{ statut: "preparee", remis: { l1: 1 }, lignes: [{ id: "l1", article: "a", quantite: 1 }, { id: "l2", article: "a", quantite: 2 }] }, { statut: "annulee", lignes: [{ id: "l1", article: "a", quantite: 9 }] }];
   expect(disponible(a, quantitesPreparees(sorties))).toBe(4);
-  const etat = (commandes, art = a) => etatStock(art, quantitesCommandees(commandes))?.label;
-  const lignes = [{ id: "l1", article: "a", quantite: 10 }];
-  expect(etat([])).toBe("À commander");
-  expect(etat([{ statut: "brouillon", lignes }])).toBe("Commande en préparation");
-  expect(etat([{ statut: "commandee", recu: { l1: 4 }, lignes }])).toBe("En commande");
-  expect(etat([{ statut: "recue", recu: { l1: 10 }, lignes }])).toBe("À commander");
+  const etat = (achats, art = a) => etatStock(art, quantitesAchats(achats))?.label;
+  const achat = (statut, recu = 0) => ({ article: "a", quantite: 10, recu, statut });
+  expect(etat([])).toBe("À acheter");
+  expect(etat([achat("a-decider")])).toBe("Achat à décider");
+  expect(etat([achat("a-decider"), achat("accepte", 4)])).toBe("Achat accepté");
+  expect(quantitesAchats([achat("accepte", 4), achat("accepte")]).accepte.get("a")).toBe(16);
+  expect([resteAchat(achat("accepte", 4)), resteAchat(achat("recu", 12))]).toEqual([6, 0]);
+  expect(etat([achat("refuse")])).toBe("À acheter");
   expect(etat([], { ...a, enStock: 12 })).toBe("OK");
   expect(etat([], { ...a, seuil: 0 })).toBeUndefined();
   expect(etat([], { ...a, seuil: 0, enStock: -1 })).toBe("Stock à vérifier");
-  expect(aCommander([a, { ...a, id: "b", actif: false }], quantitesCommandees([]))).toHaveLength(1);
+  expect(aAcheter([a, { ...a, id: "b", actif: false }], quantitesAchats([]))).toHaveLength(1);
+  // Acheté pour un technicien : il repart avec, le stock reste bas
+  const pourLui = quantitesAchats([{ ...achat("accepte"), demande: "d" }]);
+  expect([etatStock(a, pourLui).label, aAcheter([a], pourLui).length, pourLui.arrivage.get("a")]).toEqual(["À acheter", 1, 10]);
+  // Stock négatif : à vérifier, et à acheter quand même
+  expect(aAcheter([{ ...a, enStock: -1 }], quantitesAchats([]))).toHaveLength(1);
 });
 
 test("retours : consommé, pas rendu, ligne jamais reçue", () => {
@@ -66,21 +64,6 @@ test("retours : consommé, pas rendu, ligne jamais reçue", () => {
   const note = { ...s, retours: { l1: { rendu: 0.5, abime: 0, perdu: 0, n: 1 }, l2: { rendu: 0, abime: 1, perdu: 0, n: 1 } } };
   expect(sortieSoldee(note)).toBe(true);
   expect(resteDehors(note, s.lignes[0])).toBe(1.5);
-});
-
-test("demande arrivée : ligne livrée, livraison partielle qui suffit, bon terminé ou introuvable", () => {
-  const d = { id: "d", article: "", statut: "commande", commande: "BC-2027-001", quantite: 2 };
-  const bon = { id: "BC-2027-001", statut: "commandee", recu: { l1: 1 }, lignes: [{ id: "l1", article: "a", quantite: 6, demandes: ["d"] }] };
-  expect(articleDemande(d, [bon])).toBe("a");
-  expect(articleDemande({ ...d, article: "z" }, [bon])).toBe("z");
-  expect(demandeArrivee(d, [])).toBe(true);
-  expect(demandeArrivee(d, [{ ...bon, statut: "validee" }])).toBe(false);
-  expect(demandeArrivee({ ...d, statut: "envoyee" }, [bon])).toBe(false);
-  expect(demandeArrivee(d, [{ ...bon, recu: { l1: 6 } }], () => 0)).toBe(true);
-  expect(demandeArrivee(d, [bon])).toBe(false);
-  expect(demandeArrivee(d, [{ ...bon, recu: { l1: 2 } }], (id) => (id === "a" ? 2 : 0))).toBe(true);
-  expect(demandeArrivee(d, [{ ...bon, recu: { l1: 2 } }], () => 1)).toBe(false);
-  expect(demandeArrivee(d, [{ ...bon, statut: "recue" }])).toBe(true);
 });
 
 test("chantiers du jour, sans nom de client", () => {
@@ -109,4 +92,9 @@ test("journal lisible", () => {
   expect(libelleMouvement({ type: "correction", delta: -1, deltaAbime: 0, unite: "boîte" })).toBe("1 boîte en moins");
   expect(libelleMouvement({ type: "retour", delta: 0, deltaAbime: 1, perdu: 0, unite: "unité" })).toBe("1 abîmé");
   expect(libelleMouvement({ type: "retour", delta: 0, deltaAbime: 0, perdu: 0, unite: "unité" })).toMatch(/consommé/);
+});
+
+test("reçu : en partie, ou compté dans une autre unité que celle du bon", () => {
+  expect(recuDe({ quantite: 5, unite: "unité", quantiteRemise: 2, uniteRemise: "unité" })).toEqual({ q: 2, unite: "unité", manque: 3 });
+  expect(recuDe({ quantite: 2, unite: "unité", quantiteRemise: 1.5, uniteRemise: "litre" })).toEqual({ q: 1.5, unite: "litre", manque: 0 });
 });

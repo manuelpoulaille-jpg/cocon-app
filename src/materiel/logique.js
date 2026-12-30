@@ -1,9 +1,9 @@
 // Matériel (29/12/2026) : règles de calcul, sans Firestore ni écran.
-// Demandes des techniciens, bons de commande, fiches de sortie et stock.
+// Bons de commande internes (le technicien commande au bureau et signe), achats, fiches de sortie et stock.
 import { heureMq, jourMq } from "../pointage/tempsMq";
 
 export const TECHNICIENS = ["Dimitri", "Georges"];
-// Qui fait quoi, pour les boutons : le bureau prépare, la direction valide
+// Qui fait quoi, pour les boutons : le bureau prépare, la direction décide des achats
 export const BUREAU = "Emilie";
 export const DIRECTION = "Manuel";
 export const CONSOMMABLE = "Consommable";
@@ -12,12 +12,13 @@ export const CATEGORIES = [CONSOMMABLE, EQUIPEMENT];
 export const UNITES = ["unité", "paire", "litre", "kg", "tube", "rouleau", "boîte"];
 const UNITES_DECIMALES = ["litre", "kg"];
 
-// Limites communes aux écrans et aux règles Firestore (firestore-regles-materiel.rules)
+// Limites communes aux écrans et aux règles Firestore (firestore-regles-bon-interne.rules)
 export const NOM_MAX = 80;
 export const TEXTE_MAX = 200;
 export const LIGNES_MAX = 30;
 export const QUANTITE_MAX = 10000;
-export const PRIX_MAX = 100000;
+export const BON_LIGNES_MAX = 8;          // articles par bon : tout s'écrit en une seule fois
+export const SIGNATURE_MAX = 40000;       // caractères de l'image
 
 // Liste de départ, reprise de l'ancien StockModule (jamais branché). Quantités à 0 : c'est
 // l'inventaire qui les fixe.
@@ -61,10 +62,6 @@ export function lireQuantite(texte, unite, { zero = false } = {}) {
   if (q === null || q > QUANTITE_MAX || (q === 0 && !zero)) return null;
   return q;
 }
-export function lirePrix(texte) {
-  const p = lireNombre(texte, 2);
-  return p === null || p > PRIX_MAX ? null : p;
-}
 const PLURIELS = { "boîte": "boîtes", paire: "paires", tube: "tubes", rouleau: "rouleaux", litre: "litres", kg: "kg" };
 // « 2 abîmés », « 1 boîte abîmée » : accord avec la quantité et l'unité écrite devant
 export const accord = (mot, q, unite) => `${mot}${["boîte", "paire"].includes(unite) ? "e" : ""}${Math.abs(q) >= 2 ? "s" : ""}`;
@@ -72,10 +69,6 @@ export const fmtNombre = (q) => String(arrondi(q)).replace(".", ",");
 export function fmtQte(q, unite) {
   if (!unite || unite === "unité") return fmtNombre(q);
   return `${fmtNombre(q)} ${Math.abs(q) >= 2 ? PLURIELS[unite] || unite : unite}`;
-}
-export function fmtPrix(n) {
-  const [e, d] = Math.abs(nombre(n)).toFixed(2).split(".");
-  return `${n < 0 ? "-" : ""}${e.replace(/\B(?=(\d{3})+(?!\d))/g, " ")},${d} €`;
 }
 export const fmtJour = (j) => (/^\d{4}-\d{2}-\d{2}$/.test(j || "") ? `${j.slice(8)}/${j.slice(5, 7)}` : "");
 export const fmtJourAnnee = (j) => (fmtJour(j) ? `${fmtJour(j)}/${j.slice(0, 4)}` : "");
@@ -85,100 +78,78 @@ export const norm = (s) => (s || "").normalize("NFD").replace(/[\u0300-\u036f]/g
 export const prenomDe = (s) => (s || "").trim().split(/\s+/)[0] || "";
 export const parNom = (a, b) => (a.nom || "").localeCompare(b.nom || "", "fr");
 
-// ── Demandes ──────────────────────────────────────────────────────────────────
-// envoyee → commande (ajoutée à un bon) ou prete (dans une fiche de sortie) → remise
+// ── Articles demandés ─────────────────────────────────────────────────────────
+// Un document par article d'un bon : envoyee → prete (dans une fiche de sortie) → remise.
+// Pas en stock : envoyee → achat → envoyee (arrivé, l'identifiant de l'achat reste) → prete.
 // refusee : par la direction seule. annulee : par le technicien, tant que rien n'est commencé.
-export const DEMANDE_OUVERTE = ["envoyee", "commande", "prete"];
+// Reçu : { q, unite, manque }. Un article écrit à la main (« 2 ») peut sortir du stock en litres ou en
+// boîtes : les deux quantités ne se comparent alors pas, et rien n'est annoncé comme manquant.
+export function recuDe(d) {
+  const [q, unite] = [nombre(d.quantiteRemise), d.uniteRemise || d.unite];
+  return { q, unite, manque: unite === d.unite ? Math.max(0, arrondi(d.quantite - q)) : 0 };
+}
+export const DEMANDE_OUVERTE = ["envoyee", "achat", "prete"];
 export function etatDemande(d) {
   switch (d?.statut) {
-    case "commande": return d.livraisonPrevue
-      ? { label: "En commande", ton: "marron" }
-      : { label: "Commande en préparation", ton: "marron" };
+    case "achat": return { label: "À acheter", ton: "marron" };
     case "prete": return { label: "Prêt au dépôt", ton: "vert" };
-    case "remise": return { label: "Remise", ton: "plein" };
-    case "refusee": return { label: "Refusée", ton: "rouge" };
-    case "annulee": return { label: "Annulée", ton: "gris" };
-    default: return { label: "Envoyée", ton: "gris" };
+    case "remise": return { label: "Reçu", ton: "plein" };
+    case "refusee": return { label: "Refusé", ton: "rouge" };
+    case "annulee": return { label: "Annulé", ton: "gris" };
+    default: return d?.achat ? { label: "Arrivé au dépôt", ton: "vert" } : { label: "Envoyé", ton: "gris" };
   }
 }
-const ligneCommande = (d, commandes) => (commandes.find((c) => c.id === d.commande)?.lignes || []).find((l) => (l.demandes || []).includes(d.id));
-// Article du stock visé par une demande. Écrit à la main par le technicien : celui du bon où le bureau l'a rangé.
-export const articleDemande = (d, commandes) => d.article || ligneCommande(d, commandes)?.article || "";
-// Une demande en commande est à traiter quand la ligne de son bon est reçue (ou le bon terminé), ou quand
-// une livraison partielle suffit et que le stock libre la couvre. dispo : article → stock libre.
-export function demandeArrivee(d, commandes, dispo = () => Infinity) {
-  if (d.statut !== "commande") return false;
-  const c = commandes.find((x) => x.id === d.commande);
-  const l = ligneCommande(d, commandes);
-  if (!c || !l || c.statut === "recue") return true;   // sans bon, elle ne serait plus jamais traitée
-  if (c.statut !== "commandee") return false;
-  return resteARecevoir(c, l) <= 0 || (recuDe(c, l) >= d.quantite && dispo(l.article) >= d.quantite);
-}
 
-// ── Bons de commande ──────────────────────────────────────────────────────────
-// brouillon → a-valider → validee → commandee → recue ; annulee à la place, avant la livraison
-export const ETATS_COMMANDE = {
-  brouillon: { label: "Brouillon", ton: "gris" },
-  "a-valider": { label: "À valider", ton: "marron" },
-  validee: { label: "Validé, à commander", ton: "vert" },
-  commandee: { label: "Commandé", ton: "marron" },
-  recue: { label: "Reçu", ton: "plein" },
-  annulee: { label: "Annulé", ton: "gris" },
-};
-const centimes = (n) => Math.round(nombre(n) * 100 + 1e-6);
-export const totalLigne = (l) => centimes(nombre(l.quantite) * nombre(l.prixHT)) / 100;
-export const totalCommande = (c) =>
-  ((c?.lignes || []).reduce((s, l) => s + centimes(totalLigne(l)), 0) + centimes(c?.port)) / 100;
-export const recuDe = (c, l) => nombre(c?.recu?.[l.id]);
-export const resteARecevoir = (c, l) => Math.max(0, arrondi(nombre(l.quantite) - recuDe(c, l)));
-export const toutRecu = (c) => (c?.lignes || []).every((l) => resteARecevoir(c, l) <= 0);
-
-export function numeroSuivant(commandes, annee) {
-  const prefixe = `BC-${annee}-`;
-  const n = commandes.reduce((m, c) => (String(c.id).startsWith(prefixe) ? Math.max(m, Number(c.id.slice(prefixe.length)) || 0) : m), 0);
-  return numero(annee, n + 1);
-}
+// ── Bons de commande internes ─────────────────────────────────────────────────
 export const numero = (annee, n) => `BC-${annee}-${String(n).padStart(3, "0")}`;
-export const rangDe = (id) => Number(String(id).split("-")[2]) || 0;
+// Bons du plus ancien au plus récent, avec leurs articles dans l'ordre du bon
+export function parBon(demandes) {
+  const m = new Map();
+  demandes.forEach((d) => { const k = d.bon || d.id; if (!m.has(k)) m.set(k, []); m.get(k).push(d); });
+  return [...m].map(([id, l]) => {
+    const lignes = l.slice().sort((x, y) => nombre(x.rang) - nombre(y.rang));
+    const { technicien, jour, chantier = "", remarque = "", creeLe } = lignes[0];
+    return { id, technicien, jour, chantier, remarque, creeLe, demandes: lignes };
+  });
+}
+// Le technicien peut encore annuler son bon : personne n'y a touché
+export const bonIntact = (demandes) => demandes.length > 0 && demandes.every((d) => d.statut === "envoyee" && !d.achat);
+export function etatBon(demandes) {
+  const vivantes = demandes.filter((d) => !["refusee", "annulee"].includes(d.statut));
+  const tous = (...statuts) => vivantes.every((d) => statuts.includes(d.statut));
+  const un = (...statuts) => vivantes.some((d) => statuts.includes(d.statut));
+  if (!vivantes.length) return etatDemande({ statut: demandes.some((d) => d.statut === "refusee") ? "refusee" : "annulee" });
+  if (tous("remise")) return { label: "Reçu", ton: "plein" };
+  if (tous("remise", "prete")) return { label: "Prêt au dépôt", ton: "vert" };
+  if (un("prete")) return { label: "En partie prêt", ton: "marron" };
+  if (un("remise")) return { label: "Reçu en partie", ton: "marron" };
+  if (un("achat")) return { label: "À acheter", ton: "marron" };
+  return etatDemande(vivantes.every((d) => d.achat) ? vivantes[0] : { statut: "envoyee" });
+}
 
+// ── Achats ────────────────────────────────────────────────────────────────────
+// a-decider → accepte → recu ; refuse par la direction ; annule quand il n'a plus lieu d'être.
+// L'achat lui-même se fait en dehors de l'application : ni fournisseur ni prix ici.
+export const ACHAT_OUVERT = ["a-decider", "accepte"];
+export const ETATS_ACHAT = {
+  "a-decider": { label: `${DIRECTION} doit décider`, ton: "marron" },
+  accepte: { label: "Accepté", ton: "vert" },
+  recu: { label: "Arrivé", ton: "plein" },
+  refuse: { label: "Refusé", ton: "rouge" },
+  annule: { label: "Retiré", ton: "gris" },
+};
+export const resteAchat = (a) => Math.max(0, arrondi(nombre(a.quantite) - nombre(a.recu)));
+
+// ── Fiches de sortie ──────────────────────────────────────────────────────────
+// preparee → remise (confirmée par le technicien) → rendue (tout est noté) ; annulee avant la remise
+// lignes : [{ id, article, nom, unite, categorie, quantite, demande, bon }]
+// remis : { l1: quantité reçue }, une ligne à la fois, le stock baisse en même temps
+// retours : { l1: { rendu, abime, perdu, n } }, n = nombre de retours notés
 // Identifiant de ligne : court, unique dans la liste, utilisable comme nom de champ Firestore
 export function idLigne(lignes) {
   const n = (lignes || []).reduce((m, l) => Math.max(m, Number(String(l.id).slice(1)) || 0), 0);
   return `l${n + 1}`;
 }
-// Dernière ligne connue d'un article (prix et référence repris), chez ce fournisseur d'abord
-export function derniereLigne(commandes, article, fournisseur) {
-  const lignes = commandes
-    .filter((c) => c.statut !== "annulee")
-    .flatMap((c) => (c.lignes || []).filter((l) => l.article === article && typeof l.prixHT === "number")
-      .map((l) => ({ prixHT: l.prixHT, reference: l.reference || "", id: c.id, meme: norm(c.fournisseur) === norm(fournisseur) })))
-    .sort((a, b) => Number(b.meme) - Number(a.meme) || b.id.localeCompare(a.id));
-  return lignes[0] || null;
-}
-// Le clavier de Chrome accepte « 05/02/27 » et en fait l'an 27
-export const erreurDate = (jour) => (jour && !/^20\d{2}-/.test(jour) ? "Date de livraison à corriger : écris l'année en entier, par exemple 2027." : "");
-// Ce qui empêche d'enregistrer (envoi = false) ou d'envoyer à la validation (envoi = true)
-export function erreurCommande(c, envoi) {
-  if (erreurDate(c.livraisonPrevue)) return erreurDate(c.livraisonPrevue);
-  if (!(c.fournisseur || "").trim()) return "Écris le nom du fournisseur.";
-  const lignes = c.lignes || [];
-  if (envoi && !lignes.length) return "Ajoute au moins un article.";
-  if (lignes.length > LIGNES_MAX) return `${LIGNES_MAX} articles au plus par bon.`;
-  if (typeof (c.port ?? 0) !== "number") return "Frais de port à corriger.";
-  for (const l of lignes) {
-    if (!l) return "Une ligne est illisible : renvoie le bon.";
-    if (typeof l.quantite !== "number" || !(l.quantite > 0)) return `${l.nom} : quantité à corriger.`;
-    if (l.prixHT !== null && (typeof l.prixHT !== "number" || !(l.prixHT >= 0))) return `${l.nom} : prix à corriger.`;
-    if (envoi && l.prixHT === null) return `${l.nom} : il manque le prix HT.`;
-  }
-  return "";
-}
-
-// ── Fiches de sortie ──────────────────────────────────────────────────────────
-// preparee → remise (confirmée par le technicien) → rendue (tout est noté) ; annulee avant la remise
-// lignes : [{ id, article, nom, unite, categorie, quantite, demande }]
-// remis : { l1: quantité reçue }, une ligne à la fois, le stock baisse en même temps
-// retours : { l1: { rendu, abime, perdu, n } }, n = nombre de retours notés
 export const remisDe = (s, l) => nombre(s?.remis?.[l.id]);
 export const manqueDe = (s, l) => Math.max(0, arrondi(nombre(l.quantite) - remisDe(s, l)));
 export const retourDe = (s, l) => ({ rendu: 0, abime: 0, perdu: 0, n: 0, ...(s?.retours?.[l.id] || {}) });
@@ -212,26 +183,28 @@ export function quantitesPreparees(sorties) {
   return m;
 }
 export const disponible = (a, preparees) => arrondi(nombre(a?.enStock) - (preparees.get(a?.id) || 0));
-// Article → { attente } (bons pas encore validés) et { commande } (validés ou commandés, reste à recevoir)
-export function quantitesCommandees(commandes) {
-  const attente = new Map();
-  const commande = new Map();
-  commandes.forEach((c) => (c.lignes || []).forEach((l) => {
-    if (["brouillon", "a-valider"].includes(c.statut)) cumul(attente, l.article, l.quantite);
-    if (["validee", "commandee"].includes(c.statut)) cumul(commande, l.article, resteARecevoir(c, l));
-  }));
-  return { attente, commande };
+// Article → quantité. attente et accepte : achats pour remplir le stock, à décider ou acceptés. Ceux qui sont
+// faits pour un technicien repartent avec lui et ne remontent pas le stock : ils ne comptent que dans
+// arrivage, tout ce qui est accepté et pas encore là.
+export function quantitesAchats(achats) {
+  const [attente, accepte, arrivage] = [new Map(), new Map(), new Map()];
+  achats.forEach((x) => {
+    if (x.statut === "a-decider" && !x.demande) cumul(attente, x.article, x.quantite);
+    if (x.statut === "accepte" && !x.demande) cumul(accepte, x.article, resteAchat(x));
+    if (x.statut === "accepte") cumul(arrivage, x.article, resteAchat(x));
+  });
+  return { attente, accepte, arrivage };
 }
 export const sousSeuil = (a) => a.actif !== false && nombre(a.seuil) > 0 && nombre(a.enStock) < a.seuil;
-export function etatStock(a, { attente, commande }) {
+export function etatStock(a, { attente, accepte }) {
   if (nombre(a.enStock) < 0) return { label: "Stock à vérifier", ton: "rouge" };
   if (!sousSeuil(a)) return nombre(a.seuil) > 0 ? { label: "OK", ton: "vert" } : null;
-  if ((commande.get(a.id) || 0) > 0) return { label: "En commande", ton: "marron" };
-  if ((attente.get(a.id) || 0) > 0) return { label: "Commande en préparation", ton: "marron" };
-  return { label: "À commander", ton: "rouge" };
+  if ((accepte.get(a.id) || 0) > 0) return { label: "Achat accepté", ton: "marron" };
+  if ((attente.get(a.id) || 0) > 0) return { label: "Achat à décider", ton: "marron" };
+  return { label: "À acheter", ton: "rouge" };
 }
-export const aCommander = (articles, quantites) =>
-  articles.filter((a) => etatStock(a, quantites)?.label === "À commander");
+export const aAcheter = (articles, { attente, accepte }) =>
+  articles.filter((a) => sousSeuil(a) && !attente.get(a.id) && !accepte.get(a.id));
 
 export const TYPES_MOUVEMENT = {
   entree: { label: "Entrée", ton: "vert" },

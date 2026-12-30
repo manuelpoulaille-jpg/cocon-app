@@ -2,16 +2,17 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import MaterielEspace from "./MaterielEspace";
 import MaterielTech from "./MaterielTech";
+import { reglagesMail } from "./bonEnvoi";
 import {
-  confirmerSortie, corrigerStock, creerArticle, enregistrerCommande, enregistrerSortie, envoyerDemande, noterCommandee, noterLivraison,
-  reglages, validerCommande,
+  confirmerSortie, corrigerStock, creerArticle, enregistrerSortie, envoyerBon, mettreAuxAchats, modifierArticle, noterEntree, refuserAchat, refuserDemande, reglages,
 } from "../../materiel/donnees";
 import { CONSOMMABLE, EQUIPEMENT } from "../../materiel/logique";
 import { ajouterJours, jourMq } from "../../pointage/tempsMq";
 import { faux, lireTout, lireUn, livrer, reinitialiser } from "../../materiel/test/fauxFirestore.testutil";
 
-jest.mock("../../firebase", () => ({ db: {} }));
+jest.mock("../../firebase", () => ({ db: {}, auth: { currentUser: { getIdToken: async () => "jeton" } } }));
 jest.mock("firebase/firestore", () => require("../../materiel/test/fauxFirestore.testutil"));
+jest.mock("./pdfBon", () => ({ construireBon: async (bon) => ({ save: () => {}, output: () => `data:application/pdf;base64,${bon.id}` }) }));
 const act = React.act || require("react-dom/test-utils").act;
 
 // Les écrans de bout en bout, avec les vraies règles : chaque clic qui serait refusé en ligne l'est ici
@@ -22,11 +23,17 @@ const PROFILS = {
 const db = {};
 reglages.attente = 0;
 const J = jourMq(Date.now());
+const annee = Number(J.slice(0, 4));
+const BON = `BC-${annee}-001`;
+const SIGNATURE = `data:image/jpeg;base64,${"A".repeat(300)}`;
 let racine; let zone;
 
 beforeEach(() => {
   global.IS_REACT_ACT_ENVIRONMENT = true;
   jest.spyOn(console, "warn").mockImplementation(() => {});
+  jest.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {} });
+  jest.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(SIGNATURE);
+  reglagesMail.script = "";
   reinitialiser(null, Object.fromEntries(Object.entries(PROFILS).map(([k, v]) => [`users/${k}`, v])));
   faux.maintenant = Date.now();
 });
@@ -71,132 +78,278 @@ async function article(nom, stock, plus = {}) {
 }
 const stock = (id) => lireUn("materielArticles", id).enStock;
 
-test("du téléphone du technicien au retour : tout le parcours par les écrans", async () => {
-  const gants = await article("Gants nitrile", 1, { unite: "boîte", seuil: 3 });
+// Trace un trait dans le cadre de signature. court : un simple appui, qui ne compte pas.
+async function signer(court = false) {
+  const c = zone.querySelector("canvas");
+  const geste = (type, x, y) => c.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: y }));
+  await act(async () => { geste("pointerdown", 10, 10); geste("pointermove", court ? 12 : 200, 60); geste("pointerup", court ? 12 : 200, 60); });
+}
+const E = { uid: "u-e", nom: "Emilie" };
+const M = { uid: "u-m", nom: "Manuel" };
+const lire = (coll, id) => ({ id, ...lireUn(coll, id) });
+const ligneDe = (id, art, quantite, plus = {}) => { const x = lireUn("materielArticles", art); return { id, article: art, nom: x.nom, unite: x.unite, categorie: x.categorie, quantite, demande: "", bon: "", ...plus }; };
+async function preparer(technicien, lignes, jour = J) {
+  faux.uid = "u-e";
+  let id;
+  await act(async () => { id = await enregistrerSortie(db, E, null, { technicien, jour, lignes }); });
+  return id;
+}
+// Bon signé sans passer par l'écran. lignes : [[article ou "", quantité, nom]]. Rend ses articles.
+async function commander(uid, lignes, plus = {}) {
+  faux.uid = uid;
+  const nom = PROFILS[uid].prenom;
+  let id;
+  await act(async () => {
+    id = await envoyerBon(db, { uid, nom }, {
+      technicien: nom, jour: J, signature: SIGNATURE, ...plus,
+      lignes: lignes.map(([article, quantite, libre]) => ({ article, nom: libre || lireUn("materielArticles", article).nom, unite: lireUn("materielArticles", article)?.unite || "unité", quantite })),
+    }, { annee });
+  });
+  return lireUn("materielBons", id).lignes.map((l) => l.demande);
+}
+const panneApres = (nb) => { let k = 0; faux.coupure = () => { k += 1; if (k > nb) throw Object.assign(new Error("panne"), { code: "unavailable" }); }; };
+const ailleurs = async (uid, action) => { const moi = faux.uid; faux.uid = uid; await act(async () => { await action(); }); faux.uid = moi; await attendre(); };
+const ajouterArticle = (id) => remplir('[aria-label="Ajouter un article"]', id);
+
+test("du bon signé au téléphone jusqu'au retour : tout le parcours par les écrans", async () => {
+  const [gants, harnais] = [await article("Gants nitrile", 6, { unite: "boîte" }), await article("Harnais", 0, { categorie: EQUIPEMENT })];
 
   await ouvrir("u-d");
-  expect(texte()).toContain("Aucune demande pour le moment.");
-  await cliquer("+ Demander");
-  await cliquer("Envoyer la demande");
-  expect(texte()).toContain("Choisis un article");
-  await remplir(champ("Article"), gants);
+  expect(texte()).toContain("Aucun bon pour le moment.");
+  await cliquer("+ Commander");
+  await cliquer("Continuer");
+  expect(texte()).toContain("Choisis au moins un article.");
+  await ajouterArticle(gants);
   await cliquer("+");
-  await remplir(champ("Remarque"), "Il reste une seule boîte");
-  await cliquer("Envoyer la demande");
-  expect(texte()).toContain("Demande envoyée.");
-  expect(texte()).toMatch(/Gants nitrileEnvoyée2 boîtes, pour le/);
+  await ajouterArticle(harnais);
+  await remplir(champ("Pour quel jour"), J);
+  await remplir(champ("Remarque"), "Le harnais actuel est périmé");
+  await cliquer("Continuer");
+  expect(texte()).toContain("Gants nitrile : 2 boîtes");
+  await cliquer("Signer et envoyer");
+  expect(texte()).toContain("Signe dans le cadre");
+  await signer(true);
+  await cliquer("Signer et envoyer");
+  expect(lireTout("materielBons")).toHaveLength(0);   // un appui n'est pas une signature
+  await signer();
+  await cliquer("Signer et envoyer");
+  expect(texte()).toContain(`${BON} est signé et envoyé au bureau.`);
+  expect(texte()).toMatch(new RegExp(`${BON}Envoyé.*Gants nitrile, 2 boîtes.*Harnais, 1`));
 
   await ouvrir("u-e");
-  expect(texte()).toContain("Demandes (1)");
-  expect(texte()).toContain("Il reste une seule boîte");
-  await cliquer("Ajouter à une commande");
-  await remplir(champ("Fournisseur"), "Fournisseur A");
-  await cliquer("Ajouter au bon");
-  expect(texte()).toMatch(/Bon de commande BC-\d{4}-001Brouillon/);
-  await cliquer(/^Envoyer .*pour validation$/);
-  expect(texte()).toContain("il manque le prix HT");
-  await remplir('[aria-label="Prix HT Gants nitrile"]', "9,5");
-  await remplir('[aria-label="Quantité Gants nitrile"]', "6");
-  await remplir('[aria-label="Frais de port"]', "35");
-  expect(texte()).toContain("92,00 €");
-  await cliquer(/^Envoyer .*pour validation$/);
-  expect(texte()).toContain("À valider");
+  expect(texte()).toContain("Bons de commande (1)");
+  expect(texte()).toContain("Le harnais actuel est périmé");
+  await cliquer("Préparer");   // un seul clic quand tout est en stock
+  expect(texte()).toContain("Gants nitrile : dans la sortie de Dimitri");
+  await cliquer("Mettre dans « À acheter »");
+  await cliquer("Mettre dans « À acheter »", 1);
+  expect(texte()).toContain("Manuel décide");
+  expect(texte()).toContain("Aucun bon à traiter.");
+  expect(texte()).toMatch(new RegExp(`En cours${BON}`));
+  await cliquer("À acheter (1)");
+  expect(texte()).toContain("Dimitri : Le harnais actuel est périmé");
+  expect(boutons("D'accord pour l'achat")).toHaveLength(0);
 
   await ouvrir("u-m");
-  expect(texte()).toContain("Commande à valider1");
-  await cliquer("Valider la commande");
-  expect(texte()).toContain("est validé");
-
-  await ouvrir("u-e");
-  expect(texte()).toContain("Bons de commande (1)");   // le bon validé attend d'être commandé
-  await cliquer(/^Bons de commande/);
-  await cliquer("Ouvrir");
-  expect(texte()).toContain("Manuel Essai");
-  await cliquer("La commande est passée");
-  expect(texte()).toContain("Écris la date de livraison prévue");
-  await remplir(champ("Livraison prévue le"), ajouterJours(J, 5));
-  await cliquer("La commande est passée");
-  await cliquer("Noter la livraison");
-  await cliquer("Enregistrer la livraison");
-  expect(stock(gants)).toBe(7);
-  await cliquer(/^Demandes/);
-  expect(texte()).toMatch(/Livr/);
-  await cliquer("Préparer la sortie");
-  await remplir(champ("Jour de la sortie"), J);
-  await cliquer("Préparer la sortie", 1);
-  expect(texte()).toContain("Prêt au dépôt");
+  expect(texte()).toContain("Achats à décider1");
+  await cliquer("D'accord pour l'achat");
+  expect(texte()).toContain("Achats acceptés, en attente de livraison");
 
   await ouvrir("u-d");
-  expect(texte()).toContain("remis par Emilie");
-  await cliquer("J'ai tout reçu");
-  expect(stock(gants)).toBe(5);
-  expect(texte()).toMatch(/Gants nitrileRemise/);
+  expect(texte()).toMatch(/Harnais, 1 : à acheter/);
+  await ouvrir("u-e");
+  await cliquer("À acheter (1)");
+  await cliquer("Noter l'entrée");
+  await cliquer("Enregistrer l'entrée");
+  expect(stock(harnais)).toBe(1);
+  await cliquer("Bons de commande (1)");
+  expect(texte()).toContain("Acheté et arrivé");
+  await cliquer("Préparer");
+  expect(lireTout("materielSorties")).toHaveLength(1);   // même fiche que les gants
+
+  await ouvrir("u-d");
+  expect(texte()).toContain(`remis par Emilie, ${BON}`);
+  await cliquer("J'ai tout reçu, je signe");
+  expect(texte()).toContain("Signe dans le cadre");
+  await signer();
+  await cliquer("J'ai tout reçu, je signe");
+  expect([stock(gants), stock(harnais)]).toEqual([4, 0]);
+  expect(texte()).toMatch(new RegExp(`${BON}Reçu`));
 
   await ouvrir("u-e");
+  expect(texte()).toContain("Terminés");
   await cliquer("Sorties et retours");
-  expect(texte()).toContain("Reçu, confirmé");
+  expect(texte()).toContain("Reçu, signé à");
   await cliquer("Noter les retours");
-  await cliquer("Enregistrer les retours");
-  expect(texte()).toContain("0 si tout est consommé");
   await remplir('[aria-label="Rendu Gants nitrile"]', "1");
   await cliquer("Enregistrer les retours");
-  expect(stock(gants)).toBe(6);
+  expect([stock(gants), stock(harnais)]).toEqual([5, 1]);
   await cliquer("Stock");
   expect(texte()).toMatch(/Gants nitrile, 1 boîte/);
 });
 
+test("le mail part tout seul, une fois ; s'il échoue, le bon reste et le bureau peut le renvoyer", async () => {
+  const a = await article("Gants", 5);
+  reglagesMail.script = "https://script.exemple/exec";
+  let reponse = { ok: false };
+  global.fetch = jest.fn(async () => ({ json: async () => reponse }));
+  await ouvrir("u-d");
+  await cliquer("+ Commander");
+  await ajouterArticle(a);
+  await cliquer("Continuer");
+  await signer();
+  await cliquer("Signer et envoyer");
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ bon: BON, jeton: "jeton", pdf: BON });
+  expect(texte()).toContain("Le mail au bureau n'est pas parti, mais Emilie voit ton bon");
+  expect(lireUn("materielBons", BON).mail).toBe(false);
+  // Application rouverte plus tard, réseau revenu : il repart tout seul
+  reponse = { ok: true };
+  await ouvrir("u-d");
+  expect(lireUn("materielBons", BON).mail).toBe(true);
+  expect(texte()).not.toContain("n'est pas parti");
+  await ouvrir("u-d");
+  expect(fetch).toHaveBeenCalledTimes(2);
+
+  // Un bon annulé ne part pas ; un bon resté en panne s'envoie depuis le bureau
+  await commander("u-g", [[a, 1]]);
+  await ouvrir("u-e");
+  await cliquer("Mail pas parti : l'envoyer");
+  expect(texte()).toContain(`BC-${annee}-002 est envoyé par mail au bureau.`);
+  expect(boutons("Mail pas parti : l'envoyer")).toHaveLength(0);
+  reglagesMail.script = "";
+  await commander("u-g", [[a, 1]]);
+  await ouvrir("u-g");
+  await cliquer("Annuler");
+  await cliquer("Oui, annuler ce bon");
+  reglagesMail.script = "https://script.exemple/exec";
+  await ouvrir("u-g");
+  expect(fetch).toHaveBeenCalledTimes(3);
+  await ouvrir("u-e");   // annulé : encore visible au bureau, sans mail à envoyer
+  expect(texte()).toMatch(new RegExp(`Terminés.*BC-${annee}-003.*Annulé`));
+  expect(boutons("Mail pas parti : l'envoyer")).toHaveLength(0);
+});
+
+test("le mail coupé repart sans fermer l'application : au retour du réseau, puis de plus en plus rarement", async () => {
+  jest.useFakeTimers();
+  try {
+    const a = await article("Gants", 5);
+    await commander("u-d", [[a, 1]]);
+    reglagesMail.script = "https://script.exemple/exec";
+    let ok = false;
+    global.fetch = jest.fn(async () => { if (!ok) throw new Error("réseau"); return { json: async () => ({ ok: true }) }; });
+    const signal = async () => { await act(async () => { window.dispatchEvent(new Event("online")); }); await attendre(); };
+    const passer = async (ms) => { await act(async () => { jest.advanceTimersByTime(ms); }); await attendre(); };
+    await ouvrir("u-d");
+    await signal();   // trop tôt après l'échec : pas de rafale
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await passer(30000);
+    await signal();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    ok = true;
+    await passer(130000);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(lireUn("materielBons", BON).mail).toBe(true);
+    await passer(600000);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  } finally { jest.useRealTimers(); }
+});
+
+test("bon déjà traité quand le mail se met en service : rien ne part", async () => {
+  const a = await article("Gants", 5);
+  const [d] = await commander("u-d", [[a, 1]]);
+  await preparer("Dimitri", [ligneDe("l1", a, 1, { demande: d })]);
+  reglagesMail.script = "https://script.exemple/exec";
+  global.fetch = jest.fn(async () => ({ json: async () => ({ ok: true }) }));
+  await ouvrir("u-d");
+  await ouvrir("u-e");
+  expect(fetch).not.toHaveBeenCalled();
+  expect(boutons("Mail pas parti : l'envoyer")).toHaveLength(0);
+});
+
+test("chacun ne voit que ses bons ; un refus se lit avec son motif", async () => {
+  const a = await article("Meuleuse", 0, { categorie: EQUIPEMENT });
+  await commander("u-d", [[a, 1]]);
+  await commander("u-g", [["", 1, "Lampe frontale"]]);
+  await ouvrir("u-m");
+  await cliquer(/^Bons de commande/);
+  await cliquer("refuser");
+  await remplir(champ("Pourquoi (lu par Dimitri)"), "On répare l'ancienne d'abord");
+  await cliquer("Refuser");
+  await ouvrir("u-d");
+  expect(texte()).toMatch(/Refusé.*Meuleuse, 1 : refusé\. Manuel : On répare l'ancienne d'abord/);
+  expect(texte()).not.toContain("Lampe frontale");
+  await ouvrir("u-g");
+  expect(texte()).toContain("Lampe frontale");
+  expect(texte()).not.toContain("Meuleuse");
+  await ouvrir("u-e");
+  expect(boutons("refuser")).toHaveLength(0);
+  expect(texte()).toContain("Écrit par le technicien, pas dans la liste du stock");
+});
+
+test("article écrit à la main : créé en le mettant dans les achats ; refus d'un achat déjà accepté", async () => {
+  await commander("u-g", [["", 1, "Lampe frontale"]]);
+  await ouvrir("u-m");
+  await cliquer(/^Bons de commande/);
+  await cliquer("Mettre dans « À acheter »");
+  await cliquer("Mettre dans « À acheter »", 1);
+  expect(texte()).toContain("Choisis l'article du stock.");
+  await remplir(champ("Article du stock"), "libre");
+  expect(champ("Nom de l'article").value).toBe("Lampe frontale");
+  await cliquer("Mettre dans « À acheter »", 1);
+  expect(texte()).toContain("Ajouté aux achats acceptés.");
+  expect(lireTout("materielArticles")).toMatchObject([{ nom: "Lampe frontale" }]);
+  await cliquer("Vue d'ensemble");
+  await cliquer("refuser");
+  await remplir(champ("Pourquoi (lu par Georges)"), "Il y en a une au dépôt");
+  await cliquer("Refuser");
+  expect(lireTout("materielDemandes")[0]).toMatchObject({ statut: "refusee", motif: "Il y en a une au dépôt" });
+});
+
+test("sous le seuil : ajouté aux achats par Emilie, à décider ; entrée partielle puis clôture", async () => {
+  const a = await article("Combinaisons", 6, { seuil: 10 });
+  await ouvrir("u-e");
+  await cliquer("À acheter");
+  expect(texte()).toContain("Combinaisons : 6 en stock, seuil 10");
+  await cliquer("Ajouter aux achats");
+  await cliquer("Ajouter aux achats", 1);
+  expect(lireTout("materielAchats")).toMatchObject([{ statut: "a-decider", quantite: 4, demande: "" }]);
+  expect(boutons("Ajouter aux achats")).toHaveLength(0);
+  await ouvrir("u-m");
+  await cliquer("D'accord pour l'achat");
+  await cliquer("Noter l'entrée");
+  await remplir(champ("Arrivé aujourd'hui"), "3");
+  await cliquer("Enregistrer l'entrée");
+  expect([stock(a), lireTout("materielAchats")[0].statut]).toEqual([9, "accepte"]);
+  expect(texte()).toContain("3 déjà là, reste 1");
+  expect(boutons("refuser")).toHaveLength(0);
+  await cliquer("Noter l'entrée");
+  await remplir(champ("Arrivé aujourd'hui"), "0");
+  await cliquer("Enregistrer l'entrée");
+  expect(texte()).toContain("Rien à noter");
+  await act(async () => zone.querySelector('.mat-fenetre input[type="checkbox"]').click());
+  await cliquer("Enregistrer l'entrée");
+  expect([stock(a), lireTout("materielAchats")[0].statut]).toEqual([9, "recu"]);
+});
+
 test("il manque quelque chose : le technicien corrige les quantités, le bureau le voit", async () => {
   const [a, b] = [await article("Masques", 10), await article("Perforateur", 2, { categorie: EQUIPEMENT })];
-  faux.uid = "u-e";
-  const l = (id, art, quantite) => { const x = lireUn("materielArticles", art); return { id, article: art, nom: x.nom, unite: x.unite, categorie: x.categorie, quantite }; };
-  await enregistrerSortie(db, { uid: "u-e", nom: "Emilie" }, null, { technicien: "Georges", jour: J, lignes: [l("l1", a, 4), l("l2", b, 1)] });
+  await preparer("Georges", [ligneDe("l1", a, 4), ligneDe("l2", b, 1)]);
   await ouvrir("u-d");
   expect(texte()).not.toContain("Masques");
   await ouvrir("u-g");
   await cliquer("Il manque quelque chose");
   await remplir('[aria-label="Reçu : Masques"]', "5");
-  await cliquer("Confirmer ce que j'ai reçu");
+  await cliquer("Je signe ce que j'ai reçu");
   expect(texte()).toContain("Masques : quantité à corriger (4 au plus).");
   await remplir('[aria-label="Reçu : Masques"]', "3");
   await remplir('[aria-label="Reçu : Perforateur"]', "0");
-  await cliquer("Confirmer ce que j'ai reçu");
+  await signer();
+  await cliquer("Je signe ce que j'ai reçu");
   expect([stock(a), stock(b)]).toEqual([7, 2]);
   await ouvrir("u-e");
   await cliquer("Sorties et retours");
   expect(texte()).toContain("Il manquait : Masques (1), Perforateur (1)");
-});
-
-test("un bon ouvert à l'écran ne perd pas la saisie quand une autre fiche change", async () => {
-  const a = await article("Masques", 0);
-  faux.uid = "u-e";
-  const x = lireUn("materielArticles", a);
-  await enregistrerCommande(db, { uid: "u-e", nom: "Emilie" }, null, { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [{ id: "l1", article: a, nom: x.nom, unite: x.unite, quantite: 2, prixHT: 3, demandes: [] }] }, { annee: Number(J.slice(0, 4)) });
-  await ouvrir("u-e");
-  await cliquer("Bons de commande");
-  await cliquer("Ouvrir");
-  await remplir('[aria-label="Quantité Masques"]', "8");
-  await cliquer(/^Stock/);
-  await cliquer("Bons de commande");
-  faux.uid = "u-m";
-  await act(async () => { await article("Autre article", 0); });
-  faux.uid = "u-e";
-  await attendre();
-  expect(zone.querySelector('[aria-label="Quantité Masques"]').value).toBe("8");
-  await remplir('[aria-label="Quantité Masques"]', "abc");
-  await cliquer("Enregistrer le brouillon");
-  expect(texte()).toContain("Masques : quantité à corriger.");
-  expect(lireTout("materielCommandes")[0].lignes[0].quantite).toBe(2);
-  // Fermer demande confirmation ; enregistré, le bon se ferme sans question
-  await cliquer("Fermer");
-  expect(texte()).toContain("n'est pas enregistré");
-  await cliquer("Continuer à le remplir");
-  await remplir('[aria-label="Quantité Masques"]', "8");
-  await cliquer("Enregistrer le brouillon");
-  expect(texte()).toContain("Brouillon enregistré.");
-  expect(lireTout("materielCommandes")[0].lignes[0].quantite).toBe(8);
-  await cliquer("Fermer");
-  expect(texte()).not.toContain("n'est pas enregistré");
-  expect(zone.querySelector('[aria-label="Quantité Masques"]')).toBeNull();
 });
 
 test("compte partagé, et droits pas encore en place : un message clair, pas d'écran blanc", async () => {
@@ -229,48 +382,6 @@ test("stock : liste de départ, correction comptée, seuil réservé à la direc
   expect(texte()).toContain("Seuil :");
 });
 
-// ── Défauts trouvés à la relecture du 29/12/2026 ──────────────────────────────
-const E = { uid: "u-e", nom: "Emilie" };
-const M = { uid: "u-m", nom: "Manuel", nomComplet: "Manuel Essai" };
-const annee = Number(J.slice(0, 4));
-const lire = (coll, id) => ({ id, ...lireUn(coll, id) });
-const ligneDe = (id, art, quantite, plus = {}) => { const x = lireUn("materielArticles", art); return { id, article: art, nom: x.nom, unite: x.unite, categorie: x.categorie, quantite, ...plus }; };
-const ligneBon = (id, art, quantite, demandes = []) => ligneDe(id, art, quantite, { prixHT: 2, demandes, reference: "", pour: "" });
-async function bon(lignes, jusqua = "commandee", livraisonPrevue = ajouterJours(J, 10)) {
-  faux.uid = "u-e";
-  const id = await enregistrerCommande(db, E, null, { fournisseur: "F", livraisonPrevue, port: 0, lignes }, { annee, envoyer: true });
-  if (jusqua === "a-valider") return id;
-  faux.uid = "u-m"; await validerCommande(db, M, lire("materielCommandes", id));
-  if (jusqua === "commandee") await noterCommandee(db, M, lire("materielCommandes", id), livraisonPrevue);
-  return id;
-}
-async function preparer(technicien, lignes, jour = J) { faux.uid = "u-e"; return enregistrerSortie(db, E, null, { technicien, jour, lignes }); }
-async function demander(uid, art, quantite, nom = lireUn("materielArticles", art)?.nom) {
-  faux.uid = uid;
-  const avant = lireTout("materielDemandes").map((d) => d.id);
-  await envoyerDemande(db, { uid, nom: PROFILS[uid].prenom }, { technicien: PROFILS[uid].prenom, jour: J, lignes: [{ article: art, nom, unite: "unité", quantite }] });
-  return lireTout("materielDemandes").find((d) => !avant.includes(d.id)).id;
-}
-const panneApres = (nb) => { let k = 0; faux.coupure = () => { k += 1; if (k > nb) throw Object.assign(new Error("panne"), { code: "unavailable" }); }; };
-const ailleurs = async (uid, action) => { const moi = faux.uid; faux.uid = uid; await act(async () => { await action(); }); faux.uid = moi; await attendre(); };
-
-test("livraison coupée puis reprise à l'écran : comptée une seule fois", async () => {
-  const [a, b] = [await article("Gants", 0), await article("Masques", 0)];
-  await bon([ligneBon("l1", a, 10), ligneBon("l2", b, 5)]);
-  await ouvrir("u-e");
-  await cliquer("Bons de commande");
-  await cliquer("Noter la livraison");
-  await cliquer("Noter la livraison");
-  await remplir(champ("Gants"), "4");
-  panneApres(1);
-  await cliquer("Enregistrer la livraison");
-  expect(zone.querySelector(".mat-fenetre").textContent).toContain("Pas de réseau");
-  faux.coupure = null;
-  await cliquer("Enregistrer la livraison");
-  expect([stock(a), stock(b)]).toEqual([4, 5]);
-  expect(texte()).toContain("Livraison notée");
-});
-
 test("retours : coupés puis repris une seule fois, et un consommable laissé vide reste ouvert", async () => {
   const [r, m] = [await article("Rallonge", 4, { categorie: EQUIPEMENT }), await article("Masques", 6)];
   const s = await preparer("Georges", [ligneDe("l1", r, 4), ligneDe("l2", m, 6)]);
@@ -296,154 +407,57 @@ test("retours : coupés puis repris une seule fois, et un consommable laissé vi
 
 test("« Corriger » ouvert pendant un autre mouvement : refusé, rien n'est écrasé", async () => {
   const a = await article("Gants", 8);
-  const id = await bon([ligneBon("l1", a, 10)]);
+  faux.uid = "u-m";
+  const id = await mettreAuxAchats(db, M, { article: lire("materielArticles", a), quantite: 10 }, { admin: true });
   await ouvrir("u-e");
   await cliquer("Stock");
   await cliquer("Corriger");
   await remplir(champ("Compté en bon état"), "7");
-  await ailleurs("u-m", () => noterLivraison(db, M, lire("materielCommandes", id), { l1: 10 }));
+  await ailleurs("u-m", () => noterEntree(db, M, lire("materielAchats", id), 10));
   await remplir(champ("Pourquoi"), "Inventaire");
   await cliquer("Enregistrer la correction");
   expect(stock(a)).toBe(18);
   expect(zone.querySelector(".mat-fenetre").textContent).toContain("vient de bouger");
 });
 
-test("article jamais livré ou parti ailleurs : la demande reprend son chemin", async () => {
-  const [g, h] = [await article("Gants", 0), await article("Harnais", 0, { categorie: EQUIPEMENT })];
-  const [dg, dh] = [await demander("u-d", g, 2), await demander("u-g", h, 1)];
-  const id = await bon([ligneBon("l1", g, 6, [dg]), ligneBon("l2", h, 1, [dh])]);
-  await ouvrir("u-e");
-  expect(texte()).toContain("Aucune demande à traiter");
-  await ailleurs("u-e", () => noterLivraison(db, E, lire("materielCommandes", id), { l1: 4 }));
-  expect(texte()).toContain("Demandes (1)");   // 4 livrés sur 6 suffisent à Dimitri
-  await cliquer("Bons de commande");
-  await cliquer("Noter la livraison");
-  await cliquer("Clôturer sans attendre le reste");
-  await cliquer(/^Demandes/);
-  expect(boutons("Ajouter à une commande")).toHaveLength(1);
-  expect(boutons("Préparer la sortie")).toHaveLength(1);
-  expect(texte()).not.toContain("Livré avec");
-});
-
-test("article livré puis donné à l'autre : « remettre à traiter » rend tous les choix", async () => {
-  const h = await article("Harnais", 0, { categorie: EQUIPEMENT });
-  const d = await demander("u-g", "", 1, "Harnais neuf");   // écrit à la main par le technicien
-  const id = await bon([ligneBon("l1", h, 1, [d])]);
-  await noterLivraison(db, M, lire("materielCommandes", id), { l1: 1 });
-  await ouvrir("u-m");
-  await cliquer(/^Demandes/);
-  await cliquer("Préparer la sortie");
-  expect(champ("Article du stock").value).toBe(h);   // retrouvé par le bon
-  await cliquer("Fermer");
-  const s = await preparer("Dimitri", [ligneDe("l1", h, 1)]);
-  await confirmerSortie(db, E, lire("materielSorties", s), { l1: 1 });
-  faux.uid = "u-m";
-  await attendre();
-  await cliquer("remettre à traiter");
-  expect(boutons("Ajouter à une commande")).toHaveLength(1);
-  expect(boutons("refuser")).toHaveLength(1);
-});
-
-test("bon renvoyé : Emilie le voit dans l'onglet et dans la liste ; la fenêtre de renvoi montre l'erreur", async () => {
-  const a = await article("Gants", 0);
-  const id = await bon([ligneBon("l1", a, 6)], "a-valider");
-  await ouvrir("u-m");
-  await cliquer("Modifier");
-  await cliquer("Renvoyer à Emilie");
-  await remplir(champ("Ce qu'il faut changer"), "Trop cher, demande un autre prix");
-  panneApres(0);
-  await cliquer("Renvoyer");
-  expect(zone.querySelector(".mat-fenetre").textContent).toContain("Pas de réseau");
-  faux.coupure = null;
-  await cliquer("Renvoyer");
-  expect(zone.querySelector(".mat-fenetre")).toBeNull();
-  await ouvrir("u-e");
-  await cliquer("Bons de commande (1)");
-  expect(texte()).toContain("À corrigerManuel : Trop cher, demande un autre prix");
-  await cliquer("Ouvrir");
-  await remplir('[aria-label="Prix HT Gants"]', "1,5");
-  await cliquer("Envoyer à Manuel pour validation");
-  expect(lireUn("materielCommandes", id)).toMatchObject({ statut: "a-valider", renvoi: "" });
-  expect(boutons("Bons de commande")).toHaveLength(1);
-});
-
-test("un bon qui change sur un autre écran : affiché s'il n'y a rien de tapé, sinon on demande", async () => {
-  const a = await article("Gants", 0);
-  const id = await bon([ligneBon("l1", a, 6)], "a-valider");
-  const manuelChange = (quantite) => ailleurs("u-m", () => {
-    const c = lire("materielCommandes", id);
-    return enregistrerCommande(db, M, c, { ...c, lignes: [{ ...c.lignes[0], quantite }] }, { envoyer: true });
-  });
-  await ouvrir("u-m");
-  await cliquer("Modifier");
-  const q = () => zone.querySelector('[aria-label="Quantité Gants"]');
-  await manuelChange(7);
-  expect(q().value).toBe("7");
-  await remplir(q(), "9");
-  await manuelChange(8);
-  expect(q().value).toBe("9");
-  expect(texte()).toContain("vient de changer sur un autre écran");
-  await cliquer("Enregistrer les modifications");
-  expect(lireUn("materielCommandes", id).lignes[0].quantite).toBe(8);
-  await cliquer("Afficher la nouvelle version");
-  expect(q().value).toBe("8");
-  await cliquer("Valider la commande");
-  expect(lireUn("materielCommandes", id).statut).toBe("validee");
-});
-
-test("la date de livraison choisie par la direction arrive sur l'écran d'Emilie", async () => {
-  const a = await article("Gants", 0);
-  const id = await bon([ligneBon("l1", a, 6)], "a-valider", "");
-  await ouvrir("u-e");
-  await cliquer("Bons de commande");
-  await cliquer("Ouvrir");
-  const date = ajouterJours(J, 8);
-  await ailleurs("u-m", async () => {
-    const c = lire("materielCommandes", id);
-    await enregistrerCommande(db, M, c, { ...c, livraisonPrevue: date }, { envoyer: true });
-    await validerCommande(db, M, lire("materielCommandes", id));
-  });
-  expect(champ("Livraison prévue le").value).toBe(date);
-  await cliquer("La commande est passée");
-  expect(lireUn("materielCommandes", id)).toMatchObject({ statut: "commandee", livraisonPrevue: date });
-});
-
 test("technicien : rien reçu, reçu en partie, confirmation coupée et application rechargée", async () => {
   const [a, b] = [await article("Gants", 9), await article("Masques", 9)];
-  const d = await demander("u-d", a, 5);
+  const [d] = await commander("u-d", [[a, 5]]);
   await preparer("Dimitri", [ligneDe("l1", a, 5, { demande: d }), ligneDe("l2", b, 3)]);
   await ouvrir("u-d");
   await cliquer("Il manque quelque chose");
   await remplir('[aria-label="Reçu : Gants"]', "1");
   await remplir('[aria-label="Reçu : Masques"]', "0");
+  await signer();
   panneApres(1);
-  await cliquer("Confirmer ce que j'ai reçu");
+  await cliquer("Je signe ce que j'ai reçu");
   expect(texte()).toContain("Pas de réseau");
   await ouvrir("u-d");   // application rechargée : la saisie est perdue, on ne suppose rien
   faux.coupure = null;
-  expect(boutons("J'ai tout reçu")).toHaveLength(0);
+  expect(boutons("J'ai tout reçu, je signe")).toHaveLength(0);
   expect(texte()).toContain("s'est arrêtée en route");
-  await cliquer("Confirmer ce que j'ai reçu");
+  await cliquer("Je signe ce que j'ai reçu");
   expect(texte()).toContain("Masques : quantité à corriger");
   await remplir('[aria-label="Reçu : Masques"]', "0");
   // Deuxième coupure : la saisie reste, « J'ai tout reçu » ne revient pas
+  await signer();
   panneApres(0);
   await remplir(champ("Ce qui manque"), "Pas de masques");
-  await cliquer("Confirmer ce que j'ai reçu");
+  await cliquer("Je signe ce que j'ai reçu");
   faux.coupure = null;
-  expect(boutons("J'ai tout reçu")).toHaveLength(0);
+  expect(boutons("J'ai tout reçu, je signe")).toHaveLength(0);
   expect(zone.querySelector('[aria-label="Reçu : Masques"]').value).toBe("0");
-  await cliquer("Confirmer ce que j'ai reçu");
+  await cliquer("Je signe ce que j'ai reçu");
   expect(lireTout("materielSorties")[0].manque).toBe("Pas de masques");
   expect([stock(a), stock(b)]).toEqual([8, 9]);
-  expect(texte()).toMatch(/GantsRemise1 sur 5, reçue le .*Il en manquait 4 : refais une demande/);
+  expect(texte()).toMatch(/Gants, 1 sur 5, reçu le .*Refais un bon s'il t'en faut encore/);
 
   await preparer("Georges", [ligneDe("l1", b, 2)]);
   await ouvrir("u-g");
   await cliquer("Il manque quelque chose");
   await remplir('[aria-label="Reçu : Masques"]', "0");
   await remplir(champ("Ce qui manque"), "Pas de masques au dépôt");
-  await cliquer("Confirmer ce que j'ai reçu");
+  await cliquer("Je signe ce que j'ai reçu");
   expect(texte()).toContain("Rien reçu");
   await ouvrir("u-e");
   await cliquer("Sorties et retours");
@@ -451,7 +465,7 @@ test("technicien : rien reçu, reçu en partie, confirmation coupée et applicat
   expect(texte()).toContain("Pas de masques au dépôt");
 });
 
-test("minuit passe : la fiche du jour devient à confirmer, une sortie se prépare au bon jour", async () => {
+test("minuit passe : la fiche du jour devient à signer, une sortie se prépare au bon jour", async () => {
   const a = await article("Gants", 9);
   const demain = ajouterJours(J, 1);
   await preparer("Dimitri", [ligneDe("l1", a, 1)], demain);
@@ -463,9 +477,9 @@ test("minuit passe : la fiche du jour devient à confirmer, une sortie se prépa
   };
   await ouvrir("u-d");
   expect(texte()).toContain("Prêt pour");
-  expect(boutons("J'ai tout reçu")).toHaveLength(0);
+  expect(boutons("J'ai tout reçu, je signe")).toHaveLength(0);
   await passer();
-  expect(boutons("J'ai tout reçu")).toHaveLength(1);
+  expect(boutons("J'ai tout reçu, je signe")).toHaveLength(1);
   horloge.mockRestore(); jest.spyOn(Date, "now");
   await ouvrir("u-e");
   await cliquer("Sorties et retours");
@@ -473,7 +487,7 @@ test("minuit passe : la fiche du jour devient à confirmer, une sortie se prépa
   Date.now.mockReturnValue(Date.parse(`${demain}T11:00:00Z`));
   await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
   await attendre();
-  expect(texte()).toContain("En attente de sa confirmation");
+  expect(texte()).toContain("En attente de sa signature");
 });
 
 test("sans réseau : l'écran attend au lieu d'annoncer des listes vides", async () => {
@@ -483,196 +497,119 @@ test("sans réseau : l'écran attend au lieu d'annoncer des listes vides", async
   expect(texte()).toContain("Chargement…");
   expect(texte()).not.toContain("liste de départ");
   await ouvrir("u-d");
-  expect(texte()).not.toContain("Aucune demande");
+  expect(texte()).not.toContain("Aucun bon");
 });
 
-test("demandes : article retiré à rechoisir, stock libre expliqué, quantité baissée signalée", async () => {
+test("bons : article retiré à rechoisir, stock libre expliqué, quantité baissée signalée", async () => {
   const [a, m] = [await article("Gants L", 5), await article("Masques", 24)];
-  await demander("u-d", a, 1);
-  await demander("u-g", m, 6);
+  await commander("u-d", [[a, 1]]);
+  await commander("u-g", [[m, 6]]);
   await preparer("Dimitri", [ligneDe("l1", m, 20)]);
   faux.uid = "u-m";
-  const { modifierArticle } = require("../../materiel/donnees");
   await modifierArticle(db, lire("materielArticles", a), { actif: false });
   await ouvrir("u-e");
+  expect(texte()).toContain("Cet article n'est plus utilisé");
   expect(texte()).toContain("24dont 20 déjà préparés");
-  await cliquer("Préparer la sortie");
-  await cliquer("Préparer la sortie", 1);
+  expect(boutons("Préparer")).toHaveLength(0);
+  await cliquer("ou préparer quand même");
+  await cliquer("Préparer");
   expect(texte()).toContain("Choisis l'article du stock.");
   await cliquer("Fermer");
-  await cliquer("ou préparer la sortie");
+  await cliquer("ou préparer quand même", 1);
   expect(texte()).toContain("Masques (4 disponibles sur 24)");
-  await cliquer("Préparer la sortie", 1);
-  expect(texte()).toContain("Stock libre : 4.");
+  await cliquer("Préparer");
+  expect(texte()).toContain("Masques, stock libre : 4.");
   await remplir(champ("Quantité"), "4");
-  expect(texte()).toContain("Georges devra refaire une demande pour le reste");
+  expect(texte()).toContain("Georges devra refaire un bon pour le reste");
+  await cliquer("Préparer");
+  expect(lireTout("materielSorties")).toHaveLength(2);
 });
 
-// ── Seconde relecture ─────────────────────────────────────────────────────────
-test("deux écrans traitent la même demande : comptée une fois, et l'autre le dit", async () => {
+test("deux écrans traitent le même article : compté une fois, et l'autre le dit", async () => {
   const [a, b] = [await article("Gants", 0), await article("Masques", 20)];
-  const [da, dm] = [await demander("u-d", a, 5), await demander("u-d", b, 5)];
-  faux.uid = "u-e";
-  const id = await enregistrerCommande(db, E, null, { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [] }, { annee });
+  const [da, dm] = await commander("u-d", [[a, 5], [b, 5]]);
   const s = await preparer("Dimitri", [ligneDe("l1", b, 1)]);
   await ouvrir("u-e");
-  await cliquer("Ajouter à une commande");
-  await ailleurs("u-m", () => enregistrerCommande(db, M, lire("materielCommandes", id), { ...lire("materielCommandes", id), lignes: [ligneBon("l1", a, 5, [da])] }));
-  await cliquer("Ajouter au bon");
-  expect(zone.querySelector(".mat-fenetre").textContent).toContain("y est déjà");
-  expect(lireUn("materielCommandes", id).lignes).toMatchObject([{ quantite: 5, demandes: [da] }]);
+  await cliquer("Mettre dans « À acheter »");
+  await ailleurs("u-m", () => mettreAuxAchats(db, M, { article: lire("materielArticles", a), quantite: 5, demande: lire("materielDemandes", da) }, { admin: true }));
+  await cliquer("Mettre dans « À acheter »");
+  expect(zone.querySelector(".mat-fenetre").textContent).toContain("vient de changer");
+  expect(lireTout("materielAchats")).toHaveLength(1);
   await cliquer("Fermer");
-  await cliquer("Préparer la sortie");
+  await cliquer("changer la quantité ou le jour");
   await ailleurs("u-m", () => { const f = lire("materielSorties", s); return enregistrerSortie(db, M, f, { ...f, lignes: [...f.lignes, ligneDe("l2", b, 5, { demande: dm })] }); });
-  await cliquer("Préparer la sortie", boutons("Préparer la sortie").length - 1);
-  expect(zone.querySelector(".mat-fenetre").textContent).toContain("y est déjà");
+  await cliquer("Préparer");
+  expect(zone.querySelector(".mat-fenetre").textContent).toContain("Masques est déjà dans la sortie de Dimitri");
   expect(lireUn("materielSorties", s).lignes).toHaveLength(2);
 });
 
-test("le brouillon choisi part à la validation pendant l'ajout : un nouveau bon est proposé", async () => {
-  const a = await article("Gants", 0);
-  await demander("u-d", a, 5);
-  faux.uid = "u-e";
-  const id = await enregistrerCommande(db, E, null, { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBon("l1", a, 1)] }, { annee });
+test("achat décidé ailleurs pendant qu'une fenêtre est ouverte : l'autre écran est prévenu", async () => {
+  const a = await article("Harnais", 0, { categorie: EQUIPEMENT });
+  const [d] = await commander("u-d", [[a, 1]]);
+  faux.uid = "u-m";
+  const h = await mettreAuxAchats(db, M, { article: lire("materielArticles", a), quantite: 1, demande: lire("materielDemandes", d) }, { admin: true });
   await ouvrir("u-e");
-  await cliquer("Ajouter à une commande");
-  await ailleurs("u-m", () => { const c = lire("materielCommandes", id); return enregistrerCommande(db, M, c, c, { envoyer: true }); });
-  expect(champ("Fournisseur")).toBeTruthy();
-  await cliquer("Ajouter au bon");
-  expect(texte()).toContain("Écris le nom du fournisseur.");
-  expect(lireUn("materielCommandes", id)).toMatchObject({ statut: "a-valider", lignes: [{ quantite: 1 }] });
-});
-
-test("bon en cours de saisie : la vue d'ensemble ne valide pas l'ancienne version", async () => {
-  const a = await article("Gants", 0);
-  const id = await bon([ligneBon("l1", a, 6)], "a-valider");
-  await ouvrir("u-m");
-  await cliquer("Modifier");
-  await remplir('[aria-label="Quantité Gants"]', "3");
-  await cliquer("Vue d'ensemble");
-  await cliquer("Valider la commande");
-  expect(texte()).toContain("des changements pas enregistrés");
-  await cliquer("Renvoyer à Emilie");
-  expect(zone.querySelector(".mat-fenetre")).toBeNull();
-  expect(lireUn("materielCommandes", id).statut).toBe("a-valider");
-  await cliquer("Modifier");
-  expect(zone.querySelector('[aria-label="Quantité Gants"]').value).toBe("3");
-  await cliquer("Enregistrer les modifications");
-  await cliquer("Valider la commande");
-  expect(lireUn("materielCommandes", id)).toMatchObject({ statut: "validee", lignes: [{ quantite: 3 }] });
-});
-
-test("vue d'ensemble : l'échec s'affiche au-dessus des boutons du bon touché", async () => {
-  const a = await article("Gants", 0);
-  await bon([ligneBon("l1", a, 1)], "a-valider");
-  await bon([ligneBon("l1", a, 2)], "a-valider");
-  await ouvrir("u-m");
-  panneApres(0);
-  await cliquer("Valider la commande", 1);
-  faux.coupure = null;
-  const messages = [...zone.querySelectorAll(".mat-msg")];
-  expect(messages).toHaveLength(1);
-  expect(messages[0].closest(".mat-panneau").textContent).toContain(boutons("Valider la commande")[1].closest(".mat-panneau").querySelector(".mat-titre").textContent);
-});
-
-test("tapé pendant l'enregistrement, ou pendant qu'un autre écran envoie le bon : rien ne disparaît", async () => {
-  const a = await article("Gants", 0);
-  faux.uid = "u-e";
-  const id = await enregistrerCommande(db, E, null, { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBon("l1", a, 6)] }, { annee });
-  await ouvrir("u-e");
-  await cliquer("Bons de commande");
-  await cliquer("Ouvrir");
-  await remplir('[aria-label="Quantité Gants"]', "7");
-  // La nouvelle version n'arrive qu'après une frappe de plus
-  await act(async () => { boutons("Enregistrer le brouillon")[0].click(); });
-  const q = () => zone.querySelector('[aria-label="Quantité Gants"]');
-  await attendre();
-  await remplir('[aria-label="Prix HT Gants"]', "4");
-  expect(texte()).not.toContain("autre écran");
-  await cliquer("Enregistrer le brouillon");
-  expect(lireUn("materielCommandes", id).lignes[0]).toMatchObject({ quantite: 7, prixHT: 4 });
-  await remplir(q(), "8");
-  await ailleurs("u-m", () => { const c = lire("materielCommandes", id); return enregistrerCommande(db, M, c, c, { envoyer: true }); });
-  expect(q().value).toBe("8");
-  expect(texte()).toContain("vient de changer sur un autre écran");
-  await cliquer("Afficher la nouvelle version");
-  expect(q()).toBeNull();
-  expect(boutons("Reprendre pour modifier")).toHaveLength(1);
-});
-
-test("unité changée pendant la saisie d'un bon : le bon suit, la livraison passe", async () => {
-  const a = await article("Gants", 0, { unite: "paire" });
-  await ouvrir("u-e");
-  await cliquer("Bons de commande");
-  await cliquer("+ Nouveau bon");
-  await remplir(champ("Fournisseur"), "F");
-  await remplir('[aria-label="Ajouter une ligne"]', a);
-  await remplir('[aria-label="Prix HT Gants"]', "2");
-  const { modifierArticle } = require("../../materiel/donnees");
-  await ailleurs("u-m", () => modifierArticle(db, lire("materielArticles", a), { unite: "boîte" }));
-  await remplir(champ("Livraison souhaitée"), "0027-02-05");
-  await cliquer("Envoyer à Manuel pour validation");
-  expect(texte()).toContain("écris l'année en entier");
-  await remplir(champ("Livraison souhaitée"), ajouterJours(J, 9));
-  await cliquer("Envoyer à Manuel pour validation");
-  const id = lireTout("materielCommandes")[0].id;
-  expect(lireUn("materielCommandes", id).lignes[0].unite).toBe("boîte");
-  await ailleurs("u-m", () => validerCommande(db, M, lire("materielCommandes", id)));
-  await remplir(champ("Livraison prévue le"), "0027-02-05");
-  await cliquer("La commande est passée");
-  expect(texte()).toContain("écris l'année en entier");
-  await remplir(champ("Livraison prévue le"), ajouterJours(J, 9));
-  await cliquer("La commande est passée");
-  await cliquer("Noter la livraison");
-  await cliquer("Enregistrer la livraison");
-  expect(stock(a)).toBe(1);
+  await cliquer("À acheter (1)");
+  await cliquer("Noter l'entrée");
+  await ailleurs("u-m", () => refuserAchat(db, M, lire("materielAchats", h), "Trop cher"));
+  await cliquer("Enregistrer l'entrée");
+  expect(zone.querySelector(".mat-fenetre").textContent).toContain("vient de changer");
+  expect(stock(a)).toBe(0);
 });
 
 test("réponse perdue à l'écran : le deuxième appui ne crée rien en double", async () => {
-  await article("Gants", 5);
+  const a = await article("Gants", 5);
   await ouvrir("u-d");
-  await cliquer("+ Demander");
-  await remplir('[aria-label="Article"]', lireTout("materielArticles")[0].id);
+  await cliquer("+ Commander");
+  await ajouterArticle(a);
+  await ajouterArticle(a);   // choisi deux fois : une seule ligne, deux gants
+  await cliquer("Continuer");
+  await signer();
   faux.perdre = 1;
-  await cliquer("Envoyer la demande");
+  await cliquer("Signer et envoyer");
   expect(texte()).toContain("Pas de réseau");
-  await cliquer("Envoyer la demande");
-  expect(texte()).toContain("Demande envoyée.");
-  expect(lireTout("materielDemandes")).toHaveLength(1);
-  await ouvrir("u-e");
-  await cliquer("Bons de commande");
-  await cliquer("+ Nouveau bon");
-  await remplir(champ("Fournisseur"), "F");
-  faux.perdre = 1;
-  await cliquer("Enregistrer le brouillon");
-  await cliquer("Enregistrer le brouillon");
-  expect(texte()).toContain("Brouillon enregistré.");
-  expect(lireTout("materielCommandes")).toHaveLength(1);
+  await cliquer("Signer et envoyer");
+  expect(texte()).toContain(`${BON} est signé`);
+  expect(lireTout("materielDemandes")).toMatchObject([{ quantite: 2 }]);
 });
 
-test("« C'est enregistré. » s'efface seul, et la nuit du 31 décembre garde un bon en cours de saisie", async () => {
+test("« C'est enregistré. » s'efface seul, et un bon signé le 1er janvier prend l'année suivante", async () => {
   const a = await article("Gants", 5);
   await preparer("Dimitri", [ligneDe("l1", a, 1)]);
   await ouvrir("u-d");
   jest.useFakeTimers({ doNotFake: ["queueMicrotask", "Date", "performance"] });
   try {
-    await cliquer("J'ai tout reçu");
+    await signer();
+    await cliquer("J'ai tout reçu, je signe");
     expect(texte()).toContain("C'est enregistré.");
     await act(async () => { jest.advanceTimersByTime(9000); });
     expect(texte()).not.toContain("C'est enregistré.");
   } finally { jest.useRealTimers(); }
   const horloge = jest.spyOn(Date, "now").mockReturnValue(Date.parse(`${annee}-12-31T20:00:00Z`));
-  await ouvrir("u-e");
-  await cliquer("Bons de commande");
-  await cliquer("+ Nouveau bon");
-  await remplir(champ("Fournisseur"), "Fournisseur du 31");
+  await ouvrir("u-d");
+  await cliquer("+ Commander");
+  await ajouterArticle(a);
   horloge.mockReturnValue(Date.parse(`${annee + 1}-01-01T12:00:00Z`));
   await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
   await attendre();
-  expect(champ("Fournisseur").value).toBe("Fournisseur du 31");
-  await cliquer("Enregistrer le brouillon");
-  expect(lireTout("materielCommandes")[0].id).toBe(`BC-${annee + 1}-001`);
-  expect(texte()).toContain(`Bon de commande BC-${annee + 1}-001`);
+  await cliquer("Continuer");
+  await signer();
+  await cliquer("Signer et envoyer");
+  expect(lireTout("materielBons").map((b) => b.id)).toEqual([`BC-${annee + 1}-001`]);
+});
+
+test("plus de huit articles : l'écran propose un deuxième bon", async () => {
+  const ids = [];
+  for (let i = 0; i < 8; i += 1) ids.push(await article(`Article ${i}`, 0));
+  await ouvrir("u-d");
+  await cliquer("+ Commander");
+  for (const id of ids) await ajouterArticle(id);
+  expect(texte()).toContain("fais un deuxième bon");
+  expect(zone.querySelector('[aria-label="Ajouter un article"]')).toBeNull();
+  await cliquer("Continuer");
+  await signer();
+  await cliquer("Signer et envoyer");
+  expect(lireTout("materielDemandes")).toHaveLength(8);
 });
 
 test("droits pas encore publiés : l'écran propose de recharger", async () => {
@@ -682,45 +619,220 @@ test("droits pas encore publiés : l'écran propose de recharger", async () => {
   expect(boutons("Recharger l'application")).toHaveLength(1);
 });
 
-test("listes en retard : ni éditeur bloqué, ni refus qui disparaît", async () => {
+test("Emilie note la remise à la place de Dimitri, dont le téléphone montre encore l'ancienne fiche", async () => {
   const [a, b] = [await article("Gants", 10), await article("Masques", 10)];
-  const arriver = async () => { await act(async () => livrer()); await attendre(); };
-  // Emilie envoie son brouillon et tape encore avant que la nouvelle version n'arrive
-  faux.uid = "u-e";
-  const id = await enregistrerCommande(db, E, null, { fournisseur: "F", livraisonPrevue: "", port: 0, lignes: [ligneBon("l1", a, 6)] }, { annee });
-  await ouvrir("u-e");
-  await cliquer("Bons de commande");
-  await cliquer("Ouvrir");
-  faux.retenir = true;
-  await cliquer("Envoyer à Manuel pour validation");
-  await remplir('[aria-label="Quantité Gants"]', "7");
-  await arriver();
-  expect(boutons("Renvoyer à Emilie")).toHaveLength(0);
-  await cliquer("Afficher la nouvelle version");
-  expect(boutons("Reprendre pour modifier")).toHaveLength(1);
-  expect(lireUn("materielCommandes", id)).toMatchObject({ statut: "a-valider", lignes: [{ quantite: 6 }] });
-  // Nouveau bon parti sans réponse, puis corrigé : le message dit où il est
-  await cliquer("+ Nouveau bon");
-  await remplir(champ("Fournisseur"), "G");
-  await remplir('[aria-label="Ajouter une ligne"]', b);
-  await remplir('[aria-label="Prix HT Masques"]', "2");
-  faux.perdre = 1;
-  await cliquer("Envoyer à Manuel pour validation");
-  await remplir('[aria-label="Quantité Masques"]', "5");
-  await cliquer("Envoyer à Manuel pour validation");
-  expect(texte()).toContain(`c'est BC-${annee}-002, déjà à valider`);
-  expect(lireTout("materielCommandes")).toHaveLength(2);
-
-  // Emilie confirme à la place de Dimitri, dont le téléphone montre encore l'ancienne fiche
   const s = await preparer("Dimitri", [ligneDe("l1", a, 4), ligneDe("l2", b, 3)]);
   await ouvrir("u-d");
   await cliquer("Il manque quelque chose");
   await remplir('[aria-label="Reçu : Masques"]', "0");
+  await signer();
   faux.retenir = true;
   await ailleurs("u-e", () => confirmerSortie(db, E, lire("materielSorties", s), { l1: 4, l2: 3 }));
-  await cliquer("Confirmer ce que j'ai reçu");
-  await arriver();
-  expect(boutons("Confirmer ce que j'ai reçu")).toHaveLength(0);
+  await cliquer("Je signe ce que j'ai reçu");
+  await act(async () => livrer());
+  await attendre();
+  expect(boutons("Je signe ce que j'ai reçu")).toHaveLength(0);
   expect(texte()).toContain("confirmée par quelqu'un d'autre");
   expect([stock(a), stock(b)]).toEqual([6, 7]);
+});
+
+test("achat pour un technicien : le seuil reste à remplir ; achat de stock refusé : le motif se lit", async () => {
+  const a = await article("Combinaisons", 6, { seuil: 10 });
+  const [d] = await commander("u-g", [[a, 20]]);
+  await ouvrir("u-e");
+  await cliquer("Mettre dans « À acheter »");
+  await cliquer("Mettre dans « À acheter »", 1);
+  await cliquer("À acheter (1)");
+  expect(boutons("Ajouter aux achats")).toHaveLength(1);
+  await cliquer("Ajouter aux achats");
+  await cliquer("Ajouter aux achats", 1);
+  expect(lireTout("materielAchats").map((x) => x.demande).sort()).toEqual(["", d].sort());
+  await ouvrir("u-m");
+  await cliquer("Refuser", 1);   // celui du stock, sans jour, vient après
+  await remplir(champ("Pourquoi (lu par Emilie)"), "On attend février");
+  await cliquer("Refuser", 2);
+  await cliquer("D'accord pour l'achat");
+  expect(texte()).toContain("Achats acceptés, en attente de livraison");
+  await ouvrir("u-e");
+  await cliquer(/^À acheter/);
+  expect(texte()).toMatch(/Refusé par Manuel le .* : On attend février/);
+  // Accepté par erreur : la direction le retire, le bon redevient à traiter
+  await ouvrir("u-m");
+  await cliquer("remettre à traiter");
+  expect(lireUn("materielDemandes", d)).toMatchObject({ statut: "envoyee", achat: "" });
+});
+
+test("article écrit à la main, compté autrement au stock : la quantité est à choisir, rien ne « manque »", async () => {
+  const a = await article("Javel", 10, { unite: "litre" });
+  await article("Bâche", 1);
+  await commander("u-d", [["", 2, "Javel"], ["", 1, "Vieux seau"]]);
+  const seau = await article("Vieux seau", 0);
+  faux.uid = "u-m";
+  await modifierArticle(db, lire("materielArticles", seau), { actif: false });
+  await ouvrir("u-e");
+  await cliquer("Préparer");   // reconnu à son nom, mais la quantité n'est pas dans la même unité
+  expect([champ("Article du stock").value, champ("Quantité").value]).toEqual([a, ""]);
+  await cliquer("Préparer", 1);
+  expect(texte()).toContain("Écris la quantité (litre).");
+  await remplir(champ("Quantité"), "1,5");
+  expect(texte()).not.toContain("devra refaire un bon");
+  await cliquer("Préparer", 1);
+  await cliquer("Mettre dans « À acheter »");
+  await remplir(champ("Article du stock"), "libre");
+  await cliquer("Mettre dans « À acheter »", 1);
+  expect(texte()).toContain("« Vieux seau » n'est plus utilisé");
+  await ouvrir("u-d");
+  await signer();
+  await cliquer("J'ai tout reçu, je signe");
+  expect(stock(a)).toBe(8.5);
+  expect(texte()).toMatch(/Javel, 1,5 litres?, reçu le/);
+  expect(texte()).not.toContain("sur 2");
+});
+
+test("deux appuis rapprochés pendant que la liste a du retard : une seule fiche, jamais deux fois le même stock", async () => {
+  const [a, b] = [await article("Gants", 5), await article("Masques", 5)];
+  await commander("u-d", [[a, 3], [b, 1]]);
+  await commander("u-d", [[a, 3]]);
+  await ouvrir("u-e");
+  faux.retenir = true;
+  await cliquer("Préparer", 0);
+  await cliquer("Préparer", 1);
+  await cliquer("Préparer", 2);
+  expect(texte()).toContain("Gants, stock libre : 2.");
+  await act(async () => livrer());
+  await attendre();
+  expect(lireTout("materielSorties").map((s) => s.lignes.length)).toEqual([2]);
+});
+
+test("quantité : « moins » ne remonte jamais ; la paume ne trace rien dans la signature", async () => {
+  const a = await article("Insecticide", 5, { unite: "litre" });
+  await ouvrir("u-d");
+  await cliquer("+ Commander");
+  await ajouterArticle(a);
+  await remplir('input[inputmode="decimal"]', "0,5");
+  await cliquer("−");
+  expect(zone.querySelector('input[inputmode="decimal"]').value).toBe("0,5");
+  await cliquer("+");
+  await cliquer("Continuer");
+  const c = zone.querySelector("canvas");
+  const geste = (type, x, doigt) => { const e = new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10 }); Object.defineProperty(e, "pointerId", { value: doigt }); c.dispatchEvent(e); };
+  await act(async () => { geste("pointerdown", 10, 1); geste("pointerdown", 300, 2); geste("pointermove", 400, 2); geste("pointerup", 400, 2); geste("pointermove", 12, 1); geste("pointerup", 12, 1); });
+  await cliquer("Signer et envoyer");
+  expect(texte()).toContain("Signe dans le cadre");
+  expect(lireTout("materielBons")).toHaveLength(0);
+});
+
+test("sortie enregistrée, réponse perdue : le deuxième appui la reconnaît au lieu d'accuser le stock", async () => {
+  const a = await article("Gants", 5);
+  await ouvrir("u-e");
+  await cliquer("Sorties et retours");
+  await cliquer("+ Nouvelle sortie");
+  await remplir(champ("Technicien"), "Georges");
+  await ajouterArticle(a);
+  await remplir('[aria-label="Quantité Gants"]', "5");
+  faux.perdre = 1;
+  await cliquer("Enregistrer la sortie");
+  expect(texte()).toContain("Pas de réseau");
+  await cliquer("Enregistrer la sortie");
+  expect(texte()).toContain("Sortie préparée.");
+  expect(lireTout("materielSorties")).toHaveLength(1);
+  // Depuis un bon
+  await fermer();
+  const b = await article("Masques", 5);
+  await commander("u-d", [[b, 5]]);
+  await ouvrir("u-e");
+  await cliquer("changer la quantité ou le jour");
+  faux.perdre = 1;
+  await cliquer("Préparer");
+  await cliquer("Préparer");
+  expect(texte()).not.toContain("stock libre");
+  expect(lireTout("materielSorties")).toHaveLength(2);
+});
+
+test("inventaire pendant qu'une fiche attend sa signature : l'écran dit de compter ce qui est mis de côté", async () => {
+  const a = await article("Masques", 24);
+  await preparer("Dimitri", [ligneDe("l1", a, 5)]);
+  await ouvrir("u-e");
+  await cliquer("Stock");
+  expect(texte()).toContain("dont 5 déjà préparés");
+  await cliquer("Corriger");
+  expect(zone.querySelector(".mat-fenetre").textContent).toContain("5 dans une sortie préparée, pas encore signée : à compter aussi.");
+});
+
+test("article remplacé par le bureau pendant la saisie : le 0 de l'ancien ne passe pas au nouveau", async () => {
+  const [a, b, c] = [await article("Gants", 9), await article("Masques", 9), await article("Raticide", 9)];
+  const s = await preparer("Dimitri", [ligneDe("l1", a, 1), ligneDe("l2", b, 1)]);
+  await ouvrir("u-d");
+  await cliquer("Il manque quelque chose");
+  await remplir('[aria-label="Reçu : Masques"]', "0");
+  await ailleurs("u-e", () => enregistrerSortie(db, E, lire("materielSorties", s), { technicien: "Dimitri", jour: J, lignes: [ligneDe("l1", a, 1), ligneDe("l2", c, 2)] }));
+  expect(zone.querySelector('[aria-label="Reçu : Raticide"]').value).toBe("2");
+});
+
+test("beaucoup de bons : un bon encore ouvert reste visible, et tous les terminés s'ouvrent au bureau", async () => {
+  const a = await article("Gants", 90);
+  await commander("u-d", [["", 1, "Harnais"]]);
+  for (let i = 0; i < 21; i += 1) {
+    const [d] = await commander("u-d", [[a, 1]]);
+    faux.uid = "u-m";
+    await act(async () => { await refuserDemande(db, M, lire("materielDemandes", d), "Pas maintenant"); });
+  }
+  await ouvrir("u-d");
+  expect(texte()).toContain("Harnais");
+  expect(texte()).not.toContain(`BC-${annee}-002`);
+  await ouvrir("u-e");
+  expect(texte()).toContain(`BC-${annee}-022`);
+  expect(texte()).not.toContain(`BC-${annee}-002`);
+  await cliquer("Voir les 6 autres bons terminés");
+  expect(texte()).toContain(`BC-${annee}-002`);
+});
+
+test("une erreur ne reste pas au-dessus de la fiche du lendemain", async () => {
+  jest.useFakeTimers();
+  try {
+    const a = await article("Gants", 9);
+    const s = await preparer("Dimitri", [ligneDe("l1", a, 1)]);
+    await ouvrir("u-d");
+    await signer();
+    faux.retenir = true;
+    await ailleurs("u-e", () => confirmerSortie(db, E, lire("materielSorties", s), { l1: 1 }));
+    await cliquer("J'ai tout reçu, je signe");
+    await act(async () => livrer());
+    await attendre();
+    expect(texte()).toContain("par quelqu'un d'autre");
+    await act(async () => { jest.advanceTimersByTime(31000); });
+    expect(texte()).not.toContain("par quelqu'un d'autre");
+  } finally { jest.useRealTimers(); }
+});
+
+test("premier bon écrit à la main, stock rempli ensuite : l'article est reconnu à son nom", async () => {
+  await commander("u-d", [["", 2, "gants"]]);
+  await ouvrir("u-e");
+  expect(texte()).toContain("pas dans la liste du stock");
+  await fermer();
+  const a = await article("Gants", 10);
+  await ouvrir("u-e");
+  expect(texte()).not.toContain("pas dans la liste du stock");
+  await cliquer("Préparer");
+  await ouvrir("u-d");
+  await signer();
+  await cliquer("J'ai tout reçu, je signe");
+  expect([stock(a), lireTout("materielDemandes")[0].statut]).toEqual([8, "remise"]);
+});
+
+test("signature coupée en route : l'article noté « pas reçu » se prépare sans attendre la fin", async () => {
+  const a = await article("Gants", 40);
+  const ids = [...await commander("u-d", Array.from({ length: 7 }, () => [a, 1]))];
+  const lignes = ids.map((d, i) => ligneDe(`l${i + 1}`, a, 1, { demande: d }));
+  const s = await preparer("Dimitri", lignes.slice(0, 5));
+  await enregistrerSortie(db, E, lire("materielSorties", s), { technicien: "Dimitri", jour: J, lignes });
+  faux.uid = "u-d";
+  panneApres(7);
+  await confirmerSortie(db, { uid: "u-d", nom: "Dimitri" }, lire("materielSorties", s), { ...Object.fromEntries(lignes.map((l) => [l.id, 1])), l1: 0 }, "", SIGNATURE).catch(() => {});
+  faux.coupure = null;
+  expect(lireUn("materielDemandes", ids[0]).statut).toBe("envoyee");
+  await ouvrir("u-e");
+  await cliquer("Préparer");
+  expect(texte()).toContain("Gants : dans la sortie de Dimitri");
+  expect(lireTout("materielSorties")).toHaveLength(2);
 });

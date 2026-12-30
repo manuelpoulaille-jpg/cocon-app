@@ -68,9 +68,9 @@ const val = (x) => (x?.toMillis ? x.toMillis() : x);
 const OPS = { "==": (x, y) => x === y, "in": (x, y) => y.includes(x), ">=": (x, y) => x >= y, "<=": (x, y) => x <= y, ">": (x, y) => x > y, "<": (x, y) => x < y };
 const photo = (id, d) => ({ id, exists: () => d !== undefined, data: () => (d === undefined ? undefined : { ...d }), metadata: { hasPendingWrites: false, fromCache: false } });
 function executer(q) {
-  // Une requête à plusieurs champs demanderait un index à créer à la main : interdit ici
-  const champs = new Set(q.filtres.filter((f) => f.type !== "limit").map((f) => f.champ));
-  if (champs.size > 1) throw erreur("failed-precondition");
+  // Une requête à plusieurs champs demanderait un index à créer à la main : interdit ici, sauf si tout est « == »
+  const criteres = q.filtres.filter((f) => f.type !== "limit");
+  if (new Set(criteres.map((f) => f.champ)).size > 1 && criteres.some((f) => f.op !== "==")) throw erreur("failed-precondition");
   let l = lireTout(q.coll).filter((d) => !d.id.includes("/"));
   q.filtres.forEach((f) => {
     const lire = (d) => val(f.champ === "__id__" ? d.id : d[f.champ]);
@@ -78,8 +78,10 @@ function executer(q) {
     if (f.type === "orderBy") l = l.filter((d) => lire(d) !== undefined).sort((x, y) => (lire(x) < lire(y) ? -1 : 1) * (f.sens === "desc" ? -1 : 1));
     if (f.type === "limit") l = l.slice(0, f.k);
   });
-  // Liste vide : les droits sont vérifiés sur un document fictif
-  (l.length ? l : [{ id: "aucun" }]).forEach(({ id, ...d }) => verifierLecture("list", `${q.coll}/${id}`, d));
+  // Comme en ligne, la liste est refusée si ses filtres ne suffisent pas à prouver le droit, même quand tous
+  // les documents trouvés seraient lisibles : on vérifie aussi un document qui n'a que les champs filtrés
+  const prouve = Object.fromEntries(q.filtres.filter((f) => f.type === "where" && f.op === "==").map((f) => [f.champ, f.v]));
+  [{ id: "aucun", ...prouve }, ...l].forEach(({ id, ...d }) => verifierLecture("list", `${q.coll}/${id}`, d));
   const docs = faux.horsLigne ? [] : l.map(({ id, ...d }) => photo(id, d));
   return { docs, size: docs.length, empty: !docs.length, forEach: (fn) => docs.forEach(fn), metadata: { fromCache: faux.horsLigne } };
 }
