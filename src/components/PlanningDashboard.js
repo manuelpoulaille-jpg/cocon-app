@@ -1535,6 +1535,24 @@ export default function PlanningDashboard({ user, isAdmin: isAdminProp, onOpenBo
           )}
         </div>
 
+        {/* Coordonnées du client, telles qu'elles sont sur le bon (admin et bureau) */}
+        <div className="card" style={{marginBottom:12}}>
+          <div className="card-title">Client</div>
+          {[
+            ["Téléphone", selectedBon.clientTel],
+            ["E-mail",    selectedBon.clientEmail],
+            ["Adresse",   selectedBon.adresseIntervention || selectedBon.clientAdresse],
+          ].map(([label, val]) => (
+            <div className="info-row" key={label}><span style={{flexShrink:0}}>{label}</span><b style={{textAlign:"right",marginLeft:12,overflowWrap:"anywhere"}}>{val || "—"}</b></div>
+          ))}
+          {selectedBon.demandeClient && (
+            <div style={{paddingTop:10,fontSize:13,lineHeight:1.6,color:"var(--color-text-primary)",whiteSpace:"pre-line",overflowWrap:"anywhere"}}>
+              <span style={{display:"block",fontSize:11,color:"var(--color-text-secondary)",marginBottom:4}}>Demande du client</span>
+              {selectedBon.demandeClient}
+            </div>
+          )}
+        </div>
+
         {/* Communication client */}
         {isAdmin && selectedBon.statut === "planifié" && (
           <div className="card" style={{marginBottom:12,background:"#f0f9f6",border:"0.5px solid #a0dece"}}>
