@@ -1,11 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "../../firebase";
 import { ajouterJours, heureMq, jourMq, libelleJourLong } from "../../pointage/tempsMq";
-import { annulerSortie, confirmerSortie, enregistrerSortie, noterRetours, suivreSortiesDuJour } from "../../materiel/donnees";
+import { annulerSortie, confirmerSortie, enregistrerSortie, lireStock, noterRetours, Refus, suivreSortiesDuJour } from "../../materiel/donnees";
 import {
   EQUIPEMENT, LIGNES_MAX, TECHNICIENS, accord, arrondi, chantierDuJour, chantiersDe, consommeDe, disponible, estEntamee, fmtJour, fmtNombre, fmtQte, idLigne,
-  ligneSoldee, lireQuantite, manqueDe, nombre, remisDe, resteDehors, retourDe, retoursEnRetard, sortieSoldee,
+  ligneSoldee, lireQuantite, manqueDe, nombre, quantitesPreparees, remisDe, resteDehors, retourDe, retoursEnRetard, sortieSoldee,
 } from "../../materiel/logique";
 import { Badge, Bouton, Champ, ChoixArticle, Fenetre, Lien, Message, Panneau, Table, useAction, useSuivi } from "./ui";
 
@@ -104,10 +104,11 @@ function Fiche({ s, ctx, chantiers, onModifier, onRetour }) {
 }
 
 function Preparer({ ctx, fiche, onFermer }) {
-  const { articles, preparees, qui, aujourdhui, sorties } = ctx;
+  const { articles, preparees, qui, aujourdhui } = ctx;
   const [technicien, setTechnicien] = useState(fiche.technicien);
   const [jour, setJour] = useState(fiche.jour);
   const [lignes, setLignes] = useState(fiche.lignes.map((l) => ({ ...l, qte: fmtNombre(l.quantite) })));
+  const essai = useRef({});
   const local = useAction();
   const ajouter = (id) => {
     const a = articles.find((x) => x.id === id);
@@ -125,17 +126,22 @@ function Preparer({ ctx, fiche, onFermer }) {
       if (quantite === null) return local.alerter(`${l.nom} : quantité à corriger.`);
       lues.push({ ...l, quantite });
     }
-    // Ce que cette fiche réservait déjà reste disponible pour elle
-    for (const id of new Set(lues.map((l) => l.article))) {
-      const somme = (liste) => liste.filter((l) => l.article === id).reduce((t, l) => t + nombre(l.quantite), 0);
-      const a = articles.find((x) => x.id === id);
-      const dispo = arrondi(disponible(a || { id, enStock: 0 }, preparees) + (fiche.id ? somme(fiche.lignes) : 0));
-      if (arrondi(somme(lues)) > dispo) return local.alerter(`${lues.find((l) => l.article === id).nom}, stock libre : ${fmtQte(Math.max(0, dispo), a?.unite)}. Si le stock est faux, corrige-le d'abord.`);
-    }
-    const existante = !fiche.id && sorties.find((s) => s.statut === "preparee" && s.technicien === technicien && s.jour === jour && !estEntamee(s));
-    if (existante) return local.alerter(`${technicien} a déjà une fiche ce jour-là : modifie-la.`);
-    if (await local.faire(() => enregistrerSortie(db, qui, fiche.id ? fiche : null, { technicien, jour, lignes: lues }))) { onFermer(); ctx.action.dire("Sortie préparée."); }
-    return true;
+    const ok = await local.faire(async () => {
+      const frais = await lireStock(db);
+      // Ce que cette fiche réservait déjà reste disponible pour elle
+      const autres = quantitesPreparees(frais.sorties.filter((s) => s.id !== fiche.id));
+      for (const id of new Set(lues.map((l) => l.article))) {
+        const voulu = arrondi(lues.filter((l) => l.article === id).reduce((t, l) => t + nombre(l.quantite), 0));
+        const a = frais.articles.find((x) => x.id === id);
+        const dispo = disponible(a || { id, enStock: 0 }, autres);
+        if (voulu > dispo) throw new Refus(`${lues.find((l) => l.article === id).nom}, stock libre : ${fmtQte(Math.max(0, dispo), a?.unite)}. Si le stock est faux, corrige-le d'abord.`);
+      }
+      const existante = !fiche.id && frais.sorties.find((s) => s.statut === "preparee" && s.technicien === technicien && s.jour === jour && !estEntamee(s));
+      if (existante) throw new Refus(`${technicien} a déjà une fiche ce jour-là : modifie-la.`);
+      await enregistrerSortie(db, qui, fiche.id ? fiche : null, { technicien, jour, lignes: lues }, { essai: essai.current });
+    });
+    if (ok) { onFermer(); ctx.action.dire("Sortie préparée."); }
+    return ok;
   };
   return (
     <Fenetre titre={fiche.id ? `Sortie de ${fiche.technicien}` : "Nouvelle sortie"} onFermer={onFermer}>

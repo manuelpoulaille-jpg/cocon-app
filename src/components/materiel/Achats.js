@@ -1,6 +1,6 @@
 import React, { useRef, useState } from "react";
 import { db } from "../../firebase";
-import { jourMq } from "../../pointage/tempsMq";
+import { JOUR, enMs, jourMq } from "../../pointage/tempsMq";
 import { accepterAchat, mettreAuxAchats, noterEntree, refuserAchat, retirerAchat } from "../../materiel/donnees";
 import { BUREAU, DIRECTION, ETATS_ACHAT, aAcheter, arrondi, fmtJour, fmtNombre, fmtQte, lireQuantite, nombre, resteAchat, sousSeuil } from "../../materiel/logique";
 import { Badge, Bouton, Champ, Fenetre, Lien, Message, Panneau, Table, useAction } from "./ui";
@@ -9,7 +9,7 @@ import { Refuser } from "./Bons";
 // Ce qui manque en stock. La direction décide et achète en dehors de l'application ; à l'arrivée, l'entrée
 // se note ici et le stock monte.
 export default function Achats({ ctx }) {
-  const { achats, articles, demandes, quantites, admin, action, qui } = ctx;
+  const { achats, refuses, articles, demandes, quantites, admin, action, qui } = ctx;
   const [fenetre, setFenetre] = useState(null);   // { type: "refus" | "entree" | "seuil", x }
   const parDate = (a, b) => (a.jour || "9999").localeCompare(b.jour || "9999") || a.nom.localeCompare(b.nom);
   const aDecider = achats.filter((x) => x.statut === "a-decider").sort(parDate);
@@ -22,6 +22,11 @@ export default function Achats({ ctx }) {
     if (!x.technicien) return `Stock bas${x.creeNom ? `, ajouté par ${x.creeNom}` : ""}`;
     return `${x.technicien}${d?.remarque ? ` : ${d.remarque}` : ""}`;
   };
+  const retirer = (x) => action.faire(() => retirerAchat(db, qui, x), x.demande ? `${x.nom} : retiré des achats, le bon est de nouveau à traiter.` : `${x.nom} : retiré des achats.`);
+  const lienRetirer = (x) => <Lien disabled={action.occupe} onClick={() => retirer(x)}>{x.demande ? "remettre à traiter" : "retirer"}</Lien>;
+  // Dernier refus d'un achat pour le stock : sans technicien, c'est ici que le motif se lit
+  const refusDe = (a) => refuses.filter((x) => x.article === a.id && !x.demande && enMs(x.decideLe) > Date.now() - 60 * JOUR)
+    .sort((x, y) => enMs(y.decideLe) - enMs(x.decideLe))[0];
   return (
     <>
       <Panneau titre="À décider" corps={false}>
@@ -37,7 +42,7 @@ export default function Achats({ ctx }) {
                       <Bouton genre="rouge" disabled={action.occupe} onClick={() => ouvrir("refus", x)}>Refuser</Bouton>
                     </div>
                   ) : <Badge {...ETATS_ACHAT["a-decider"]} />}
-                  {!admin && <div><Lien disabled={action.occupe} onClick={() => action.faire(() => retirerAchat(db, qui, x), x.demande ? "Retiré des achats : l'article est de nouveau à traiter." : "Retiré des achats.")}>retirer</Lien></div>}
+                  <div>{lienRetirer(x)}</div>
                 </td>
               </tr>
             ))}
@@ -53,7 +58,7 @@ export default function Achats({ ctx }) {
                 <td>{fmtQte(x.quantite, x.unite)}{nombre(x.recu) > 0 && <span className="mat-note">{fmtNombre(x.recu)} déjà là, reste {fmtNombre(resteAchat(x))}</span>}</td>
                 <td>{x.bon}</td><td>par {x.decideNom || DIRECTION}, le {fmtJour(jourMq(x.decideLe))}</td>
                 <td><Bouton onClick={() => ouvrir("entree", x)}>Noter l'entrée</Bouton>
-                  {admin && !nombre(x.recu) && <div><Lien onClick={() => ouvrir("refus", x)}>ne plus acheter</Lien></div>}</td>
+                  {admin && !nombre(x.recu) && <div>{lienRetirer(x)} <Lien onClick={() => ouvrir("refus", x)}>refuser</Lien></div>}</td>
               </tr>
             ))}
           </Table>
@@ -66,6 +71,7 @@ export default function Achats({ ctx }) {
               <span>{a.nom} : {fmtQte(a.enStock, a.unite)} en stock, seuil {fmtNombre(a.seuil)}</span>
               {aAcheter([a], quantites).length ? <Lien onClick={() => ouvrir("seuil", a)}>Ajouter aux achats</Lien>
                 : <Badge ton="marron">{quantites.accepte.get(a.id) ? "achat accepté" : "achat à décider"}</Badge>}
+              {aAcheter([a], quantites).length > 0 && refusDe(a) && <span style={{ color: "#b03a2e" }}>Refusé par {refusDe(a).decideNom || DIRECTION} le {fmtJour(jourMq(refusDe(a).decideLe))} : {refusDe(a).motif}</span>}
             </div>
           ))}
         </Panneau>

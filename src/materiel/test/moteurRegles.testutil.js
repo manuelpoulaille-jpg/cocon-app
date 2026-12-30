@@ -277,6 +277,7 @@ function evaluer(n, portee, ctx, prof) {
         if (nom.startsWith("exists")) return !!d;
         return d ? { data: d } : echec(`document absent : ${c}`);
       }
+      if (nom === "string") { const v = ev(n.args[0]); return ["number", "boolean", "string"].includes(typeof v) ? String(v) : echec("valeur pas convertible en texte"); }
       const f = trouver(portee, "fonctions", nom);
       if (!f) return inconnu(`fonction inconnue : ${nom}`);
       if (prof >= 9) inconnu("appels imbriqués sur plus de 10 niveaux");

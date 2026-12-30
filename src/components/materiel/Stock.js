@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { db } from "../../firebase";
 import { chargerListeDepart, corrigerStock, creerArticle, modifierArticle, suivreMouvements, Refus } from "../../materiel/donnees";
 import {
@@ -31,7 +31,7 @@ export default function Stock({ ctx }) {
             {visibles.map((a) => {
               const etat = etatStock(a, quantites);
               const notes = [...dehors(a), nombre(a.abime) > 0 && `${fmtNombre(a.abime)} ${accord("abîmé", a.abime, a.unite)}, à réparer`, a.actif === false && "plus utilisé"].filter(Boolean);
-              const accepte = quantites.accepte.get(a.id);
+              const accepte = quantites.arrivage.get(a.id);
               return (
                 <tr key={a.id} style={a.actif === false ? { opacity: 0.55 } : undefined}>
                   <td>{a.nom}</td><td>{fmtQte(a.enStock, a.unite)}</td><td>{a.seuil ? fmtNombre(a.seuil) : ""}</td><td>{accepte ? fmtQte(accepte, a.unite) : ""}</td>
@@ -65,6 +65,7 @@ function FicheArticle({ ctx, a, onFermer }) {
   const [v, setV] = useState(a ? { nom: a.nom, categorie: a.categorie, unite: a.unite } : { nom: "", categorie: CONSOMMABLE, unite: "unité" });
   const [seuil, setSeuil] = useState(a?.seuil ? fmtNombre(a.seuil) : "");
   const [actif, setActif] = useState(a ? a.actif !== false : true);
+  const essai = useRef({});
   const local = useAction();
   // L'unité ne change plus dès que l'article a du stock, ou figure sur une fiche ou un achat en cours
   const utilise = a && (nombre(a.enStock) !== 0 || nombre(a.abime) !== 0 || sorties.some((s) => s.lignes.some((l) => l.article === a.id))
@@ -77,7 +78,7 @@ function FicheArticle({ ctx, a, onFermer }) {
       if (articles.some((x) => x.id !== a?.id && norm(x.nom) === norm(v.nom))) throw new Refus("Un article porte déjà ce nom.");
       const champs = { ...v, nom: v.nom.trim(), ...(admin ? { seuil: s } : {}) };
       if (a) await modifierArticle(db, a, { ...champs, actif });
-      else await creerArticle(db, qui, champs);
+      else await creerArticle(db, qui, champs, { essai: essai.current });
     });
     if (ok) onFermer();
     return ok;

@@ -1,7 +1,11 @@
 import logoBase64 from "../../logoBase64";
 import { jourMq, heureMq, libelleJourLong, libelleMois } from "../../pointage/tempsMq";
-import { fmtJourAnnee, fmtQte } from "../../materiel/logique";
+import { fmtJourAnnee, fmtQte, recuDe } from "../../materiel/logique";
 
+// La police du PDF ne connaît que les caractères européens courants : un émoji ou « ≥ » abîmerait toute la ligne
+const REMPLACE = { "≥": ">=", "≤": "<=", "→": "->", "←": "<-", "−": "-", "\u202f": " ", "\u2009": " " };
+export const propre = (t) => (t || "").normalize("NFC").replace(/[≥≤→←−\u202f\u2009]/g, (c) => REMPLACE[c])
+  .replace(/[^\n\x20-\x7e\xa0-\xff€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]/g, "").replace(/ {2,}/g, " ").trim();
 const dateLongue = (jour) => `${Number(jour.slice(8, 10))} ${libelleMois(jour.slice(0, 7))}`;
 const leA = (x) => `le ${fmtJourAnnee(jourMq(x))} à ${heureMq(x).replace(":", "h")}`;
 
@@ -20,7 +24,7 @@ export async function construireBon(bon) {
   police(10); p.text(dateLongue(jourMq(bon.creeLe)), d, 34, { align: "right" });
 
   let y = 60;
-  [["Demandé par", bon.nom], ["Pour le", `${libelleJourLong(bon.jour).split(" ")[0]} ${dateLongue(bon.jour)}`], ["Chantier", bon.chantier], ["Remarque", bon.remarque]]
+  [["Demandé par", bon.nom], ["Pour le", `${libelleJourLong(bon.jour).split(" ")[0]} ${dateLongue(bon.jour)}`], ["Chantier", propre(bon.chantier)], ["Remarque", propre(bon.remarque)]]
     .filter(([, v]) => v).forEach(([label, v]) => {
       const lignes = p.splitTextToSize(v, d - g - 32);
       police(10, false, [120, 120, 120]); p.text(label, g, y);
@@ -36,9 +40,9 @@ export async function construireBon(bon) {
   y += 9;
   bon.lignes.forEach((l, i) => {
     const suivi = bon.demandes?.[i];
-    const remis = suivi?.statut === "remise" ? fmtQte(suivi.quantiteRemise, l.unite) : { refusee: "Refusé", annulee: "Annulé" }[suivi?.statut] || "";
+    const remis = suivi?.statut === "remise" ? fmtQte(recuDe(suivi).q, recuDe(suivi).unite) : { refusee: "Refusé", annulee: "Annulé" }[suivi?.statut] || "";
     police(10);
-    const nom = p.splitTextToSize(l.nom, 95);
+    const nom = p.splitTextToSize(propre(l.nom) || "Article", 95);
     p.text(nom, g + 2, y); p.text(fmtQte(l.quantite, l.unite), X.demande, y, { align: "right" }); p.text(remis, X.remis, y, { align: "right" });
     y += 3.5 + nom.length * 4.5;
     p.setDrawColor(225, 225, 225); p.line(g, y - 4.5, d, y - 4.5);
@@ -47,9 +51,11 @@ export async function construireBon(bon) {
   // Cadres de signature, deux par rangée
   const [L, H] = [84, 52];
   const cadres = [{ titre: "Demande", image: bon.signature, textes: [`Signé par ${bon.nom}`, leA(bon.creeLe)] }];
+  // « Reçu par » : seulement si c'est lui qui a signé. Le bureau peut noter la remise à sa place, sans signature.
+  const signee = (s) => !!s.signature && s.confirmePar === bon.par;
   (bon.remises || []).slice().sort((a, b) => a.jour.localeCompare(b.jour)).forEach((s) => cadres.push({
-    titre: "Remise", image: s.signature,
-    textes: [`${s.signature ? `Reçu par ${bon.nom}` : `Remise notée par ${s.confirmeNom || "le bureau"}, sans signature`}`, `${leA(s.confirmeLe)}${s.creeNom ? `, remis par ${s.creeNom}` : ""}`],
+    titre: "Remise", image: signee(s) ? s.signature : "",
+    textes: [`${signee(s) ? `Reçu par ${bon.nom}` : `Remise notée par ${s.confirmeNom || "le bureau"}, sans signature`}`, `${leA(s.confirmeLe)}${s.creeNom ? `, remis par ${s.creeNom}` : ""}`],
   }));
   if (cadres.length === 1 && !(bon.demandes || []).every((x) => ["refusee", "annulee"].includes(x?.statut))) cadres.push({ titre: "Remise", vide: "À signer par le technicien quand il reçoit le matériel" });
   y += 6;
@@ -59,7 +65,7 @@ export async function construireBon(bon) {
     p.setDrawColor(200, 200, 200); p.roundedRect(x, y, L, H, 2, 2);
     police(10, true); p.text(c.titre, x + 4, y + 7);
     if (c.vide) { police(9, false, [140, 140, 140]); p.text(p.splitTextToSize(c.vide, L - 8), x + 4, y + 14); return; }
-    if (c.image) try { p.addImage(c.image, c.image.startsWith("data:image/png") ? "PNG" : "JPEG", x + 4, y + 10, 66, 24.2); } catch (e) { /* image illisible : le nom et l'heure restent */ }
+    if (c.image) try { p.addImage(c.image, c.image.startsWith("data:image/png") ? "PNG" : "JPEG", x + 4, y + 9, 50, 27.5); } catch (e) { /* image illisible : le nom et l'heure restent */ }
     police(9); p.text(c.textes.flatMap((t) => p.splitTextToSize(t, L - 8)), x + 4, y + 40);
   });
   const pages = p.getNumberOfPages();

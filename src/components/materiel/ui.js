@@ -40,6 +40,8 @@ const CSS = `
 .mat-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .mat-msg{padding:10px 14px;border-radius:8px;margin-bottom:12px;background:#e1f5ee;color:#0e6b50}
 .mat-msg.erreur{background:#fdecea;color:#b03a2e}
+.mat-haut{position:sticky;top:8px;z-index:20}
+.mat-haut .mat-msg{box-shadow:0 3px 14px rgba(0,0,0,.16)}
 .mat-voile{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:flex-start;justify-content:center;padding:24px 12px;overflow-y:auto;z-index:300}
 .mat-fenetre{background:white;border-radius:12px;width:100%;max-width:560px;padding:18px}
 .mat-fenetre h3{font-size:15px;margin:0 0 14px}
@@ -49,7 +51,19 @@ const CSS = `
 .mat-pas{display:flex;align-items:center;gap:8px}
 .mat-pas button{width:44px;height:44px;border-radius:10px;border:1px solid #ddd;background:white;font-size:20px;cursor:pointer;flex-shrink:0}
 .mat-pas input{text-align:center}
-.mat-signature{display:block;width:100%;height:170px;border:1.5px dashed #b9b4ab;border-radius:10px;background:white;touch-action:none;cursor:crosshair}
+.mat-signature{display:block;width:100%;max-width:420px;height:auto;border:1.5px dashed #b9b4ab;border-radius:10px;background:white;touch-action:none;cursor:crosshair}
+@media (max-width:640px){
+.mat-table{min-width:0;font-size:13px}
+.mat-table,.mat-table tbody,.mat-table tr,.mat-table td{display:block}
+.mat-table thead,.mat-table td:empty{display:none}
+.mat-table tr{padding:10px 14px;border-bottom:0.5px solid #f0ede8}
+.mat-table tr:last-child{border-bottom:none}
+.mat-table td{padding:2px 0;border:none}
+.mat-table td:first-child{font-weight:600}
+.mat-table td:first-child .mat-note{font-weight:400}
+.mat-table td[data-titre]:not(:first-child)::before{content:attr(data-titre) " : ";color:#888}
+.mat-table td:last-child:not([data-titre]){padding-top:7px}
+}
 `;
 export const Style = () => <style>{CSS}</style>;
 
@@ -66,10 +80,14 @@ export const Panneau = ({ titre, droite, corps = true, children }) => (
     {corps ? <div className="mat-corps">{children}</div> : children}
   </section>
 );
+// Sur téléphone, chaque ligne devient un bloc : les boutons du bout ne sont plus cachés à droite, et le
+// titre de la colonne est écrit devant la valeur
+const titrer = (tr, colonnes) => React.cloneElement(tr, {}, React.Children.toArray(tr.props.children).map((td, i) => (
+  colonnes[i] && !td.props.colSpan ? React.cloneElement(td, { "data-titre": colonnes[i].replace("#", "") }) : td)));
 export const Table = ({ colonnes, children }) => (
   <div className="mat-table-zone"><table className="mat-table">
     <thead><tr>{colonnes.map((c, i) => <th key={i} className={c.startsWith("#") ? "num" : ""}>{c.replace("#", "")}</th>)}</tr></thead>
-    <tbody>{children}</tbody>
+    <tbody>{React.Children.map(children, (tr) => titrer(tr, colonnes))}</tbody>
   </table></div>
 );
 export const Champ = ({ label, children }) => <label className="mat-champ"><span>{label}</span>{children}</label>;
@@ -186,37 +204,39 @@ export const ChampsArticle = ({ v, onChange, uniteFixe }) => (
 
 // Signature au doigt ou à la souris. onChange reçoit l'image, ou "" tant qu'il n'y a pas de vrai trait :
 // un appui par erreur ne compte pas comme une signature.
-const [LARGEUR, HAUTEUR, TRAIT_MINI] = [600, 220, 80];
+// Le cadre garde les proportions de l'image à l'écran, sinon la signature serait étirée sur le bon.
+const [LARGEUR, HAUTEUR, TRAIT_MINI] = [600, 330, 80];
 export function Signature({ onChange, disabled }) {
   const zone = useRef(null);
-  const trait = useRef({ dernier: null, longueur: 0 });
+  const trait = useRef({ dernier: null, longueur: 0, doigt: null });
   const vider = () => {
     const c = zone.current.getContext("2d");
     c.fillStyle = "white"; c.fillRect(0, 0, LARGEUR, HAUTEUR);
     c.lineWidth = 3.5; c.lineCap = "round"; c.lineJoin = "round"; c.strokeStyle = "#1a1a1a";
-    trait.current = { dernier: null, longueur: 0 };
+    trait.current = { dernier: null, longueur: 0, doigt: null };
   };
   useEffect(vider, []);
   const point = (e) => {
     const b = zone.current.getBoundingClientRect();
     return [((e.clientX - b.left) * LARGEUR) / (b.width || LARGEUR), ((e.clientY - b.top) * HAUTEUR) / (b.height || HAUTEUR)];
   };
+  // Un seul doigt à la fois : la paume ou l'autre pouce posés sur le cadre ne tracent rien
   const debut = (e) => {
-    if (disabled) return;
+    if (disabled || trait.current.dernier) return;
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    trait.current.dernier = point(e);
+    Object.assign(trait.current, { dernier: point(e), doigt: e.pointerId });
   };
   const bouge = (e) => {
-    const { dernier } = trait.current;
-    if (!dernier) return;
+    const { dernier, doigt } = trait.current;
+    if (!dernier || e.pointerId !== doigt) return;
     const [x, y] = point(e);
     const c = zone.current.getContext("2d");
     c.beginPath(); c.moveTo(...dernier); c.lineTo(x, y); c.stroke();
     trait.current.longueur += Math.hypot(x - dernier[0], y - dernier[1]);
     trait.current.dernier = [x, y];
   };
-  const fin = () => {
-    if (!trait.current.dernier) return;
+  const fin = (e) => {
+    if (!trait.current.dernier || e.pointerId !== trait.current.doigt) return;
     trait.current.dernier = null;
     if (trait.current.longueur >= TRAIT_MINI) onChange(imageLegere(zone.current));
   };

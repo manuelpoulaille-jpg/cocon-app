@@ -7,12 +7,20 @@ import { construireBon } from "./pdfBon";
 // connecté, et n'envoie rien à qui n'y a pas droit. Vide : pas de mail, et l'application n'en parle pas.
 export const reglagesMail = { script: "" };
 
-export async function telechargerBon(id) { (await construireBon(await lireBon(db, id))).save(`${id}.pdf`); }
+export async function telechargerBon(id) {
+  try { (await construireBon(await lireBon(db, id))).save(`${id}.pdf`); } catch (e) {
+    if (e instanceof Refus) throw e;
+    console.warn("Matériel :", e);
+    throw new Refus("Le PDF n'a pas pu s'ouvrir. Le bon, lui, est bien enregistré. Vérifie le réseau, ou recharge l'application.");
+  }
+}
 
 // Envoie le bon signé au bureau, puis le note. Le script reconnaît un bon déjà envoyé : un deuxième appel
 // ne fait pas un deuxième mail.
 export async function envoyerMail(id) {
-  const pdf = (await construireBon(await lireBon(db, id))).output("datauristring").split(",")[1];
+  const bon = await lireBon(db, id);
+  if (bon.demandes.every((d) => d?.statut === "annulee")) throw new Refus("Ce bon est annulé : il n'y a plus de mail à envoyer.");
+  const pdf = (await construireBon(bon)).output("datauristring").split(",")[1];
   const jeton = await auth.currentUser.getIdToken();
   let reponse = null;
   try {

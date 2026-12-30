@@ -3,11 +3,11 @@ import { collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "../../firebase";
 import { JOUR, ajouterJours, enMs, libelleJourLong } from "../../pointage/tempsMq";
 import {
-  Refus, annulerBon, confirmerSortie, envoyerBon, suivreArticles, suivreMesBons, suivreMesDemandes, suivreSortiesDuJour, suivreSortiesOuvertes,
+  Refus, annulerBon, confirmerSortie, envoyerBon, suivreArticles, suivreMesBons, suivreMesDemandes, suivreMesSortiesDuJour, suivreMesSortiesPreparees,
 } from "../../materiel/donnees";
 import {
-  BON_LIGNES_MAX, BUREAU, DIRECTION, NOM_MAX, TECHNICIENS, TEXTE_MAX, arrondi, bonIntact, chantiersDe, estEntamee, etatBon, etatDemande, fmtMoment,
-  fmtQte, fmtNombre, libelleChantier, lireQuantite, norm, parBon, prenomDe, remisDe,
+  BON_LIGNES_MAX, BUREAU, DIRECTION, NOM_MAX, TECHNICIENS, TEXTE_MAX, bonIntact, chantiersDe, estEntamee, etatBon, etatDemande, fmtMoment,
+  fmtQte, fmtNombre, libelleChantier, lireQuantite, norm, parBon, prenomDe, recuDe, remisDe,
 } from "../../materiel/logique";
 import { Badge, Bouton, Champ, Chargement, ChoixArticle, Lien, Message, Panne, Panneau, Signature, Style, useAction, useAujourdhui, useSuivi } from "./ui";
 import { envoyerMail, reglagesMail, telechargerBon } from "./bonEnvoi";
@@ -29,16 +29,16 @@ function Espace({ qui, technicien }) {
   const articles = useSuivi(suivreArticles(db));
   const demandes = useSuivi(suivreMesDemandes(db, qui.uid));
   const mesBons = useSuivi(suivreMesBons(db, qui.uid));
-  const ouvertes = useSuivi(suivreSortiesOuvertes(db));
-  const duJour = useSuivi(suivreSortiesDuJour(db, aujourdhui), aujourdhui);
+  const ouvertes = useSuivi(suivreMesSortiesPreparees(db, technicien));
+  const duJour = useSuivi(suivreMesSortiesDuJour(db, technicien, aujourdhui), aujourdhui);
   const action = useAction();
   const erreur = articles.erreur || demandes.erreur || mesBons.erreur || ouvertes.erreur || duJour.erreur;
   const bons = parBon(demandes.docs).sort((a, b) => (enMs(b.creeLe) ?? Infinity) - (enMs(a.creeLe) ?? Infinity));
   const mail = useMail(mesBons.docs, bons);
 
   // Fiches à confirmer (d'aujourd'hui, ou oubliées les jours d'avant), à venir, et déjà reçues aujourd'hui
-  const miennes = ouvertes.docs.filter((s) => s.technicien === technicien && s.statut === "preparee").sort((a, b) => a.jour.localeCompare(b.jour));
-  const recues = duJour.docs.filter((s) => s.technicien === technicien && ["remise", "rendue"].includes(s.statut));
+  const miennes = ouvertes.docs.slice().sort((a, b) => a.jour.localeCompare(b.jour));
+  const recues = duJour.docs.filter((s) => ["remise", "rendue"].includes(s.statut));
 
   // « C'est enregistré. » s'efface seul : l'écran reste ouvert d'un jour à l'autre, il ne doit pas rester
   // au-dessus de la fiche suivante
@@ -59,7 +59,7 @@ function Espace({ qui, technicien }) {
   }
   return (
     <div className="mat"><Style />
-      <Message message={action.message} />
+      <div className="mat-haut"><Message message={action.message} /></div>
       {miennes.filter((s) => s.jour <= aujourdhui).map((s) => <Recevoir key={s.id} sortie={s} qui={qui} onFini={() => action.dire("C'est enregistré.")} onRefus={action.alerter} />)}
       {recues.map((s) => (
         <Panneau key={s.id} titre="Matériel du jour" droite={estEntamee(s) ? <Badge ton="vert">Reçu, {fmtMoment(s.confirmeLe)}</Badge> : <Badge ton="rouge">Rien reçu, noté {fmtMoment(s.confirmeLe)}</Badge>}>
@@ -81,23 +81,40 @@ function Espace({ qui, technicien }) {
 }
 
 // Le mail au bureau part tout seul dès que le bon signé apparaît dans la liste. Coupé en route (réseau,
-// téléphone verrouillé), il repart à la prochaine ouverture de cet écran.
+// téléphone verrouillé), il repart au retour du réseau ou de l'application, et de plus en plus rarement tant
+// que ça échoue. Un bon annulé, ou que le bureau a déjà traité, n'a plus besoin de mail.
 function useMail(mesBons, bons) {
-  const [etats, setEtats] = useState({});   // numéro du bon → "envoi" ou "echec"
-  const essayes = useRef(new Set());
+  const [etats, setEtats] = useState({});         // numéro du bon → "envoi" ou "echec"
+  const [reveil, setReveil] = useState(0);
+  const essais = useRef(new Map());               // numéro du bon → { nb, le, enCours }
+  const minuteries = useRef(new Set());
+  useEffect(() => {
+    const voir = () => { if (document.visibilityState !== "hidden") setReveil((n) => n + 1); };
+    window.addEventListener("online", voir);
+    document.addEventListener("visibilitychange", voir);
+    return () => { window.removeEventListener("online", voir); document.removeEventListener("visibilitychange", voir); minuteries.current.forEach(clearTimeout); };
+  }, []);
   const envoyer = async (id) => {
+    const essai = essais.current.get(id) || { nb: 0 };
+    if (essai.enCours) return;
+    essais.current.set(id, { nb: essai.nb + 1, le: Date.now(), enCours: true });
     setEtats((e) => ({ ...e, [id]: "envoi" }));
     let fini = "";
-    try { await envoyerMail(id); } catch (e) { console.warn("Matériel :", e); fini = "echec"; }
+    try { await envoyerMail(id); } catch (e) {
+      console.warn("Matériel :", e);
+      fini = "echec";
+      minuteries.current.add(setTimeout(() => setReveil((n) => n + 1), 60000 * 2 ** essai.nb));
+    }
+    essais.current.get(id).enCours = false;
     setEtats((e) => ({ ...e, [id]: fini }));
   };
-  const annule = (id) => bons.find((b) => b.id === id)?.demandes.every((d) => d.statut === "annulee") ?? true;
+  const attendu = (id) => bons.some((b) => b.id === id && b.demandes.some((d) => d.statut === "envoyee"));
   useEffect(() => {
     if (!reglagesMail.script) return;
-    mesBons.filter((b) => !b.mail && !annule(b.id) && enMs(b.creeLe) > Date.now() - 7 * JOUR && !essayes.current.has(b.id))
-      .forEach((b) => { essayes.current.add(b.id); envoyer(b.id); });
-  }, [mesBons, bons.length]);
-  return (id) => (etats[id] ? { etat: etats[id], renvoyer: () => envoyer(id) } : null);
+    mesBons.filter((b) => !b.mail && attendu(b.id) && enMs(b.creeLe) > Date.now() - 7 * JOUR && !(Date.now() - essais.current.get(b.id)?.le < 20000))
+      .forEach((b) => { envoyer(b.id); });
+  }, [mesBons, bons.length, reveil]);
+  return (id) => (etats[id] && attendu(id) ? { etat: etats[id], renvoyer: () => envoyer(id) } : null);
 }
 
 const Ligne = ({ nom, droite }) => (
@@ -111,8 +128,8 @@ function detailDemande(d, intact) {
   const q = fmtQte(d.quantite, d.unite);
   if (d.statut === "refusee") return `${q} : refusé. ${d.refuseeNom || DIRECTION} : ${d.motif}`;
   if (d.statut !== "remise") return intact || d.statut === "annulee" ? q : `${q} : ${etatDemande(d).label.toLowerCase()}`;
-  const manque = arrondi(d.quantite - (d.quantiteRemise ?? d.quantite));
-  return manque > 0 ? `${fmtNombre(d.quantiteRemise)} sur ${q}, reçu le ${fmtMoment(d.remiseLe)}. Refais un bon s'il t'en faut encore.` : `${q}, reçu le ${fmtMoment(d.remiseLe)}`;
+  const { q: recu, unite, manque } = recuDe(d);
+  return manque > 0 ? `${fmtNombre(recu)} sur ${q}, reçu le ${fmtMoment(d.remiseLe)}. Refais un bon s'il t'en faut encore.` : `${fmtQte(recu, unite)}, reçu le ${fmtMoment(d.remiseLe)}`;
 }
 function MonBon({ b, qui, mail }) {
   const action = useAction();
@@ -229,7 +246,11 @@ function Commander({ qui, technicien, articles, aujourdhui, action, onFini }) {
   const changer = (cle, champs) => setLignes(lignes.map((l) => (l.cle === cle ? { ...l, ...champs } : l)));
   const articleDe = (l) => articles.find((a) => a.id === l.article);
   const uniteDe = (l) => articleDe(l)?.unite || "unité";
-  const pas = (l, sens) => changer(l.cle, { quantite: fmtNombre(Math.max(1, (lireQuantite(l.quantite, uniteDe(l), { zero: true }) ?? 0) + sens)) });
+  const pas = (l, sens) => {
+    const q = lireQuantite(l.quantite, uniteDe(l), { zero: true }) ?? 0;
+    if (sens < 0 && q > 0 && q <= 1) return;   // 0,5 litre : « moins » n'en fait pas 1
+    changer(l.cle, { quantite: fmtNombre(Math.max(1, q + sens)) });
+  };
   const ajouter = (id) => {
     if (!id) return;
     action.effacer();

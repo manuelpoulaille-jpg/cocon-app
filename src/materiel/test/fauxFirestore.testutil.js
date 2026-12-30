@@ -68,9 +68,9 @@ const val = (x) => (x?.toMillis ? x.toMillis() : x);
 const OPS = { "==": (x, y) => x === y, "in": (x, y) => y.includes(x), ">=": (x, y) => x >= y, "<=": (x, y) => x <= y, ">": (x, y) => x > y, "<": (x, y) => x < y };
 const photo = (id, d) => ({ id, exists: () => d !== undefined, data: () => (d === undefined ? undefined : { ...d }), metadata: { hasPendingWrites: false, fromCache: false } });
 function executer(q) {
-  // Une requête à plusieurs champs demanderait un index à créer à la main : interdit ici
-  const champs = new Set(q.filtres.filter((f) => f.type !== "limit").map((f) => f.champ));
-  if (champs.size > 1) throw erreur("failed-precondition");
+  // Une requête à plusieurs champs demanderait un index à créer à la main : interdit ici, sauf si tout est « == »
+  const criteres = q.filtres.filter((f) => f.type !== "limit");
+  if (new Set(criteres.map((f) => f.champ)).size > 1 && criteres.some((f) => f.op !== "==")) throw erreur("failed-precondition");
   let l = lireTout(q.coll).filter((d) => !d.id.includes("/"));
   q.filtres.forEach((f) => {
     const lire = (d) => val(f.champ === "__id__" ? d.id : d[f.champ]);

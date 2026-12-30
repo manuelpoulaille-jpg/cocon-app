@@ -31,7 +31,8 @@ service cloud.firestore {
 
     // ══ MATÉRIEL : bons de commande internes, achats, sorties, stock (29/12/2026, revu le 30/12/2026) ══
     // Technicien : signe ses bons, confirme et signe ce qu'il reçoit (le stock baisse à ce moment-là).
-    //   Il ne lit ni les bons de l'autre, ni les achats, ni le journal, et ne touche pas au stock autrement.
+    //   Il ne lit ni les bons et les fiches de l'autre, ni les achats, ni le journal, et ne touche pas au
+    //   stock autrement.
     // Bureau : prépare les sorties, met un article dans les achats, note entrées et retours. N'accepte pas
     //   un achat, ne refuse rien, ne fixe pas les seuils. Une correction de stock laisse une ligne au journal.
     // Admin : tout cela, plus la décision sur les achats, le refus d'un article et les seuils.
@@ -46,6 +47,11 @@ service cloud.firestore {
     }
     // Le technicien connecté est celui de la fiche (« Dimitri » = prénom de son compte)
     function estCeTechnicien(nom) { return estTech() && monPrenom().split(' ')[0] == nom.lower(); }
+    // Son nom écrit comme sur les fiches : comparaison simple, que Firestore sait vérifier pour une liste
+    function monNom() {
+      let p = monPrenom().split(' ')[0];
+      return p == 'dimitri' ? 'Dimitri' : p == 'georges' ? 'Georges' : '';
+    }
     // Nom affiché à côté d'une action : celui du compte connecté, jamais celui d'un autre
     function nomDuCompte(n) {
       return n is string && n.size() <= 80
@@ -200,6 +206,16 @@ service cloud.firestore {
       function numeroSuivant(annee, bid) {
         return getAfter(/databases/$(database)/documents/materielCompteurs/$(annee)).data.dernier == bid;
       }
+      // Taille d'une ligne. Son contenu exact est vérifié avec l'article écrit en même temps.
+      function ligneOk(l, i) {
+        return l.size() <= i || (l[i].size() == 5
+          && (l[i].demande + l[i].article + l[i].nom + l[i].unite).size() <= 200
+          && l[i].quantite > 0 && l[i].quantite <= 10000);
+      }
+      function lignesOk(l) {
+        return ligneOk(l, 0) && ligneOk(l, 1) && ligneOk(l, 2) && ligneOk(l, 3)
+          && ligneOk(l, 4) && ligneOk(l, 5) && ligneOk(l, 6) && ligneOk(l, 7);
+      }
       allow get: if estEquipe() && (resource == null || estGestion() || resource.data.par == request.auth.uid);
       allow list: if estGestion() || (estTech() && resource.data.par == request.auth.uid);
       allow create: if bid.matches('^BC-20[0-9]{2}-([0-9]{3}|[1-9][0-9]{3})$')
@@ -208,7 +224,8 @@ service cloud.firestore {
         && nomDuCompte(nv().nom)
         && dateOk(nv().jour)
         && texteEntre(nv().chantier, 0, 200) && texteEntre(nv().remarque, 0, 200)
-        && nv().lignes is list && nv().lignes.size() >= 1 && nv().lignes.size() <= 8
+        && nv().lignes is list && nv().lignes.size() >= 1 && nv().lignes.size() <= 8 && lignesOk(nv().lignes)
+        && getAfter(/databases/$(database)/documents/materielDemandes/$(nv().lignes[0].demande)).data.bon == bid
         && nv().mail == false
         && nv().par == request.auth.uid && nv().creeLe == request.time
         // Numéro suivant de l'année, et signature jointe
@@ -221,13 +238,14 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Dernier numéro de bon, un document par année. Il avance d'un seul, avec le bon qui le porte.
+    // Dernier numéro de bon, un document par année. Il avance d'un seul, avec le bon qui porte ce numéro.
     match /materielCompteurs/{annee} {
+      function numero(n) { return 'BC-' + annee + '-' + (n < 10 ? '00' : n < 100 ? '0' : '') + string(n); }
       allow get: if estEquipe();
       allow create: if annee.matches('^20[0-9]{2}$')
-        && nv().keys().hasOnly(['n', 'dernier']) && nv().n == 1 && bonNeuf(nv().dernier);
+        && nv().keys().hasOnly(['n', 'dernier']) && nv().n == 1 && nv().dernier == numero(1) && bonNeuf(nv().dernier);
       allow update: if champsModifies().hasOnly(['n', 'dernier'])
-        && nv().n == resource.data.n + 1 && bonNeuf(nv().dernier);
+        && nv().n == resource.data.n + 1 && nv().dernier == numero(nv().n) && bonNeuf(nv().dernier);
       allow delete: if false;
     }
 
@@ -246,13 +264,26 @@ service cloud.firestore {
 
     // Où en est chaque article d'un bon : un document par article
     match /materielDemandes/{did} {
-      // Remise : seulement un article préparé dans une fiche, avec la quantité reçue
+      function fiche(sid) { return getAfter(/databases/$(database)/documents/materielSorties/$(sid)).data; }
+      // Remise : ce que dit la ligne de la fiche où cet article était préparé, ni plus ni moins
       function remiseOk() {
+        let s = fiche(nv().sortie);
+        let l = s.lignes[nv().rangSortie];
         return resource.data.statut == 'prete' && nv().sortie == resource.data.sortie
           && nv().remiseLe == request.time
-          && nv().quantiteRemise is number && nv().quantiteRemise > 0 && nv().quantiteRemise <= 10000;
+          && l.demande == did && l.unite == nv().uniteRemise && s.remis[l.id] == nv().quantiteRemise;
       }
-      function pasRemise() { return !champsModifies().hasAny(['remiseLe', 'quantiteRemise']); }
+      function pasRemise() { return !champsModifies().hasAny(['remiseLe', 'quantiteRemise', 'uniteRemise', 'rangSortie']); }
+      function preparee() {
+        let s = fiche(nv().sortie);
+        return s.statut == 'preparee' && s.technicien == resource.data.technicien;
+      }
+      // Pas reçu : seulement si sa confirmation est commencée ou finie. Au-delà de 5 articles, elle s'écrit en
+      // plusieurs fois et la fiche ne le montre pas encore quand rien n'a été reçu.
+      function confirmee() {
+        let s = fiche(resource.data.sortie);
+        return s.statut != 'preparee' || s.remis.size() > 0 || s.lignes.size() > 5;
+      }
       function refus() {
         return nv().statut == 'refusee' && texteEntre(nv().motif, 3, 200) && texteEntre(nv().refuseeNom, 0, 80);
       }
@@ -275,21 +306,21 @@ service cloud.firestore {
         && ligneDuBon(bonApres(nv().bon));
       // Le technicien : annule tant que rien n'est commencé
       allow update: if estCeTechnicien(resource.data.technicien) && majOk()
-        && resource.data.statut == 'envoyee' && resource.data.achat == '' && nv().statut == 'annulee'
+        && resource.data.statut == 'envoyee' && resource.data.get('achat', '') == '' && nv().statut == 'annulee'
         && champsModifies().hasOnly(['statut', 'majLe', 'majPar']);
       // Le technicien, quand il confirme sa fiche : reçu, ou de nouveau à traiter s'il manquait
       allow update: if estCeTechnicien(resource.data.technicien) && majOk()
         && resource.data.statut == 'prete'
-        && champsModifies().hasOnly(['statut', 'sortie', 'remiseLe', 'quantiteRemise', 'majLe', 'majPar'])
-        && (nv().statut == 'remise' ? remiseOk() : nv().statut == 'envoyee' && nv().sortie == '' && pasRemise());
+        && champsModifies().hasOnly(['statut', 'sortie', 'remiseLe', 'quantiteRemise', 'uniteRemise', 'rangSortie', 'majLe', 'majPar'])
+        && (nv().statut == 'remise' ? remiseOk() : nv().statut == 'envoyee' && nv().sortie == '' && pasRemise() && confirmee());
       // Le bureau et l'admin : dans les achats, dans une fiche, remis, ou de nouveau à traiter
       allow update: if estGestion() && majOk()
-        && champsModifies().hasOnly(['statut', 'achat', 'article', 'sortie', 'remiseLe', 'quantiteRemise', 'majLe', 'majPar'])
-        && texteEntre(nv().achat, 0, 80) && texteEntre(nv().sortie, 0, 80) && texteEntre(nv().article, 0, 80)
+        && champsModifies().hasOnly(['statut', 'achat', 'article', 'sortie', 'remiseLe', 'quantiteRemise', 'uniteRemise', 'rangSortie', 'majLe', 'majPar'])
+        && texteEntre(nv().get('achat', ''), 0, 80) && texteEntre(nv().sortie, 0, 80) && texteEntre(nv().article, 0, 80)
         && (nv().statut == 'remise' ? remiseOk() : pasRemise())
         && (nv().statut == 'achat' ? resource.data.statut == 'envoyee' && nv().sortie == ''
               && getAfter(/databases/$(database)/documents/materielAchats/$(nv().achat)).data.demande == did
-            : nv().statut == 'prete' ? resource.data.statut == 'envoyee' && nv().sortie != ''
+            : nv().statut == 'prete' ? resource.data.statut == 'envoyee' && preparee()
             : nv().statut == 'envoyee' ? resource.data.statut in ['achat', 'prete'] && nv().sortie == ''
             : nv().statut == 'remise');
       // Refus : l'admin seul, avec un motif lu par le technicien
@@ -336,7 +367,10 @@ service cloud.firestore {
               && change(['statut', 'motif', 'decideLe', 'decidePar', 'decideNom']) && texteEntre(nv().motif, 3, 200)
             : de(['a-decider']) ? (nv().statut == 'accepte' ? decisionOk() && change(['statut', 'decideLe', 'decidePar', 'decideNom'])
                 : nv().statut == 'annule' && change(['statut']))
-            : de(['accepte']) && (champsModifies().hasAny(['recu']) ? entree() : cloture()));
+            : de(['accepte']) && (champsModifies().hasAny(['recu']) ? entree()
+                // Finalement inutile (retrouvé en stock, erreur) : l'admin, tant que rien n'est arrivé
+                : nv().statut == 'annule' ? estAdmin() && resource.data.recu == 0 && change(['statut'])
+                : cloture()));
       allow delete: if false;
     }
 
@@ -363,11 +397,11 @@ service cloud.firestore {
           && mouvementOk('sortie')
           && nv().remis.diff(resource.data.remis).affectedKeys().hasOnly([mouvementApres(nv().dernierMouvement).ligne]);
       }
-      // Confirmation, signée par le technicien (sans signature si le bureau confirme à sa place). S'il n'a
-      // rien reçu du tout, la fiche se ferme : il n'y a rien à signer ni à rendre.
+      // Confirmation, signée par le technicien. Si le bureau confirme à sa place, il ne peut pas joindre de
+      // signature. S'il n'a rien reçu du tout, la fiche se ferme : il n'y a rien à signer ni à rendre.
       function confirmation() {
         return nv().statut == (resource.data.remis.size() > 0 ? 'remise' : 'rendue')
-          && (resource.data.remis.size() == 0 || estGestion() || existsAfter(/databases/$(database)/documents/materielSignatures/$(sid)))
+          && existsAfter(/databases/$(database)/documents/materielSignatures/$(sid)) == (resource.data.remis.size() > 0 && !estGestion())
           && change(['statut', 'confirmeLe', 'confirmePar', 'confirmeNom', 'manque'])
           && nv().confirmeLe == request.time && nv().confirmePar == request.auth.uid
           && nomDuCompte(nv().confirmeNom) && texteEntre(nv().manque, 0, 200);
@@ -380,7 +414,8 @@ service cloud.firestore {
           && mouvementOk('retour')
           && nv().retours.diff(resource.data.retours).affectedKeys().hasOnly([mouvementApres(nv().dernierMouvement).ligne]);
       }
-      allow read: if estEquipe();
+      allow get: if estEquipe() && (resource == null || estGestion() || resource.data.technicien == monNom());
+      allow list: if estGestion() || (estTech() && resource.data.technicien == monNom());
       allow create: if estGestion()
         && nv().keys().hasOnly(['technicien', 'jour', 'lignes', 'statut', 'remis', 'retours', 'version', 'creeLe', 'creePar', 'creeNom', 'majLe', 'majPar'])
         && nv().technicien in ['Dimitri', 'Georges']

@@ -12,7 +12,7 @@ export const CATEGORIES = [CONSOMMABLE, EQUIPEMENT];
 export const UNITES = ["unité", "paire", "litre", "kg", "tube", "rouleau", "boîte"];
 const UNITES_DECIMALES = ["litre", "kg"];
 
-// Limites communes aux écrans et aux règles Firestore (firestore-regles-materiel.rules)
+// Limites communes aux écrans et aux règles Firestore (firestore-regles-bon-interne.rules)
 export const NOM_MAX = 80;
 export const TEXTE_MAX = 200;
 export const LIGNES_MAX = 30;
@@ -82,6 +82,12 @@ export const parNom = (a, b) => (a.nom || "").localeCompare(b.nom || "", "fr");
 // Un document par article d'un bon : envoyee → prete (dans une fiche de sortie) → remise.
 // Pas en stock : envoyee → achat → envoyee (arrivé, l'identifiant de l'achat reste) → prete.
 // refusee : par la direction seule. annulee : par le technicien, tant que rien n'est commencé.
+// Reçu : { q, unite, manque }. Un article écrit à la main (« 2 ») peut sortir du stock en litres ou en
+// boîtes : les deux quantités ne se comparent alors pas, et rien n'est annoncé comme manquant.
+export function recuDe(d) {
+  const [q, unite] = [nombre(d.quantiteRemise), d.uniteRemise || d.unite];
+  return { q, unite, manque: unite === d.unite ? Math.max(0, arrondi(d.quantite - q)) : 0 };
+}
 export const DEMANDE_OUVERTE = ["envoyee", "achat", "prete"];
 export function etatDemande(d) {
   switch (d?.statut) {
@@ -177,15 +183,17 @@ export function quantitesPreparees(sorties) {
   return m;
 }
 export const disponible = (a, preparees) => arrondi(nombre(a?.enStock) - (preparees.get(a?.id) || 0));
-// Article → { attente } (achats à décider) et { accepte } (acceptés, reste à recevoir)
+// Article → quantité. attente et accepte : achats pour remplir le stock, à décider ou acceptés. Ceux qui sont
+// faits pour un technicien repartent avec lui et ne remontent pas le stock : ils ne comptent que dans
+// arrivage, tout ce qui est accepté et pas encore là.
 export function quantitesAchats(achats) {
-  const attente = new Map();
-  const accepte = new Map();
+  const [attente, accepte, arrivage] = [new Map(), new Map(), new Map()];
   achats.forEach((x) => {
-    if (x.statut === "a-decider") cumul(attente, x.article, x.quantite);
-    if (x.statut === "accepte") cumul(accepte, x.article, resteAchat(x));
+    if (x.statut === "a-decider" && !x.demande) cumul(attente, x.article, x.quantite);
+    if (x.statut === "accepte" && !x.demande) cumul(accepte, x.article, resteAchat(x));
+    if (x.statut === "accepte") cumul(arrivage, x.article, resteAchat(x));
   });
-  return { attente, accepte };
+  return { attente, accepte, arrivage };
 }
 export const sousSeuil = (a) => a.actif !== false && nombre(a.seuil) > 0 && nombre(a.enStock) < a.seuil;
 export function etatStock(a, { attente, accepte }) {
@@ -195,8 +203,8 @@ export function etatStock(a, { attente, accepte }) {
   if ((attente.get(a.id) || 0) > 0) return { label: "Achat à décider", ton: "marron" };
   return { label: "À acheter", ton: "rouge" };
 }
-export const aAcheter = (articles, quantites) =>
-  articles.filter((a) => etatStock(a, quantites)?.label === "À acheter");
+export const aAcheter = (articles, { attente, accepte }) =>
+  articles.filter((a) => sousSeuil(a) && !attente.get(a.id) && !accepte.get(a.id));
 
 export const TYPES_MOUVEMENT = {
   entree: { label: "Entrée", ton: "vert" },

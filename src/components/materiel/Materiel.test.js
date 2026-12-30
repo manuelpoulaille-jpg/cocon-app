@@ -225,6 +225,46 @@ test("le mail part tout seul, une fois ; s'il échoue, le bon reste et le bureau
   reglagesMail.script = "https://script.exemple/exec";
   await ouvrir("u-g");
   expect(fetch).toHaveBeenCalledTimes(3);
+  await ouvrir("u-e");   // annulé : encore visible au bureau, sans mail à envoyer
+  expect(texte()).toMatch(new RegExp(`Terminés.*BC-${annee}-003.*Annulé`));
+  expect(boutons("Mail pas parti : l'envoyer")).toHaveLength(0);
+});
+
+test("le mail coupé repart sans fermer l'application : au retour du réseau, puis de plus en plus rarement", async () => {
+  jest.useFakeTimers();
+  try {
+    const a = await article("Gants", 5);
+    await commander("u-d", [[a, 1]]);
+    reglagesMail.script = "https://script.exemple/exec";
+    let ok = false;
+    global.fetch = jest.fn(async () => { if (!ok) throw new Error("réseau"); return { json: async () => ({ ok: true }) }; });
+    const signal = async () => { await act(async () => { window.dispatchEvent(new Event("online")); }); await attendre(); };
+    const passer = async (ms) => { await act(async () => { jest.advanceTimersByTime(ms); }); await attendre(); };
+    await ouvrir("u-d");
+    await signal();   // trop tôt après l'échec : pas de rafale
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await passer(30000);
+    await signal();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    ok = true;
+    await passer(130000);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(lireUn("materielBons", BON).mail).toBe(true);
+    await passer(600000);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  } finally { jest.useRealTimers(); }
+});
+
+test("bon déjà traité quand le mail se met en service : rien ne part", async () => {
+  const a = await article("Gants", 5);
+  const [d] = await commander("u-d", [[a, 1]]);
+  await preparer("Dimitri", [ligneDe("l1", a, 1, { demande: d })]);
+  reglagesMail.script = "https://script.exemple/exec";
+  global.fetch = jest.fn(async () => ({ json: async () => ({ ok: true }) }));
+  await ouvrir("u-d");
+  await ouvrir("u-e");
+  expect(fetch).not.toHaveBeenCalled();
+  expect(boutons("Mail pas parti : l'envoyer")).toHaveLength(0);
 });
 
 test("chacun ne voit que ses bons ; un refus se lit avec son motif", async () => {
@@ -260,7 +300,7 @@ test("article écrit à la main : créé en le mettant dans les achats ; refus d
   expect(texte()).toContain("Ajouté aux achats acceptés.");
   expect(lireTout("materielArticles")).toMatchObject([{ nom: "Lampe frontale" }]);
   await cliquer("Vue d'ensemble");
-  await cliquer("ne plus acheter");
+  await cliquer("refuser");
   await remplir(champ("Pourquoi (lu par Georges)"), "Il y en a une au dépôt");
   await cliquer("Refuser");
   expect(lireTout("materielDemandes")[0]).toMatchObject({ statut: "refusee", motif: "Il y en a une au dépôt" });
@@ -282,7 +322,7 @@ test("sous le seuil : ajouté aux achats par Emilie, à décider ; entrée parti
   await cliquer("Enregistrer l'entrée");
   expect([stock(a), lireTout("materielAchats")[0].statut]).toEqual([9, "accepte"]);
   expect(texte()).toContain("3 déjà là, reste 1");
-  expect(boutons("ne plus acheter")).toHaveLength(0);
+  expect(boutons("refuser")).toHaveLength(0);
   await cliquer("Noter l'entrée");
   await remplir(champ("Arrivé aujourd'hui"), "0");
   await cliquer("Enregistrer l'entrée");
@@ -478,7 +518,7 @@ test("bons : article retiré à rechoisir, stock libre expliqué, quantité bais
   await cliquer("ou préparer quand même", 1);
   expect(texte()).toContain("Masques (4 disponibles sur 24)");
   await cliquer("Préparer");
-  expect(texte()).toContain("Stock libre : 4.");
+  expect(texte()).toContain("Masques, stock libre : 4.");
   await remplir(champ("Quantité"), "4");
   expect(texte()).toContain("Georges devra refaire un bon pour le reste");
   await cliquer("Préparer");
@@ -594,4 +634,91 @@ test("Emilie note la remise à la place de Dimitri, dont le téléphone montre e
   expect(boutons("Je signe ce que j'ai reçu")).toHaveLength(0);
   expect(texte()).toContain("confirmée par quelqu'un d'autre");
   expect([stock(a), stock(b)]).toEqual([6, 7]);
+});
+
+test("achat pour un technicien : le seuil reste à remplir ; achat de stock refusé : le motif se lit", async () => {
+  const a = await article("Combinaisons", 6, { seuil: 10 });
+  const [d] = await commander("u-g", [[a, 20]]);
+  await ouvrir("u-e");
+  await cliquer("Mettre dans « À acheter »");
+  await cliquer("Mettre dans « À acheter »", 1);
+  await cliquer("À acheter (1)");
+  expect(boutons("Ajouter aux achats")).toHaveLength(1);
+  await cliquer("Ajouter aux achats");
+  await cliquer("Ajouter aux achats", 1);
+  expect(lireTout("materielAchats").map((x) => x.demande).sort()).toEqual(["", d].sort());
+  await ouvrir("u-m");
+  await cliquer("Refuser", 1);   // celui du stock, sans jour, vient après
+  await remplir(champ("Pourquoi (lu par Emilie)"), "On attend février");
+  await cliquer("Refuser", 2);
+  await cliquer("D'accord pour l'achat");
+  expect(texte()).toContain("Achats acceptés, en attente de livraison");
+  await ouvrir("u-e");
+  await cliquer(/^À acheter/);
+  expect(texte()).toMatch(/Refusé par Manuel le .* : On attend février/);
+  // Accepté par erreur : la direction le retire, le bon redevient à traiter
+  await ouvrir("u-m");
+  await cliquer("remettre à traiter");
+  expect(lireUn("materielDemandes", d)).toMatchObject({ statut: "envoyee", achat: "" });
+});
+
+test("article écrit à la main, compté autrement au stock : la quantité est à choisir, rien ne « manque »", async () => {
+  const a = await article("Javel", 10, { unite: "litre" });
+  await article("Bâche", 1);
+  await commander("u-d", [["", 2, "Javel"], ["", 1, "Vieux seau"]]);
+  const seau = await article("Vieux seau", 0);
+  faux.uid = "u-m";
+  await modifierArticle(db, lire("materielArticles", seau), { actif: false });
+  await ouvrir("u-e");
+  await cliquer("ou préparer quand même");
+  await remplir(champ("Article du stock"), a);
+  expect(champ("Quantité").value).toBe("");
+  await cliquer("Préparer");
+  expect(texte()).toContain("Écris la quantité (litre).");
+  await remplir(champ("Quantité"), "1,5");
+  expect(texte()).not.toContain("devra refaire un bon");
+  await cliquer("Préparer");
+  await cliquer("Mettre dans « À acheter »");
+  await remplir(champ("Article du stock"), "libre");
+  await cliquer("Mettre dans « À acheter »", 1);
+  expect(texte()).toContain("« Vieux seau » n'est plus utilisé");
+  await ouvrir("u-d");
+  await signer();
+  await cliquer("J'ai tout reçu, je signe");
+  expect(stock(a)).toBe(8.5);
+  expect(texte()).toMatch(/Javel, 1,5 litres?, reçu le/);
+  expect(texte()).not.toContain("sur 2");
+});
+
+test("deux appuis rapprochés pendant que la liste a du retard : une seule fiche, jamais deux fois le même stock", async () => {
+  const [a, b] = [await article("Gants", 5), await article("Masques", 5)];
+  await commander("u-d", [[a, 3], [b, 1]]);
+  await commander("u-d", [[a, 3]]);
+  await ouvrir("u-e");
+  faux.retenir = true;
+  await cliquer("Préparer", 0);
+  await cliquer("Préparer", 1);
+  await cliquer("Préparer", 2);
+  expect(texte()).toContain("Gants, stock libre : 2.");
+  await act(async () => livrer());
+  await attendre();
+  expect(lireTout("materielSorties").map((s) => s.lignes.length)).toEqual([2]);
+});
+
+test("quantité : « moins » ne remonte jamais ; la paume ne trace rien dans la signature", async () => {
+  const a = await article("Insecticide", 5, { unite: "litre" });
+  await ouvrir("u-d");
+  await cliquer("+ Commander");
+  await ajouterArticle(a);
+  await remplir('input[inputmode="decimal"]', "0,5");
+  await cliquer("−");
+  expect(zone.querySelector('input[inputmode="decimal"]').value).toBe("0,5");
+  await cliquer("+");
+  await cliquer("Continuer");
+  const c = zone.querySelector("canvas");
+  const geste = (type, x, doigt) => { const e = new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10 }); Object.defineProperty(e, "pointerId", { value: doigt }); c.dispatchEvent(e); };
+  await act(async () => { geste("pointerdown", 10, 1); geste("pointerdown", 300, 2); geste("pointermove", 400, 2); geste("pointerup", 400, 2); geste("pointermove", 12, 1); geste("pointerup", 12, 1); });
+  await cliquer("Signer et envoyer");
+  expect(texte()).toContain("Signe dans le cadre");
+  expect(lireTout("materielBons")).toHaveLength(0);
 });

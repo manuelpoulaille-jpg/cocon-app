@@ -1,7 +1,7 @@
 import {
   CONSOMMABLE, EQUIPEMENT, LISTE_DEPART, aAcheter, accord, arrondi, bonIntact, chantierDuJour, chantiersDe, disponible, equipementsDehors, etatBon, etatDemande,
   etatStock, fmtQte, idLigne, libelleChantier, libelleMouvement, lireQuantite, manquantsDepart, numero, parBon, quantitesAchats,
-  quantitesPreparees, resteAchat, resteDehors, retoursEnRetard, sortieSoldee,
+  quantitesPreparees, recuDe, resteAchat, resteDehors, retoursEnRetard, sortieSoldee,
 } from "./logique";
 
 test("quantités tapées au clavier", () => {
@@ -48,6 +48,11 @@ test("stock : réservé, achats, sous le seuil", () => {
   expect(etat([], { ...a, seuil: 0 })).toBeUndefined();
   expect(etat([], { ...a, seuil: 0, enStock: -1 })).toBe("Stock à vérifier");
   expect(aAcheter([a, { ...a, id: "b", actif: false }], quantitesAchats([]))).toHaveLength(1);
+  // Acheté pour un technicien : il repart avec, le stock reste bas
+  const pourLui = quantitesAchats([{ ...achat("accepte"), demande: "d" }]);
+  expect([etatStock(a, pourLui).label, aAcheter([a], pourLui).length, pourLui.arrivage.get("a")]).toEqual(["À acheter", 1, 10]);
+  // Stock négatif : à vérifier, et à acheter quand même
+  expect(aAcheter([{ ...a, enStock: -1 }], quantitesAchats([]))).toHaveLength(1);
 });
 
 test("retours : consommé, pas rendu, ligne jamais reçue", () => {
@@ -87,4 +92,9 @@ test("journal lisible", () => {
   expect(libelleMouvement({ type: "correction", delta: -1, deltaAbime: 0, unite: "boîte" })).toBe("1 boîte en moins");
   expect(libelleMouvement({ type: "retour", delta: 0, deltaAbime: 1, perdu: 0, unite: "unité" })).toBe("1 abîmé");
   expect(libelleMouvement({ type: "retour", delta: 0, deltaAbime: 0, perdu: 0, unite: "unité" })).toMatch(/consommé/);
+});
+
+test("reçu : en partie, ou compté dans une autre unité que celle du bon", () => {
+  expect(recuDe({ quantite: 5, unite: "unité", quantiteRemise: 2, uniteRemise: "unité" })).toEqual({ q: 2, unite: "unité", manque: 3 });
+  expect(recuDe({ quantite: 2, unite: "unité", quantiteRemise: 1.5, uniteRemise: "litre" })).toEqual({ q: 1.5, unite: "litre", manque: 0 });
 });
