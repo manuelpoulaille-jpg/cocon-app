@@ -58,7 +58,7 @@ export default function Achats({ ctx }) {
                 <td>{fmtQte(x.quantite, x.unite)}{nombre(x.recu) > 0 && <span className="mat-note">{fmtNombre(x.recu)} déjà là, reste {fmtNombre(resteAchat(x))}</span>}</td>
                 <td>{x.bon}</td><td>par {x.decideNom || DIRECTION}, le {fmtJour(jourMq(x.decideLe))}</td>
                 <td><Bouton onClick={() => ouvrir("entree", x)}>Noter l'entrée</Bouton>
-                  {admin && !nombre(x.recu) && <div style={{ display: "flex", gap: 14 }}>{lienRetirer(x)}<Lien onClick={() => ouvrir("refus", x)}>refuser</Lien></div>}</td>
+                  {admin && !nombre(x.recu) && <div>{lienRetirer(x)}<Lien onClick={() => ouvrir("refus", x)}>refuser</Lien></div>}</td>
               </tr>
             ))}
           </Table>

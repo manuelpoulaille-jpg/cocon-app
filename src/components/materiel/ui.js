@@ -30,6 +30,7 @@ const CSS = `
 .mat-btn.large{width:100%;padding:13px;font-size:14px;border-radius:10px}
 .mat-btn:disabled{opacity:.55;cursor:default}
 .mat-lien{background:none;border:none;color:#1f7a6e;font-size:11px;text-decoration:underline;cursor:pointer;padding:4px 0}
+.mat-lien+.mat-lien{margin-left:12px}
 .mat-badge{display:inline-block;font-size:11px;font-weight:500;padding:3px 9px;border-radius:20px;white-space:nowrap}
 .mat-champ{display:block;margin-bottom:12px}
 .mat-champ>span{display:block;font-size:12px;color:#666;font-weight:500;margin-bottom:4px}
