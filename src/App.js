@@ -5,6 +5,8 @@ import { doc, getDoc } from "firebase/firestore";
 import AdminDashboard from "./components/AdminDashboard";
 import BureauDashboard from "./components/BureauDashboard";
 import TechDashboard from "./components/TechDashboard";
+import MaterielTech from "./components/materiel/MaterielTech";
+import { Garde } from "./components/materiel/ui";
 import PropositionRdv from "./components/PropositionRdv";
 import { confirmerDeconnexion } from "./pointage/file";
 import "./App.css";
@@ -21,6 +23,7 @@ export default function App() {
   const [sendingReset, setSendingReset] = useState(false);
   const [loggingIn, setLoggingIn] = useState(false);
   const [tab, setTab]             = useState("interventions");
+  const [materielVu, setMaterielVu] = useState(false);   // onglet Matériel déjà ouvert une fois
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
   useEffect(() => {
@@ -138,7 +141,7 @@ export default function App() {
   // ── ADMIN : plein écran, pas de header ────────────────────────────────────
 
   if (role === "admin") {
-    return <AdminDashboard user={user} onLogout={deconnexion} />;
+    return <AdminDashboard user={user} profil={profil} onLogout={deconnexion} />;
   }
 
   // ── BUREAU : demandes de devis + planning en consultation, sans montants ──
@@ -188,12 +191,20 @@ export default function App() {
 
       {/* ── Contenu principal ── */}
       <main style={{flex:1,overflowY:"auto"}}>
-        <TechDashboard
-          user={user}
-          tab={tab}
-          refreshTrigger={refreshTrigger}
-          profil={profil}
-        />
+        {/* Les deux restent en place, l'un sous l'autre : ni bon ouvert ni demande en cours de saisie perdus */}
+        <div style={{display:tab==="materiel"?"none":"block"}}>
+          <TechDashboard
+            user={user}
+            tab={tab}
+            refreshTrigger={refreshTrigger}
+            profil={profil}
+          />
+        </div>
+        {materielVu && (
+          <div style={{display:tab==="materiel"?"block":"none"}}>
+            <Garde><MaterielTech user={user} profil={profil} /></Garde>
+          </div>
+        )}
       </main>
 
       {/* ── Navigation bas ── */}
@@ -204,12 +215,13 @@ export default function App() {
         {[
           { key:"interventions", label:"Interventions", icon:"📋" },
           { key:"planning",      label:"Planning",      icon:"📅" },
+          { key:"materiel",      label:"Matériel",      icon:"🧰" },
         ].map(({ key, label, icon }) => {
           const active = tab === key;
           return (
             <button
               key={key}
-              onClick={() => setTab(key)}
+              onClick={() => { setTab(key); if (key === "materiel") setMaterielVu(true); }}
               style={{
                 flex:1, display:"flex", flexDirection:"column", alignItems:"center",
                 padding:"10px 8px 8px", gap:3, cursor:"pointer",
