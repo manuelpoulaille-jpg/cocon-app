@@ -6,7 +6,7 @@ import {
   Refus, annulerBon, confirmerSortie, envoyerBon, suivreArticles, suivreMesBons, suivreMesDemandes, suivreMesSortiesDuJour, suivreMesSortiesPreparees,
 } from "../../materiel/donnees";
 import {
-  BON_LIGNES_MAX, BUREAU, DIRECTION, NOM_MAX, TECHNICIENS, TEXTE_MAX, bonIntact, chantiersDe, estEntamee, etatBon, etatDemande, fmtMoment,
+  BON_LIGNES_MAX, BUREAU, DEMANDE_OUVERTE, DIRECTION, NOM_MAX, TECHNICIENS, TEXTE_MAX, bonIntact, chantiersDe, estEntamee, etatBon, etatDemande, fmtMoment,
   fmtQte, fmtNombre, libelleChantier, lireQuantite, norm, parBon, prenomDe, recuDe, remisDe,
 } from "../../materiel/logique";
 import { Badge, Bouton, Champ, Chargement, ChoixArticle, Lien, Message, Panne, Panneau, Signature, Style, useAction, useAujourdhui, useSuivi } from "./ui";
@@ -40,13 +40,13 @@ function Espace({ qui, technicien }) {
   const miennes = ouvertes.docs.slice().sort((a, b) => a.jour.localeCompare(b.jour));
   const recues = duJour.docs.filter((s) => ["remise", "rendue"].includes(s.statut));
 
-  // « C'est enregistré. » s'efface seul : l'écran reste ouvert d'un jour à l'autre, il ne doit pas rester
-  // au-dessus de la fiche suivante
+  // Un message s'efface seul : l'écran reste ouvert d'un jour à l'autre, il ne doit pas rester au-dessus de
+  // la fiche suivante. Une erreur reste plus longtemps, et jusqu'à la correction pendant la saisie d'un bon.
   useEffect(() => {
-    if (!action.message || action.message.erreur) return undefined;
-    const minuterie = setTimeout(action.effacer, 8000);
+    if (!action.message || (action.message.erreur && formulaire)) return undefined;
+    const minuterie = setTimeout(action.effacer, action.message.erreur ? 30000 : 8000);
     return () => clearTimeout(minuterie);
-  }, [action.message]);
+  }, [action.message, formulaire]);
 
   if (erreur) return <Panne erreur={erreur} />;
   if (formulaire) {
@@ -74,7 +74,7 @@ function Espace({ qui, technicien }) {
       ))}
       <Panneau titre="Mes bons" corps={false} droite={<Bouton disabled={!articles.pret} onClick={() => { action.effacer(); setFormulaire(true); }}>+ Commander</Bouton>}>
         {!demandes.pret ? <Chargement /> : !bons.length && <div className="mat-vide">Aucun bon pour le moment.</div>}
-        {bons.slice(0, 20).map((b) => <MonBon key={b.id} b={b} qui={qui} mail={mail(b.id)} />)}
+        {bons.filter((b, i) => i < 20 || b.demandes.some((d) => DEMANDE_OUVERTE.includes(d.statut))).map((b) => <MonBon key={b.id} b={b} qui={qui} mail={mail(b.id)} />)}
       </Panneau>
     </div>
   );
@@ -166,7 +166,8 @@ function Recevoir({ sortie, qui, onFini, onRefus }) {
   const reprise = estEntamee(sortie) && !commence;
   const saisie = detail || reprise;
   const aFaire = sortie.lignes.filter((l) => !remisDe(sortie, l));
-  const valeur = (l) => quantites[l.id] ?? (reprise ? "" : fmtNombre(l.quantite));
+  const cle = (l) => `${l.id} ${l.article}`;   // le bureau peut remplacer un article par un autre sur la même ligne
+  const valeur = (l) => quantites[cle(l)] ?? (reprise ? "" : fmtNombre(l.quantite));
   const tout = () => Object.fromEntries(aFaire.map((l) => [l.id, l.quantite]));
   const confirmer = async (recus, texte) => {
     const recu = estEntamee(sortie) || Object.values(recus).some((q) => q > 0);
@@ -196,7 +197,7 @@ function Recevoir({ sortie, qui, onFini, onRefus }) {
         <Ligne key={l.id} nom={l.nom} droite={saisie && !remisDe(sortie, l)
           ? <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <input className="court" inputMode="decimal" aria-label={`Reçu : ${l.nom}`} value={valeur(l)}
-                onChange={(e) => setQuantites({ ...quantites, [l.id]: e.target.value })} /> sur {fmtQte(l.quantite, l.unite)}
+                onChange={(e) => setQuantites({ ...quantites, [cle(l)]: e.target.value })} /> sur {fmtQte(l.quantite, l.unite)}
             </span>
           : `${fmtQte(remisDe(sortie, l) || l.quantite, l.unite)}${remisDe(sortie, l) ? ", noté" : ""}`} />
       ))}

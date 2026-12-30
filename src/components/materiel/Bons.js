@@ -14,12 +14,14 @@ import { envoyerMail, reglagesMail, telechargerBon } from "./bonEnvoi";
 export default function Bons({ ctx }) {
   const { demandes, articles, preparees, sorties, achats, admin, action, qui, aujourdhui, sansMail } = ctx;
   const [fenetre, setFenetre] = useState(null);   // { type: "sortie" | "achat" | "refus", d }
+  const [tous, setTous] = useState(false);
   const parDate = (a, b) => a.jour.localeCompare(b.jour) || (enMs(a.creeLe) || 0) - (enMs(b.creeLe) || 0);
   const bons = parBon(demandes).sort(parDate);
+  const fini = (b) => Math.max(...b.demandes.map((d) => enMs(d.majLe) || 0));
   const un = (b, ...statuts) => b.demandes.some((d) => statuts.includes(d.statut));
   const aTraiter = bons.filter((b) => un(b, "envoyee"));
   const enCours = bons.filter((b) => !un(b, "envoyee") && un(b, "achat", "prete"));
-  const finis = bons.filter((b) => !un(b, "envoyee", "achat", "prete")).sort((a, b) => parDate(b, a)).slice(0, 15);
+  const finis = bons.filter((b) => !un(b, "envoyee", "achat", "prete")).sort((a, b) => fini(b) - fini(a));
   const ouvrir = (type, d) => { action.effacer(); setFenetre({ type, d }); };
   const pdf = (b) => action.faire(() => telechargerBon(b.id));
   const liens = (b) => (
@@ -82,7 +84,7 @@ export default function Bons({ ctx }) {
           </Table>
         </Panneau>
       ))}
-      {[["En cours", enCours], ["Terminés", finis]].filter(([, l]) => l.length).map(([titre, l]) => (
+      {[["En cours", enCours], ["Terminés", tous ? finis : finis.slice(0, 15)]].filter(([, l]) => l.length).map(([titre, l]) => (
         <Panneau key={titre} titre={titre} corps={false}>
           {l.map((b) => (
             <div key={b.id} style={{ padding: "11px 14px", borderBottom: "0.5px solid #f0ede8" }}>
@@ -92,6 +94,7 @@ export default function Bons({ ctx }) {
           ))}
         </Panneau>
       ))}
+      {!tous && finis.length > 15 && <div className="mat-vide"><Lien onClick={() => setTous(true)}>Voir les {finis.length - 15} autres bons terminés</Lien></div>}
       {fenetre && fenetre.type !== "refus" && <Traiter key={fenetre.d.id + fenetre.type} {...fenetre} ctx={ctx} onFermer={() => setFenetre(null)} />}
       {fenetre?.type === "refus" && (
         <Refuser titre={`Refuser : ${fenetre.d.nom}`} lecteur={fenetre.d.technicien} onFermer={() => setFenetre(null)} refuser={(motif) => refuserDemande(db, qui, fenetre.d, motif)} />
@@ -103,6 +106,8 @@ export default function Bons({ ctx }) {
 // Dans la fiche de sortie du technicien pour ce jour-là, ou une nouvelle
 async function ajouterALaSortie({ qui }, d, a, quantite, jour) {
   const { articles, sorties } = await lireStock(db);
+  const deja = sorties.find((s) => s.statut === "preparee" && s.lignes.some((l) => l.demande === d.id));
+  if (deja) throw new Refus(`${d.nom} est déjà dans la sortie de ${deja.technicien} du ${fmtJour(deja.jour)} : rien n'a été ajouté.`);
   const dispo = disponible(articles.find((x) => x.id === a.id) || a, quantitesPreparees(sorties));
   if (quantite > dispo) throw new Refus(`${a.nom}, stock libre : ${fmtQte(Math.max(0, dispo), a.unite)}. Baisse la quantité, ou mets l'article dans « À acheter ».`);
   const f = sorties.find((s) => s.statut === "preparee" && s.technicien === d.technicien && s.jour === jour && !estEntamee(s) && s.lignes.length < LIGNES_MAX);

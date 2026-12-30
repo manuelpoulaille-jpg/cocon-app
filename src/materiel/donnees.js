@@ -132,6 +132,8 @@ function reprendreEssai(essai, contenu, identifiants) {
   if (essai.cle !== cle) Object.assign(essai, { cle, refs: identifiants() });
   return essai.refs;
 }
+// Vrai si ce même contenu, dont la réponse s'était perdue, figure déjà dans la liste relue
+export const essaiPasse = (essai, contenu, docs) => essai.cle === JSON.stringify(contenu) && docs.some((d) => d.id === essai.refs[0].id);
 // Crée un document par élément de la liste, sans doublon si la transaction est rejouée. Rend les identifiants.
 async function creerListe(db, coll, liste, contenu, essai = {}) {
   const refs = reprendreEssai(essai, liste, () => liste.map(() => nouveau(db, coll)));
@@ -354,12 +356,12 @@ export const retirerAchat = (db, qui, achat) => transaction(db, async (tx, rejou
 export const noterEntree = (db, qui, achat, quantite, fini = false) => transaction(db, async (tx) => {
   const c = await lireTx(tx, refAchat(db, achat.id));
   const recu = arrondi(nombre(achat.recu) + quantite);
-  if (c.version === achat.version + 1 && c.majPar === qui.uid && c.recu === recu) return;
+  const complet = fini || recu >= c.quantite;
+  if (c.version === achat.version + 1 && c.majPar === qui.uid && c.recu === recu && c.statut === (complet ? "recu" : "accepte")) return;
   if (c.version !== achat.version || c.statut !== "accepte") throw new Refus(CHANGE_FENETRE);
   const a = await lireTx(tx, doc(db, ARTICLES, c.article));
   if (a.unite !== c.unite) throw new Refus(`${c.nom} se compte maintenant en « ${a.unite} ». Cet achat est à refuser, puis à refaire.`);
   const d = await demandeDe(db, tx, c);
-  const complet = fini || recu >= c.quantite;
   const m = quantite > 0 ? bouger(db, tx, qui, a, { type: "entree", delta: quantite, achat: c.id }) : null;
   tx.update(refAchat(db, c.id), { ...(m ? { recu, dernierMouvement: m } : {}), ...(complet ? { statut: "recu", recuLe: serverTimestamp() } : {}), ...suite(c, qui) });
   if (d && (complet || (c.unite === d.unite && recu >= d.quantite))) tx.update(doc(db, DEMANDES, d.id), { statut: "envoyee", ...maj(qui) });
@@ -425,6 +427,7 @@ export async function confirmerSortie(db, qui, sortie, recus, manque = "", signa
   // lignes (le bureau a pu en ajouter une), et rien de noté autrement que ce qui est déclaré maintenant (un
   // premier appui, dont la réponse s'est perdue, a pu compter 5 au lieu de 3).
   const terminee = (s) => {
+    if (s.statut === "annulee") throw new Refus("Cette fiche vient d'être annulée : rien n'est sorti du stock. Appelle le bureau avant de prendre le matériel.");
     if (s.statut !== "preparee" && s.confirmePar !== qui.uid) throw new Refus("Cette fiche vient d'être confirmée par quelqu'un d'autre. Vérifie-la, et appelle le bureau s'il manque quelque chose.");
     const cle = (x) => JSON.stringify(x.lignes.map((l) => [l.id, l.article, l.quantite, l.demande || ""]));
     if (cle(s) !== cle(sortie) || (s.statut === "preparee" && !estEntamee(s) && s.version !== sortie.version)) throw new Refus(CHANGE);
@@ -436,6 +439,10 @@ export async function confirmerSortie(db, qui, sortie, recus, manque = "", signa
     await transaction(db, async (tx) => {
       const s = await lireTx(tx, ref);
       if (terminee(s) || remisDe(s, l)) return;   // déjà passée (confirmation reprise après une coupure)
+      // Notée « pas reçue » par un premier appui coupé en route : la demande est repartie au bureau, qui la
+      // préparerait une deuxième fois
+      const d = l.demande ? await lireTx(tx, doc(db, DEMANDES, l.demande)) : null;
+      if (d && (d.statut !== "prete" || d.sortie !== s.id)) throw new Refus(`${l.nom} : déjà noté comme pas reçu, et de nouveau à préparer. Mets 0 pour cet article, puis finis.`);
       const rang = s.lignes.findIndex((x) => x.id === l.id);
       const q = Math.min(recus[l.id], l.quantite);
       const a = await lireTx(tx, doc(db, ARTICLES, l.article));

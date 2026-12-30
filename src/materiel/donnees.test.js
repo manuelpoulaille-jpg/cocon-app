@@ -433,6 +433,48 @@ test("premier appui passé sans réponse, puis quantité changée : dit, au lieu
   expect([stock(a), stock(b), lireUn("materielSorties", s).statut]).toEqual([5, 8, "remise"]);
 });
 
+test("« pas reçu » coupé en route, puis reçu quand même : jamais compté sans prévenir, l'article se prépare de nouveau", async () => {
+  const a = await article("Gants", 40);
+  const { ids } = await signer(DIMITRI, Array.from({ length: 7 }, () => voulu(a, 1)));
+  const lignes = ids.map((d, i) => ligne(`l${i + 1}`, a, 1, { demande: d }));
+  const s = await sortie("Dimitri", lignes.slice(0, 5));
+  await enregistrerSortie(db, EMILIE, lire("materielSorties", s), { technicien: "Dimitri", jour: J, lignes });
+  const recus = (plus) => ({ ...Object.fromEntries(lignes.map((l) => [l.id, 1])), ...plus });
+  comme(DIMITRI);
+  enPanneApres(7);   // les 6 lignes reçues et le premier lot d'articles passent
+  await expect(confirmerSortie(db, DIMITRI, lire("materielSorties", s), recus({ l1: 0 }), "", SIGNATURE)).rejects.toMatchObject({ code: "unavailable" });
+  faux.coupure = null;
+  expect(statut(ids[0])).toBe("envoyee");
+  for (const qui of [DIMITRI, EMILIE]) { comme(qui); await expect(confirmerSortie(db, qui, lire("materielSorties", s), { l1: 1 }, "", qui === DIMITRI ? SIGNATURE : "")).rejects.toThrow("Mets 0 pour cet article"); }
+  comme(DIMITRI);
+  await confirmerSortie(db, DIMITRI, lire("materielSorties", s), { l1: 0 }, "", SIGNATURE);
+  expect([stock(a), lireUn("materielSorties", s).statut, ids.map(statut)]).toEqual([34, "remise", ["envoyee", ...Array(6).fill("remise")]]);
+});
+
+test("fiche annulée pendant que le téléphone la montre encore : c'est dit, et rien ne sort", async () => {
+  const a = await article("Gants", 10);
+  const s = await sortie("Georges", [ligne("l1", a, 2)]);
+  const vue = lire("materielSorties", s);
+  await annulerSortie(db, EMILIE, vue);
+  comme(GEORGES);
+  await expect(confirmerSortie(db, GEORGES, vue, { l1: 2 }, "", SIGNATURE)).rejects.toThrow("vient d'être annulée");
+  expect(stock(a)).toBe(10);
+});
+
+test("entrée passée sans réponse, puis case « n'arrivera pas » changée : dit, au lieu d'être ignoré", async () => {
+  const a = await article("Insecticide", 0, { unite: "litre" });
+  for (const premier of [false, true]) {
+    comme(MANUEL);
+    const vu = lire("materielAchats", await mettreAuxAchats(db, MANUEL, { article: lire("materielArticles", a), quantite: 5 }, { admin: true }));
+    faux.perdre = 1;
+    await expect(noterEntree(db, MANUEL, vu, 3, premier)).rejects.toMatchObject({ code: "unavailable" });
+    await noterEntree(db, MANUEL, vu, 3, premier);   // même saisie : reconnue
+    await expect(noterEntree(db, MANUEL, vu, 3, !premier)).rejects.toThrow("Ferme cette fenêtre");
+    if (!premier) await noterEntree(db, MANUEL, lire("materielAchats", vu.id), 0, true);
+  }
+  expect(stock(a)).toBe(6);
+});
+
 test("équipement : pas rendu, abîmé, perdu ; jamais plus que ce qui est sorti", async () => {
   const a = await article("Rallonge", 5, { categorie: EQUIPEMENT });
   comme(EMILIE);

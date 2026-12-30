@@ -4,7 +4,7 @@ import MaterielEspace from "./MaterielEspace";
 import MaterielTech from "./MaterielTech";
 import { reglagesMail } from "./bonEnvoi";
 import {
-  confirmerSortie, corrigerStock, creerArticle, enregistrerSortie, envoyerBon, mettreAuxAchats, modifierArticle, noterEntree, refuserAchat, reglages,
+  confirmerSortie, corrigerStock, creerArticle, enregistrerSortie, envoyerBon, mettreAuxAchats, modifierArticle, noterEntree, refuserAchat, refuserDemande, reglages,
 } from "../../materiel/donnees";
 import { CONSOMMABLE, EQUIPEMENT } from "../../materiel/logique";
 import { ajouterJours, jourMq } from "../../pointage/tempsMq";
@@ -539,7 +539,7 @@ test("deux écrans traitent le même article : compté une fois, et l'autre le d
   await cliquer("changer la quantité ou le jour");
   await ailleurs("u-m", () => { const f = lire("materielSorties", s); return enregistrerSortie(db, M, f, { ...f, lignes: [...f.lignes, ligneDe("l2", b, 5, { demande: dm })] }); });
   await cliquer("Préparer");
-  expect(zone.querySelector(".mat-fenetre").textContent).toContain("y est déjà");
+  expect(zone.querySelector(".mat-fenetre").textContent).toContain("Masques est déjà dans la sortie de Dimitri");
   expect(lireUn("materielSorties", s).lignes).toHaveLength(2);
 });
 
@@ -721,4 +721,87 @@ test("quantité : « moins » ne remonte jamais ; la paume ne trace rien dans la
   await cliquer("Signer et envoyer");
   expect(texte()).toContain("Signe dans le cadre");
   expect(lireTout("materielBons")).toHaveLength(0);
+});
+
+test("sortie enregistrée, réponse perdue : le deuxième appui la reconnaît au lieu d'accuser le stock", async () => {
+  const a = await article("Gants", 5);
+  await ouvrir("u-e");
+  await cliquer("Sorties et retours");
+  await cliquer("+ Nouvelle sortie");
+  await remplir(champ("Technicien"), "Georges");
+  await ajouterArticle(a);
+  await remplir('[aria-label="Quantité Gants"]', "5");
+  faux.perdre = 1;
+  await cliquer("Enregistrer la sortie");
+  expect(texte()).toContain("Pas de réseau");
+  await cliquer("Enregistrer la sortie");
+  expect(texte()).toContain("Sortie préparée.");
+  expect(lireTout("materielSorties")).toHaveLength(1);
+  // Depuis un bon
+  await fermer();
+  const b = await article("Masques", 5);
+  await commander("u-d", [[b, 5]]);
+  await ouvrir("u-e");
+  await cliquer("changer la quantité ou le jour");
+  faux.perdre = 1;
+  await cliquer("Préparer");
+  await cliquer("Préparer");
+  expect(texte()).not.toContain("stock libre");
+  expect(lireTout("materielSorties")).toHaveLength(2);
+});
+
+test("inventaire pendant qu'une fiche attend sa signature : l'écran dit de compter ce qui est mis de côté", async () => {
+  const a = await article("Masques", 24);
+  await preparer("Dimitri", [ligneDe("l1", a, 5)]);
+  await ouvrir("u-e");
+  await cliquer("Stock");
+  expect(texte()).toContain("dont 5 déjà préparés");
+  await cliquer("Corriger");
+  expect(zone.querySelector(".mat-fenetre").textContent).toContain("5 dans une sortie préparée, pas encore signée : à compter aussi.");
+});
+
+test("article remplacé par le bureau pendant la saisie : le 0 de l'ancien ne passe pas au nouveau", async () => {
+  const [a, b, c] = [await article("Gants", 9), await article("Masques", 9), await article("Raticide", 9)];
+  const s = await preparer("Dimitri", [ligneDe("l1", a, 1), ligneDe("l2", b, 1)]);
+  await ouvrir("u-d");
+  await cliquer("Il manque quelque chose");
+  await remplir('[aria-label="Reçu : Masques"]', "0");
+  await ailleurs("u-e", () => enregistrerSortie(db, E, lire("materielSorties", s), { technicien: "Dimitri", jour: J, lignes: [ligneDe("l1", a, 1), ligneDe("l2", c, 2)] }));
+  expect(zone.querySelector('[aria-label="Reçu : Raticide"]').value).toBe("2");
+});
+
+test("beaucoup de bons : un bon encore ouvert reste visible, et tous les terminés s'ouvrent au bureau", async () => {
+  const a = await article("Gants", 90);
+  await commander("u-d", [["", 1, "Harnais"]]);
+  for (let i = 0; i < 21; i += 1) {
+    const [d] = await commander("u-d", [[a, 1]]);
+    faux.uid = "u-m";
+    await act(async () => { await refuserDemande(db, M, lire("materielDemandes", d), "Pas maintenant"); });
+  }
+  await ouvrir("u-d");
+  expect(texte()).toContain("Harnais");
+  expect(texte()).not.toContain(`BC-${annee}-002`);
+  await ouvrir("u-e");
+  expect(texte()).toContain(`BC-${annee}-022`);
+  expect(texte()).not.toContain(`BC-${annee}-002`);
+  await cliquer("Voir les 6 autres bons terminés");
+  expect(texte()).toContain(`BC-${annee}-002`);
+});
+
+test("une erreur ne reste pas au-dessus de la fiche du lendemain", async () => {
+  jest.useFakeTimers();
+  try {
+    const a = await article("Gants", 9);
+    const s = await preparer("Dimitri", [ligneDe("l1", a, 1)]);
+    await ouvrir("u-d");
+    await signer();
+    faux.retenir = true;
+    await ailleurs("u-e", () => confirmerSortie(db, E, lire("materielSorties", s), { l1: 1 }));
+    await cliquer("J'ai tout reçu, je signe");
+    await act(async () => livrer());
+    await attendre();
+    expect(texte()).toContain("par quelqu'un d'autre");
+    await act(async () => { jest.advanceTimersByTime(31000); });
+    expect(texte()).not.toContain("par quelqu'un d'autre");
+  } finally { jest.useRealTimers(); }
 });

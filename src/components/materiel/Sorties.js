@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "../../firebase";
 import { ajouterJours, heureMq, jourMq, libelleJourLong } from "../../pointage/tempsMq";
-import { annulerSortie, confirmerSortie, enregistrerSortie, lireStock, noterRetours, Refus, suivreSortiesDuJour } from "../../materiel/donnees";
+import { annulerSortie, confirmerSortie, enregistrerSortie, essaiPasse, lireStock, noterRetours, Refus, suivreSortiesDuJour } from "../../materiel/donnees";
 import {
   EQUIPEMENT, LIGNES_MAX, TECHNICIENS, accord, arrondi, chantierDuJour, chantiersDe, consommeDe, disponible, estEntamee, fmtJour, fmtNombre, fmtQte, idLigne,
   ligneSoldee, lireQuantite, manqueDe, nombre, quantitesPreparees, remisDe, resteDehors, retourDe, retoursEnRetard, sortieSoldee,
@@ -128,6 +128,9 @@ function Preparer({ ctx, fiche, onFermer }) {
     }
     const ok = await local.faire(async () => {
       const frais = await lireStock(db);
+      if (essaiPasse(essai.current, { technicien, jour, lignes: lues }, frais.sorties)) return;
+      const existante = !fiche.id && frais.sorties.find((s) => s.statut === "preparee" && s.technicien === technicien && s.jour === jour && !estEntamee(s));
+      if (existante) throw new Refus(`${technicien} a déjà une fiche ce jour-là : modifie-la.`);
       // Ce que cette fiche réservait déjà reste disponible pour elle
       const autres = quantitesPreparees(frais.sorties.filter((s) => s.id !== fiche.id));
       for (const id of new Set(lues.map((l) => l.article))) {
@@ -136,8 +139,6 @@ function Preparer({ ctx, fiche, onFermer }) {
         const dispo = disponible(a || { id, enStock: 0 }, autres);
         if (voulu > dispo) throw new Refus(`${lues.find((l) => l.article === id).nom}, stock libre : ${fmtQte(Math.max(0, dispo), a?.unite)}. Si le stock est faux, corrige-le d'abord.`);
       }
-      const existante = !fiche.id && frais.sorties.find((s) => s.statut === "preparee" && s.technicien === technicien && s.jour === jour && !estEntamee(s));
-      if (existante) throw new Refus(`${technicien} a déjà une fiche ce jour-là : modifie-la.`);
       await enregistrerSortie(db, qui, fiche.id ? fiche : null, { technicien, jour, lignes: lues }, { essai: essai.current });
     });
     if (ok) { onFermer(); ctx.action.dire("Sortie préparée."); }

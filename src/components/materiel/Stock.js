@@ -8,7 +8,7 @@ import {
 import { Badge, Bouton, Champ, ChampsArticle, Fenetre, Lien, Message, Panneau, Table, useAction, useSuivi } from "./ui";
 
 export default function Stock({ ctx }) {
-  const { articles, sorties, quantites, action, qui } = ctx;
+  const { articles, sorties, quantites, preparees, action, qui } = ctx;
   const [filtre, setFiltre] = useState("Tout");
   const [fenetre, setFenetre] = useState(null);   // { type: "article" | "correction", a }
   const mouvements = useSuivi(suivreMouvements(db));
@@ -30,7 +30,8 @@ export default function Stock({ ctx }) {
           <Table colonnes={["Article", "En stock", "Seuil", "Achat accepté", "", ""]}>
             {visibles.map((a) => {
               const etat = etatStock(a, quantites);
-              const notes = [...dehors(a), nombre(a.abime) > 0 && `${fmtNombre(a.abime)} ${accord("abîmé", a.abime, a.unite)}, à réparer`, a.actif === false && "plus utilisé"].filter(Boolean);
+              const reserve = preparees.get(a.id) || 0;
+              const notes = [reserve > 0 && `dont ${fmtNombre(reserve)} déjà ${accord("préparé", reserve, a.unite)}`, ...dehors(a), nombre(a.abime) > 0 && `${fmtNombre(a.abime)} ${accord("abîmé", a.abime, a.unite)}, à réparer`, a.actif === false && "plus utilisé"].filter(Boolean);
               const accepte = quantites.arrivage.get(a.id);
               return (
                 <tr key={a.id} style={a.actif === false ? { opacity: 0.55 } : undefined}>
@@ -100,6 +101,7 @@ function Correction({ ctx, a, onFermer }) {
   const [compte, setCompte] = useState(fmtNombre(nombre(a.enStock)));
   const [abime, setAbime] = useState(fmtNombre(nombre(a.abime)));
   const [motif, setMotif] = useState("");
+  const reserve = ctx.preparees.get(a.id) || 0;
   const local = useAction();
   const enregistrer = async () => {
     const [c, b] = [lireQuantite(compte, a.unite, { zero: true }), lireQuantite(abime, a.unite, { zero: true })];
@@ -112,6 +114,7 @@ function Correction({ ctx, a, onFermer }) {
   };
   return (
     <Fenetre titre={`Corriger : ${a.nom}`} onFermer={onFermer}>
+      {reserve > 0 && <p style={{ margin: "0 0 12px", color: "#6b4a31" }}>{fmtQte(reserve, a.unite)} dans une sortie préparée, pas encore signée : à compter aussi.</p>}
       <div className="mat-ligne">
         <Champ label={`Compté en bon état${a.unite !== "unité" ? ` (${a.unite})` : ""}`}><input inputMode="decimal" value={compte} onChange={(e) => setCompte(e.target.value)} /></Champ>
         <Champ label="Compté abîmé"><input inputMode="decimal" value={abime} onChange={(e) => setAbime(e.target.value)} /></Champ>
