@@ -9,6 +9,9 @@ import {
 import { Badge, Bouton, Champ, ChampsArticle, ChoixArticle, Fenetre, Lien, Message, Panneau, Table, useAction } from "./ui";
 import { envoyerMail, reglagesMail, telechargerBon } from "./bonEnvoi";
 
+// L'article du stock demandé. Écrit à la main, il est reconnu à son nom : le stock a pu être rempli depuis.
+const articleDe = (articles, d) => articles.find((x) => x.actif !== false && (d.article ? x.id === d.article : norm(x.nom) === norm(d.nom)));
+
 // Bons de commande internes signés par les techniciens. L'app compare chaque article au stock et propose
 // de le préparer ou de le mettre dans les achats.
 export default function Bons({ ctx }) {
@@ -58,7 +61,7 @@ export default function Bons({ ctx }) {
           </div>
           <Table colonnes={["Article", "Demandé", "En stock", ""]}>
             {b.demandes.map((d) => {
-              const a = articles.find((x) => x.id === d.article && x.actif !== false);
+              const a = articleDe(articles, d);
               const dispo = a ? disponible(a, preparees) : 0;
               const reserve = a ? preparees.get(a.id) || 0 : 0;
               // Écrit à la main sans unité, compté en litres ou en boîtes au stock : la quantité est à choisir
@@ -106,7 +109,8 @@ export default function Bons({ ctx }) {
 // Dans la fiche de sortie du technicien pour ce jour-là, ou une nouvelle
 async function ajouterALaSortie({ qui }, d, a, quantite, jour) {
   const { articles, sorties } = await lireStock(db);
-  const deja = sorties.find((s) => s.statut === "preparee" && s.lignes.some((l) => l.demande === d.id));
+  // Fiche entamée : sa signature s'est arrêtée en route, et l'article noté « pas reçu » est à préparer ailleurs
+  const deja = sorties.find((s) => s.statut === "preparee" && !estEntamee(s) && s.lignes.some((l) => l.demande === d.id));
   if (deja) throw new Refus(`${d.nom} est déjà dans la sortie de ${deja.technicien} du ${fmtJour(deja.jour)} : rien n'a été ajouté.`);
   const dispo = disponible(articles.find((x) => x.id === a.id) || a, quantitesPreparees(sorties));
   if (quantite > dispo) throw new Refus(`${a.nom}, stock libre : ${fmtQte(Math.max(0, dispo), a.unite)}. Baisse la quantité, ou mets l'article dans « À acheter ».`);
@@ -135,7 +139,7 @@ export function Refuser({ titre, lecteur, refuser, onFermer }) {
 // technicien est d'abord rattaché à un article du stock, ou créé.
 function Traiter({ type, d, ctx, onFermer }) {
   const { qui, admin, articles, preparees, aujourdhui, action } = ctx;
-  const [article, setArticle] = useState(() => articles.find((a) => a.id === d.article && a.actif !== false)?.id || "");
+  const [article, setArticle] = useState(() => articleDe(articles, d)?.id || "");
   const [neuf, setNeuf] = useState({ nom: d.nom, categorie: CONSOMMABLE, unite: d.unite });
   const [saisie, setQuantite] = useState(null);   // null : la quantité demandée, si l'unité est la même
   const [jour, setJour] = useState(d.jour < aujourdhui ? aujourdhui : d.jour);

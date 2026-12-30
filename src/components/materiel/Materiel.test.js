@@ -670,14 +670,13 @@ test("article écrit à la main, compté autrement au stock : la quantité est �
   faux.uid = "u-m";
   await modifierArticle(db, lire("materielArticles", seau), { actif: false });
   await ouvrir("u-e");
-  await cliquer("ou préparer quand même");
-  await remplir(champ("Article du stock"), a);
-  expect(champ("Quantité").value).toBe("");
-  await cliquer("Préparer");
+  await cliquer("Préparer");   // reconnu à son nom, mais la quantité n'est pas dans la même unité
+  expect([champ("Article du stock").value, champ("Quantité").value]).toEqual([a, ""]);
+  await cliquer("Préparer", 1);
   expect(texte()).toContain("Écris la quantité (litre).");
   await remplir(champ("Quantité"), "1,5");
   expect(texte()).not.toContain("devra refaire un bon");
-  await cliquer("Préparer");
+  await cliquer("Préparer", 1);
   await cliquer("Mettre dans « À acheter »");
   await remplir(champ("Article du stock"), "libre");
   await cliquer("Mettre dans « À acheter »", 1);
@@ -804,4 +803,36 @@ test("une erreur ne reste pas au-dessus de la fiche du lendemain", async () => {
     await act(async () => { jest.advanceTimersByTime(31000); });
     expect(texte()).not.toContain("par quelqu'un d'autre");
   } finally { jest.useRealTimers(); }
+});
+
+test("premier bon écrit à la main, stock rempli ensuite : l'article est reconnu à son nom", async () => {
+  await commander("u-d", [["", 2, "gants"]]);
+  await ouvrir("u-e");
+  expect(texte()).toContain("pas dans la liste du stock");
+  await fermer();
+  const a = await article("Gants", 10);
+  await ouvrir("u-e");
+  expect(texte()).not.toContain("pas dans la liste du stock");
+  await cliquer("Préparer");
+  await ouvrir("u-d");
+  await signer();
+  await cliquer("J'ai tout reçu, je signe");
+  expect([stock(a), lireTout("materielDemandes")[0].statut]).toEqual([8, "remise"]);
+});
+
+test("signature coupée en route : l'article noté « pas reçu » se prépare sans attendre la fin", async () => {
+  const a = await article("Gants", 40);
+  const ids = [...await commander("u-d", Array.from({ length: 7 }, () => [a, 1]))];
+  const lignes = ids.map((d, i) => ligneDe(`l${i + 1}`, a, 1, { demande: d }));
+  const s = await preparer("Dimitri", lignes.slice(0, 5));
+  await enregistrerSortie(db, E, lire("materielSorties", s), { technicien: "Dimitri", jour: J, lignes });
+  faux.uid = "u-d";
+  panneApres(7);
+  await confirmerSortie(db, { uid: "u-d", nom: "Dimitri" }, lire("materielSorties", s), { ...Object.fromEntries(lignes.map((l) => [l.id, 1])), l1: 0 }, "", SIGNATURE).catch(() => {});
+  faux.coupure = null;
+  expect(lireUn("materielDemandes", ids[0]).statut).toBe("envoyee");
+  await ouvrir("u-e");
+  await cliquer("Préparer");
+  expect(texte()).toContain("Gants : dans la sortie de Dimitri");
+  expect(lireTout("materielSorties")).toHaveLength(2);
 });

@@ -445,7 +445,7 @@ test("« pas reçu » coupé en route, puis reçu quand même : jamais compté s
   await expect(confirmerSortie(db, DIMITRI, lire("materielSorties", s), recus({ l1: 0 }), "", SIGNATURE)).rejects.toMatchObject({ code: "unavailable" });
   faux.coupure = null;
   expect(statut(ids[0])).toBe("envoyee");
-  for (const qui of [DIMITRI, EMILIE]) { comme(qui); await expect(confirmerSortie(db, qui, lire("materielSorties", s), { l1: 1 }, "", qui === DIMITRI ? SIGNATURE : "")).rejects.toThrow("Mets 0 pour cet article"); }
+  for (const qui of [DIMITRI, EMILIE]) { comme(qui); await expect(confirmerSortie(db, qui, lire("materielSorties", s), { l1: 1 }, "", qui === DIMITRI ? SIGNATURE : "")).rejects.toThrow(qui === DIMITRI ? "Mets 0 pour cet article" : "Réponds « Non, il ne l'a pas eu »"); }
   comme(DIMITRI);
   await confirmerSortie(db, DIMITRI, lire("materielSorties", s), { l1: 0 }, "", SIGNATURE);
   expect([stock(a), lireUn("materielSorties", s).statut, ids.map(statut)]).toEqual([34, "remise", ["envoyee", ...Array(6).fill("remise")]]);

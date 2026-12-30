@@ -442,7 +442,10 @@ export async function confirmerSortie(db, qui, sortie, recus, manque = "", signa
       // Notée « pas reçue » par un premier appui coupé en route : la demande est repartie au bureau, qui la
       // préparerait une deuxième fois
       const d = l.demande ? await lireTx(tx, doc(db, DEMANDES, l.demande)) : null;
-      if (d && (d.statut !== "prete" || d.sortie !== s.id)) throw new Refus(`${l.nom} : déjà noté comme pas reçu, et de nouveau à préparer. Mets 0 pour cet article, puis finis.`);
+      if (d && (d.statut !== "prete" || d.sortie !== s.id)) {
+        const fin = qui.nom === s.technicien ? "Mets 0 pour cet article, puis finis." : estEntamee(s) ? "Réponds « Non, il ne l'a pas eu »." : "Annule cette fiche, puis prépare-la de nouveau.";
+        throw new Refus(`${l.nom} : déjà noté comme pas reçu, et de nouveau à préparer. ${fin}`);
+      }
       const rang = s.lignes.findIndex((x) => x.id === l.id);
       const q = Math.min(recus[l.id], l.quantite);
       const a = await lireTx(tx, doc(db, ARTICLES, l.article));
